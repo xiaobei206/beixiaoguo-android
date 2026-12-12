@@ -57,7 +57,7 @@ jobs:
         run: bash scripts/fetch-core-aar.sh
 
       - name: Unit tests
-        run: gradle --no-daemon testDebugUnitTest
+        run: ./gradlew --no-daemon testDebugUnitTest
 
       - name: Build mobile and TV APKs
         run: gradle --no-daemon :app-mobile:assembleDebug :app-tv:assembleDebug

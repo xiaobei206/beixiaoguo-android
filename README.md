@@ -16,7 +16,7 @@
 
 \`\`\`bash
 bash scripts/fetch-core-aar.sh
-gradle --no-daemon :app-mobile:assembleDebug :app-tv:assembleDebug
+./gradlew --no-daemon :app-mobile:assembleDebug :app-tv:assembleDebug
 gradle --no-daemon testDebugUnitTest
 \`\`\`
 
