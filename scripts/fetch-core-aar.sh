@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+CORE_VERSION="v1.0.0"
+AAR_NAME="beixiaoguo-core-android.aar"
+AAR_SHA256="15deee2ac5867ef2c8094ca83f94c5bc2348e3ddb99a6944055b8609eaad0cc5"
+NOTICE_NAME="THIRD_PARTY_LICENSES_AND_NOTICES.md"
+NOTICE_SHA256="74de725ec09a32a3de25a7d8b3ad64cee51651ab5dc789c8a77e7e6b25c55a25"
+BASE_URL="https://github.com/xiaobei206/beixiaoguo-core-rust/releases/download/$CORE_VERSION"
+
+mkdir -p "$ROOT/core-ffi/libs"
+mkdir -p "$ROOT/.build/core-notices"
+mkdir -p "$ROOT/app-mobile/src/main/assets/licenses"
+mkdir -p "$ROOT/app-tv/src/main/assets/licenses"
+
+curl --fail --location --retry 3 --retry-delay 1 \
+  "$BASE_URL/$AAR_NAME" \
+  --output "$ROOT/core-ffi/libs/$AAR_NAME"
+printf '%s  %s\n' "$AAR_SHA256" "$ROOT/core-ffi/libs/$AAR_NAME" | sha256sum --check --status || {
+  echo "Core AAR SHA-256 mismatch; refusing to build." >&2
+  rm -f "$ROOT/core-ffi/libs/$AAR_NAME"
+  exit 1
+}
+
+curl --fail --location --retry 3 --retry-delay 1 \
+  "$BASE_URL/$NOTICE_NAME" \
+  --output "$ROOT/.build/core-notices/$NOTICE_NAME"
+printf '%s  %s\n' "$NOTICE_SHA256" "$ROOT/.build/core-notices/$NOTICE_NAME" | sha256sum --check --status || {
+  echo "Core notice SHA-256 mismatch; refusing to build." >&2
+  rm -f "$ROOT/.build/core-notices/$NOTICE_NAME"
+  exit 1
+}
+
+for app in app-mobile app-tv; do
+  cp "$ROOT/.build/core-notices/$NOTICE_NAME" \
+     "$ROOT/$app/src/main/assets/licenses/CORE_THIRD_PARTY_LICENSES_AND_NOTICES.md"
+done
+
+echo "Core $CORE_VERSION AAR and notices verified."
