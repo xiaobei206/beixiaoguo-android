@@ -1,0 +1,335 @@
+package com.beixiaoguo.tv
+
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.PlayerView
+import coil.compose.AsyncImage
+import com.beixiaoguo.coreadapter.CoreClientProvider
+import com.beixiaoguo.domain.CoreCatalogRepository
+import com.beixiaoguo.domain.LocalLibraryStore
+import com.beixiaoguo.domain.WorkCard
+import com.beixiaoguo.domain.WorkDetail
+import com.beixiaoguo.player.CorePlaybackEngine
+import com.beixiaoguo.player.DecoderCapabilities
+import com.beixiaoguo.player.PlaybackDiagnostics
+import kotlinx.coroutines.launch
+import java.util.Locale
+import kotlin.math.roundToInt
+
+class TvActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.statusBarColor = android.graphics.Color.BLACK
+        window.navigationBarColor = android.graphics.Color.BLACK
+        setContent { MaterialTheme(colorScheme = darkColorScheme()) { TvRoot() } }
+    }
+}
+
+@Composable
+private fun TvRoot() {
+    val context = LocalContext.current
+    val core = remember { CoreClientProvider.get(context) }
+    val library = remember { LocalLibraryStore(context) }
+    val repository = remember { CoreCatalogRepository(core, library) }
+    val engine = remember { CorePlaybackEngine(context, core) }
+    val playback by engine.state.collectAsState()
+    val scope = rememberCoroutineScope()
+    var works by remember { mutableStateOf<List<WorkCard>>(emptyList()) }
+    var error by remember { mutableStateOf("") }
+    var selectedDetail by remember { mutableStateOf<WorkDetail?>(null) }
+    var showPlayer by rememberSaveable { mutableStateOf(false) }
+    var showSearch by rememberSaveable { mutableStateOf(false) }
+    var showSaved by rememberSaveable { mutableStateOf(false) }
+    var showEpisodes by rememberSaveable { mutableStateOf(false) }
+    var showSpeed by rememberSaveable { mutableStateOf(false) }
+    var speedValue by remember { mutableFloatStateOf(1f) }
+    var query by rememberSaveable { mutableStateOf("") }
+    var searchResults by remember { mutableStateOf<List<WorkCard>>(emptyList()) }
+    var revision by remember { mutableIntStateOf(0) }
+
+    suspend fun refresh() {
+        error = ""
+        runCatching { repository.discover("推荐") }
+            .onSuccess { works = it }
+            .onFailure { error = it.message ?: "目录加载失败" }
+    }
+
+    fun playWork(card: WorkCard) {
+        scope.launch {
+            runCatching { repository.detail(card) }
+                .onSuccess { detail ->
+                    selectedDetail = detail
+                    showPlayer = true
+                    showSearch = false
+                    showSaved = false
+                    val progress = library.progress(card.id)
+                    engine.play(detail, progress?.episodeIndex ?: 0)
+                }
+                .onFailure { error = it.message ?: "作品详情加载失败" }
+        }
+    }
+
+    LaunchedEffect(Unit) { refresh() }
+    LaunchedEffect(playback.workId, playback.episodeId, playback.positionMs / 10_000L) {
+        val detail = selectedDetail
+        if (detail != null && playback.episodeId.isNotBlank() && playback.positionMs > 0L)
+            library.recordProgress(detail.card, playback.episodeId, playback.episodeIndex, playback.positionMs)
+    }
+    DisposableEffect(engine) { onDispose { engine.release() } }
+
+    BackHandler(enabled = showEpisodes || showSpeed || showPlayer || showSearch || showSaved) {
+        when {
+            showEpisodes -> showEpisodes = false
+            showSpeed -> showSpeed = false
+            showPlayer -> { showPlayer = false; engine.pause() }
+            showSearch -> showSearch = false
+            showSaved -> showSaved = false
+        }
+    }
+
+    Box(Modifier.fillMaxSize().background(Color(0xFF08090C))) {
+        if (showPlayer) {
+            AndroidView(
+                factory = { ctx -> PlayerView(ctx).apply {
+                    player = engine.player
+                    useController = false
+                    resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                    setKeepContentOnPlayerReset(true)
+                } },
+                modifier = Modifier.fillMaxSize(),
+                update = { if (it.player !== engine.player) it.player = engine.player },
+                onRelease = { it.player = null }
+            )
+            Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color(0x88000000), Color.Transparent, Color(0xCC000000)))))
+            Column(Modifier.align(Alignment.TopStart).fillMaxWidth().padding(horizontal = 42.dp, vertical = 26.dp)) {
+                Text(selectedDetail?.card?.title ?: playback.workTitle, color = Color.White,
+                    style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+                Text((playback.episodeTitle.ifBlank { "正在准备播放" }) + "  ·  " + playback.status,
+                    color = Color.White.copy(alpha = 0.8f), style = MaterialTheme.typography.titleMedium)
+            }
+            Column(Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(horizontal = 42.dp, vertical = 26.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(time(playback.positionMs), color = Color.White)
+                    Slider(
+                        value = if (playback.durationMs > 0) (playback.positionMs.toFloat() / playback.durationMs).coerceIn(0f, 1f) else 0f,
+                        onValueChange = { fraction -> if (playback.durationMs > 0) engine.seekTo((playback.durationMs * fraction).toLong()) },
+                        enabled = playback.durationMs > 0,
+                        modifier = Modifier.weight(1f).padding(horizontal = 12.dp)
+                    )
+                    Text(time(playback.durationMs), color = Color.White)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedButton(onClick = { engine.previousEpisode() }) { Text("上一集") }
+                    Button(onClick = { engine.pauseOrResume() }) { Text(if (playback.isPlaying) "暂停" else "继续播放") }
+                    OutlinedButton(onClick = { engine.nextEpisode() }) { Text("下一集") }
+                    OutlinedButton(onClick = { showEpisodes = true }, enabled = selectedDetail?.episodes?.isNotEmpty() == true) { Text("选集") }
+                    OutlinedButton(onClick = { speedValue = playback.speed; showSpeed = true }) { Text(String.format(Locale.US, "%.1fx", playback.speed)) }
+                    OutlinedButton(onClick = { showPlayer = false; engine.pause() }) { Text("返回首页") }
+                }
+                if (playback.status == "failed") {
+                    Text(playback.message, color = Color(0xFFFFB4AB))
+                    TextButton(onClick = { selectedDetail?.let { engine.play(it, playback.episodeIndex) } }) { Text("重试") }
+                }
+                if (playback.firstFrameMs > 0L) Text("首帧 " + playback.firstFrameMs + " ms · " +
+                    playback.videoWidth + "×" + playback.videoHeight + " · " + playback.decoderName,
+                    color = Color.White.copy(alpha = 0.7f), style = MaterialTheme.typography.bodySmall)
+            }
+        } else if (showSearch) {
+            Column(Modifier.fillMaxSize().padding(38.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("搜索短剧", style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                    OutlinedButton(onClick = { showSearch = false }) { Text("返回") }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(value = query, onValueChange = { query = it }, modifier = Modifier.weight(1f), singleLine = true, label = { Text("剧名/关键词") })
+                    Button(onClick = {
+                        scope.launch {
+                            runCatching { repository.search(query) }
+                                .onSuccess { searchResults = it; error = if (it.isEmpty()) "没有搜索到结果" else "" }
+                                .onFailure { error = it.message ?: "搜索失败" }
+                        }
+                    }, modifier = Modifier.padding(start = 12.dp)) { Text("搜索") }
+                }
+                if (error.isNotBlank()) Text(error, color = Color(0xFFFFB4AB))
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(16.dp), modifier = Modifier.padding(top = 20.dp)) {
+                    items(searchResults, key = { it.hardKey }) { card -> TvWorkTile(card, onClick = { playWork(card) }) }
+                }
+            }
+        } else if (showSaved) {
+            Column(Modifier.fillMaxSize().padding(38.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("收藏 / 追更 / 继续观看", style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                    OutlinedButton(onClick = { showSaved = false }) { Text("返回") }
+                }
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(16.dp), modifier = Modifier.padding(top = 20.dp)) {
+                    items(library.favorites() + library.followUps() + library.history(), key = { it.hardKey }) { card ->
+                        TvWorkTile(card, onClick = { playWork(card) })
+                    }
+                }
+                if (library.favorites().isEmpty() && library.followUps().isEmpty() && library.history().isEmpty())
+                    Text("还没有收藏或观看记录", modifier = Modifier.padding(top = 18.dp))
+            }
+        } else {
+            Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(start = 38.dp, end = 38.dp, top = 28.dp, bottom = 36.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("贝小果 TV", style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Bold)
+                        Text("手机与电视使用同一 Rust Core；电视界面为遥控器独立设计。",
+                            style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    OutlinedButton(onClick = { showSearch = true }) { Text("搜索") }
+                    Spacer(Modifier.width(8.dp))
+                    OutlinedButton(onClick = { showSaved = true; revision++ }) { Text("我的片单") }
+                    Spacer(Modifier.width(8.dp))
+                    OutlinedButton(onClick = { scope.launch { refresh() } }) { Text("刷新") }
+                }
+                Spacer(Modifier.height(24.dp))
+                val history = library.history()
+                if (history.isNotEmpty()) {
+                    Text("继续观看", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(16.dp), modifier = Modifier.padding(top = 10.dp, bottom = 20.dp)) {
+                        items(history.take(12), key = { it.hardKey }) { card -> TvWorkTile(card, onClick = { playWork(card) }) }
+                    }
+                }
+                Text("为你精选", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                if (error.isNotBlank()) Text(error, color = Color(0xFFFFB4AB), modifier = Modifier.padding(vertical = 12.dp))
+                if (works.isEmpty()) {
+                    Text("暂时没有可显示的内容", modifier = Modifier.padding(vertical = 16.dp))
+                    Button(onClick = { scope.launch { refresh() } }) { Text("重新加载") }
+                } else {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(16.dp), modifier = Modifier.padding(top = 10.dp)) {
+                        items(works, key = { it.hardKey }) { card -> TvWorkTile(card, onClick = { playWork(card) }) }
+                    }
+                }
+                Spacer(Modifier.height(22.dp))
+                Text("追更中", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(16.dp), modifier = Modifier.padding(top = 10.dp)) {
+                    items(library.followUps(), key = { it.hardKey }) { card -> TvWorkTile(card, onClick = { playWork(card) }) }
+                }
+                Spacer(Modifier.height(16.dp))
+                Text("遥控器：方向键移动焦点，确定选择，返回退出播放。", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                OutlinedButton(onClick = { PlaybackDiagnostics.record("TV user opened decoder report"); error = DecoderCapabilities.report() },
+                    modifier = Modifier.padding(top = 8.dp)) { Text("解码器诊断") }
+            }
+        }
+    }
+
+    if (showEpisodes && selectedDetail != null) {
+        AlertDialog(
+            onDismissRequest = { showEpisodes = false },
+            title = { Text(selectedDetail!!.card.title + " · 选集") },
+            text = {
+                LazyColumn(Modifier.heightIn(max = 420.dp)) {
+                    items(selectedDetail!!.episodes.take(200), key = { it.id }) { episode ->
+                        TextButton(onClick = { engine.chooseEpisode(episode.index); showEpisodes = false }, modifier = Modifier.fillMaxWidth()) {
+                            Text(episode.title + if (episode.index == playback.episodeIndex) "  · 正在播放" else "")
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showEpisodes = false }) { Text("关闭") } }
+        )
+    }
+    if (showSpeed) {
+        AlertDialog(
+            onDismissRequest = { showSpeed = false },
+            title = { Text("播放速度 " + String.format(Locale.US, "%.1fx", speedValue)) },
+            text = {
+                Column {
+                    Slider(value = speedValue, onValueChange = { speedValue = (it * 10).roundToInt() / 10f },
+                        valueRange = 0.5f..5f, steps = 44)
+                    Text("0.5× 至 5.0×，每档 0.1×")
+                }
+            },
+            confirmButton = { Button(onClick = { engine.setSpeed(speedValue); showSpeed = false }) { Text("应用") } },
+            dismissButton = { TextButton(onClick = { showSpeed = false }) { Text("取消") } }
+        )
+    }
+}
+
+@Composable
+private fun TvWorkTile(card: WorkCard, onClick: () -> Unit) {
+    var focused by remember { mutableStateOf(false) }
+    Card(
+        modifier = Modifier.width(192.dp).height(292.dp)
+            .onFocusChanged { focused = it.isFocused }
+            .focusable()
+            .clickable(onClick = onClick)
+            .then(if (focused) Modifier.border(3.dp, Color(0xFFB6D4FF), RoundedCornerShape(14.dp)) else Modifier),
+        colors = CardDefaults.cardColors(containerColor = Color(0xFF17191F)),
+        elevation = CardDefaults.cardElevation(defaultElevation = if (focused) 10.dp else 3.dp)
+    ) {
+        Column {
+            AsyncImage(model = card.coverUrl, contentDescription = card.title,
+                modifier = Modifier.fillMaxWidth().height(214.dp), contentScale = ContentScale.Crop)
+            Column(Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+                Text(card.title, maxLines = 2, fontWeight = FontWeight.SemiBold)
+                Text(if (card.episodeCount > 0) card.episodeCount.toString() + " 集" else "短剧",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+            }
+        }
+    }
+}
+
+private fun time(value: Long): String {
+    val seconds = value.coerceAtLeast(0L) / 1000L
+    return "%02d:%02d".format(seconds / 60, seconds % 60)
+}
