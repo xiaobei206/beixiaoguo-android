@@ -15,7 +15,7 @@
 需要 JDK 17、Android SDK Platform 35 和 Gradle 8.9。
 
 \`\`\`bash
-./scripts/fetch-core-aar.sh
+bash scripts/fetch-core-aar.sh
 gradle --no-daemon :app-mobile:assembleDebug :app-tv:assembleDebug
 gradle --no-daemon testDebugUnitTest
 \`\`\`
