@@ -69,7 +69,7 @@ xiaobei206/beixiaoguo-core-rust 的 v1.0.0 中 crates/core-protocol/src/catalog.
 - Core 精确源码 Release SDK CI：https://github.com/xiaobei206/beixiaoguo-core-rust/actions/runs/48987795583
 - Debug CI 用 scripts/fetch-core-pr17-aar.sh 从该 SHA 重新编译 AAR，拒绝分支漂移；并生成同 SHA 的 Cargo license/NOTICE 清单。
 - 每次 APK 内嵌 CORE_BUILD_PROVENANCE.txt；Mobile 启动时把它写入完整 DEBUG TXT，包含 Core 源码 SHA、实际 AAR SHA-256、NDK 与工具链信息。
-- Mobile/TV 测试版本均为 0.1.3 / versionCode 4。Android 正式 Release workflow 继续使用原 v1.0.0 下载脚本，不受本次 Debug 测试 pin 影响。
+- Mobile/TV 当前测试版本为 0.1.4 / versionCode 5（Build 5）。线程测试的断言已改为接受 coroutine debug 后缀；Android 正式 Release workflow 继续使用原 v1.0.0 下载脚本，不受本次 Debug 测试 pin 影响。
 - 尚未完成：PR17 AAR 在 Android CI 下的实际重编译、APK 安装与真实上游榜单/播放真机验证。
 
 ## 2026-12-12 DEBUG 导出线程修复
