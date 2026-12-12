@@ -103,14 +103,14 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         window.statusBarColor = android.graphics.Color.BLACK
         window.navigationBarColor = android.graphics.Color.BLACK
-        setContent { MaterialTheme(colorScheme = darkColorScheme()) { MobileRoot() } }
+        setContent { MaterialTheme(colorScheme = darkColorScheme()) { MobileRoot(lifecycleOwner = this@MainActivity) } }
     }
 }
 
 private enum class MobileTab(val label: String) { FEED("推荐"), RANK("榜单"), NEW("新剧"), SAVED("我的"), SEARCH("搜索") }
 
 @Composable
-private fun MobileRoot() {
+private fun MobileRoot(lifecycleOwner: LifecycleOwner) {
     val context = LocalContext.current
     val client = remember { CoreClientProvider.get(context) }
     val library = remember { LocalLibraryStore(context) }
@@ -274,8 +274,7 @@ private fun MobileRoot() {
         }
     }
 
-    DisposableEffect(context, engine) {
-        val lifecycleOwner = context as? LifecycleOwner
+    DisposableEffect(lifecycleOwner, engine) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP) {
                 engine.pause()
@@ -286,9 +285,9 @@ private fun MobileRoot() {
                 }
             }
         }
-        lifecycleOwner?.lifecycle?.addObserver(observer)
+        lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
-            lifecycleOwner?.lifecycle?.removeObserver(observer)
+            lifecycleOwner.lifecycle.removeObserver(observer)
             engine.release()
         }
     }

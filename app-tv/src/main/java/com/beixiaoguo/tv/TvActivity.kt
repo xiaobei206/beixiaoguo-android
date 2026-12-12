@@ -97,12 +97,12 @@ class TvActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         window.statusBarColor = android.graphics.Color.BLACK
         window.navigationBarColor = android.graphics.Color.BLACK
-        setContent { MaterialTheme(colorScheme = darkColorScheme()) { TvRoot() } }
+        setContent { MaterialTheme(colorScheme = darkColorScheme()) { TvRoot(lifecycleOwner = this@TvActivity) } }
     }
 }
 
 @Composable
-private fun TvRoot() {
+private fun TvRoot(lifecycleOwner: LifecycleOwner) {
     val context = LocalContext.current
     val core = remember { CoreClientProvider.get(context) }
     val library = remember { LocalLibraryStore(context) }
@@ -218,8 +218,7 @@ private fun TvRoot() {
         }
     }
 
-    DisposableEffect(context, engine) {
-        val lifecycleOwner = context as? LifecycleOwner
+    DisposableEffect(lifecycleOwner, engine) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP) {
                 engine.pause()
@@ -230,9 +229,9 @@ private fun TvRoot() {
                 }
             }
         }
-        lifecycleOwner?.lifecycle?.addObserver(observer)
+        lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
-            lifecycleOwner?.lifecycle?.removeObserver(observer)
+            lifecycleOwner.lifecycle.removeObserver(observer)
             engine.release()
         }
     }
