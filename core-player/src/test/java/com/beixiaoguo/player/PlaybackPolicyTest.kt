@@ -50,9 +50,16 @@ class PlaybackPolicyTest {
         assertFalse(leakedUrl.contains("xyz"))
         assertTrue(leakedUrl.contains("[URL_WITH_QUERY_REDACTED]"))
 
-        val leakedHeader = PlaybackDiagnostics.sanitize("header x-bxg-capability=secret_cap_value Cookie: sid999")
+        val leakedHeader = PlaybackDiagnostics.sanitize(
+            "header x-bxg-capability=secret_cap_value Cookie: sid999; other=private"
+        )
         assertFalse(leakedHeader.contains("secret_cap_value"))
         assertFalse(leakedHeader.contains("sid999"))
+        assertFalse(leakedHeader.contains("private"))
+
+        val bearerHeader = PlaybackDiagnostics.sanitize("Authorization: Bearer bearer_secret_123")
+        assertFalse(bearerHeader.contains("bearer_secret_123"))
+        assertTrue(bearerHeader.contains("Authorization=[REDACTED]"))
     }
 
     @Test fun variantShortSideParsesResolutionFromTitle() {
