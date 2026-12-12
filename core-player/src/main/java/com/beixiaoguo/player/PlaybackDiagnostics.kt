@@ -98,12 +98,13 @@ object PlaybackDiagnostics {
     }
 
     fun record(message: String) {
+        val safeMessage = sanitizeDiagnosticMessage(message)
         val now = SimpleDateFormat("HH:mm:ss.SSS", Locale.ROOT).format(Date())
         val row = now +
             " | elapsedRealtimeMs=" + android.os.SystemClock.elapsedRealtime() +
             " | seq=" + sequence.incrementAndGet() +
             " | thread=" + Thread.currentThread().name +
-            " | " + message
+            " | " + safeMessage
         // The persistent journal receives the full record. The on-screen compatibility
         // buffer only keeps small previews so a very large JSON response cannot pin
         // hundreds of megabytes in the app heap.
@@ -126,6 +127,33 @@ object PlaybackDiagnostics {
         record(stage + "; exception=" + error.javaClass.name +
             "; message=" + (error.message ?: "") +
             "\nSTACKTRACE_BEGIN\n" + Log.getStackTraceString(error) + "\nSTACKTRACE_END")
+    }
+
+    /**
+     * Redacts credential-shaped fields inside prefixed Core JSON/log records while
+     * preserving signed media URL parameters such as x-signature and x-expires.
+     */
+    internal fun sanitizeDiagnosticMessage(message: String): String {
+        val jsonSecret = Regex(
+            """(?i)("(?:authorization|proxy-authorization|cookie|set-cookie|access_token|refresh_token|token|secret|password|api[_-]?key|aes[_-]?key|content[_-]?key|key_material|x-ss-stub|passport)"\\s*:\\s*")((?:\\\\.|[^"\\\\])*)(")"""
+        )
+        val headerSecret = Regex(
+            """(?im)(^|[;\\n]\\s*)(authorization|proxy-authorization|cookie|set-cookie|x-bxg-capability)\\s*:\\s*([^\\r\\n;]+)"""
+        )
+        val querySecret = Regex(
+            """(?i)([?&](?:access_token|refresh_token|token|password|secret|api_key)=)[^&#\\s,;]+"""
+        )
+        return querySecret.replace(
+            headerSecret.replace(
+                jsonSecret.replace(message) { match ->
+                    match.groupValues[1] + "[REDACTED]" + match.groupValues[3]
+                }
+            ) { match ->
+                match.groupValues[1] + match.groupValues[2] + ": [REDACTED]"
+            }
+        ) { match ->
+            match.groupValues[1] + "[REDACTED]"
+        }
     }
 
     /** Redacts credential-shaped JSON fields but intentionally keeps media URLs/query strings. */
