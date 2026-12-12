@@ -44,7 +44,9 @@ data class Episode(
     val title: String,
     val index: Int,
     val durationMs: Long = 0L,
-    val rawJson: String = "{}"
+    val rawJson: String = "{}",
+    val playable: Boolean = true,
+    val playabilityKnown: Boolean = false
 )
 data class WorkDetail(val card: WorkCard, val episodes: List<Episode>, val synopsis: String = "", val rawJson: String = "{}")
 data class PlaybackProgress(val workId: String, val episodeId: String, val episodeIndex: Int, val positionMs: Long, val updatedAtMs: Long)
@@ -218,10 +220,17 @@ class CoreCatalogRepository(private val core: BeixiaoguoClient, private val libr
             val obj = episodeArray.optJSONObject(index) ?: return@mapNotNull null
             val episodeId = firstText(listOf(obj), "id", "episode_id", "episodeId", "vid", "video_id", "videoId")
             if (episodeId.isBlank()) return@mapNotNull null
+            val number = obj.optInt("number", obj.optInt("episode_number", index + 1)).coerceAtLeast(1)
             val titleValue = firstText(listOf(obj), "title", "name", "episode_title")
-                .ifBlank { "第" + (index + 1) + "集" }
-            val durationMs = obj.optLong("duration_ms").takeIf { it > 0 } ?: obj.optLong("duration").coerceAtLeast(0) * 1000L
-            Episode(episodeId, titleValue, index, durationMs, obj.toString())
+                .ifBlank { "第" + number + "集" }
+            val durationMs = obj.optLong("duration_ms").takeIf { it > 0 }
+                ?: obj.optLong("duration_seconds").takeIf { it > 0 }?.times(1000L)
+                ?: obj.optLong("duration").coerceAtLeast(0) * 1000L
+            Episode(
+                episodeId, titleValue, index, durationMs, obj.toString(),
+                playable = obj.optBoolean("playable", true),
+                playabilityKnown = obj.optBoolean("playability_known", false)
+            )
         }
         val card = WorkCard(id, title, intro, cover, episodes.size.takeIf { it > 0 } ?: fallback?.episodeCount ?: 0,
             fallback?.sourceId ?: "beixiaoguo-core", data.toString())

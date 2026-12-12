@@ -306,6 +306,10 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
             fail(IllegalStateException("No episode in series detail"), PlaybackFailureLayer.UNKNOWN)
             return
         }
+        if (episode.playabilityKnown && !episode.playable) {
+            fail(IllegalStateException("Episode is currently unavailable"), PlaybackFailureLayer.RESOURCE)
+            return
+        }
         scope.launch {
             operationMutex.withLock {
                 if (token != generation.get()) return@withLock

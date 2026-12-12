@@ -283,8 +283,17 @@ private fun TvRoot() {
             text = {
                 LazyColumn(Modifier.heightIn(max = 420.dp)) {
                     items(selectedDetail!!.episodes.take(200), key = { it.id }) { episode ->
-                        TextButton(onClick = { engine.chooseEpisode(episode.index); showEpisodes = false }, modifier = Modifier.fillMaxWidth()) {
-                            Text(episode.title + if (episode.index == playback.episodeIndex) "  · 正在播放" else "")
+                        TextButton(
+                            onClick = { engine.chooseEpisode(episode.index); showEpisodes = false },
+                            enabled = episode.playable || !episode.playabilityKnown,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            val suffix = when {
+                                episode.playabilityKnown && !episode.playable -> "  · 暂不可播"
+                                episode.index == playback.episodeIndex -> "  · 正在播放"
+                                else -> ""
+                            }
+                            Text(episode.title + suffix)
                         }
                     }
                 }
