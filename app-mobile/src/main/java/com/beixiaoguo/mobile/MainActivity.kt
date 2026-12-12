@@ -111,6 +111,7 @@ private fun MobileRoot() {
     var libraryRevision by remember { mutableIntStateOf(0) }
     var showEpisodes by rememberSaveable { mutableStateOf(false) }
     var showSpeed by rememberSaveable { mutableStateOf(false) }
+    var showQuality by rememberSaveable { mutableStateOf(false) }
     var showLicense by rememberSaveable { mutableStateOf(false) }
     var licenseText by remember { mutableStateOf("") }
     var speedValue by remember { mutableFloatStateOf(1f) }
@@ -129,8 +130,8 @@ private fun MobileRoot() {
                     activeDetail = detail
                     pinnedWork = card
                     tab = 0
-                    val resumeIndex = library.progress(card.id)?.episodeIndex ?: 0
-                    engine.play(detail, resumeIndex)
+                    val progress = library.progress(card)
+                    engine.play(detail, progress?.episodeIndex ?: 0, progress?.positionMs ?: 0L)
                 }
                 .onFailure { loadError = it.message ?: "作品详情读取失败" }
         }
@@ -154,12 +155,8 @@ private fun MobileRoot() {
                 runCatching { repository.detail(selectedCard) }
                     .onSuccess { detail ->
                         activeDetail = detail
-                        val resume = library.progress(selectedCard.id)
-                        engine.play(detail, resume?.episodeIndex ?: 0)
-                        if (resume != null && resume.positionMs > 8_000L) {
-                            // Resume seeking is deferred until a duration is known; the history stays intact.
-                            PlaybackDiagnostics.record("Resume candidate available for source-scoped work id")
-                        }
+                        val resume = library.progress(selectedCard)
+                        engine.play(detail, resume?.episodeIndex ?: 0, resume?.positionMs ?: 0L)
                     }
                     .onFailure { loadError = it.message ?: "播放详情读取失败" }
             } else if (playback.status == "paused") {
@@ -179,10 +176,11 @@ private fun MobileRoot() {
 
     DisposableEffect(engine) { onDispose { engine.release() } }
 
-    BackHandler(enabled = showEpisodes || showSpeed || showLicense) {
+    BackHandler(enabled = showEpisodes || showSpeed || showQuality || showLicense) {
         when {
             showEpisodes -> showEpisodes = false
             showSpeed -> showSpeed = false
+            showQuality -> showQuality = false
             showLicense -> showLicense = false
         }
     }
@@ -270,8 +268,14 @@ private fun MobileRoot() {
                         OutlinedButton(onClick = { engine.previousEpisode() }) { Text("上一集") }
                         Button(onClick = { engine.pauseOrResume() }) { Text(if (playback.isPlaying) "暂停" else "播放") }
                         OutlinedButton(onClick = { engine.nextEpisode() }) { Text("下一集") }
+                        TextButton(onClick = { showQuality = true }, enabled = playback.availableVariants.isNotEmpty()) {
+                            Text("清晰度", color = Color.White)
+                        }
                         TextButton(onClick = { speedValue = playback.speed; showSpeed = true }) {
                             Text(String.format(Locale.US, "%.1fx", playback.speed), color = Color.White)
+                        }
+                        TextButton(onClick = { engine.setAutoPlayNext(!playback.autoPlayNext) }) {
+                            Text(if (playback.autoPlayNext) "连播✓" else "连播×", color = Color.White)
                         }
                     }
                     if (playback.status == "failed" || loadError.isNotBlank()) {
@@ -329,6 +333,26 @@ private fun MobileRoot() {
                 }
             },
             confirmButton = { TextButton(onClick = { showEpisodes = false }) { Text("关闭") } }
+        )
+    }
+
+    if (showQuality) {
+        AlertDialog(
+            onDismissRequest = { showQuality = false },
+            title = { Text("选择清晰度") },
+            text = {
+                LazyColumn(Modifier.heightIn(max = 360.dp)) {
+                    items(playback.availableVariants.mapIndexed { index, title -> index to title }, key = { it.first }) { item ->
+                        TextButton(
+                            onClick = { engine.selectVariant(item.first); showQuality = false },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(item.second + if (item.second == playback.variantTitle) "  · 当前" else "")
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showQuality = false }) { Text("关闭") } }
         )
     }
 
@@ -438,7 +462,7 @@ private fun SearchPage(
 @Composable
 private fun SavedPage(library: LocalLibraryStore, revision: Int, onPlay: (WorkCard) -> Unit, onRefresh: () -> Unit) {
     var section by rememberSaveable { mutableIntStateOf(0) }
-    val rows = when (section) { 0 -> library.favorites(); 1 -> library.followUps(); else -> library.history() }
+    val rows = remember(section, revision) { when (section) { 0 -> library.favorites(); 1 -> library.followUps(); else -> library.history() } }
     Column(Modifier.fillMaxSize()) {
         Text("我的片单", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
         Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.padding(vertical = 8.dp)) {

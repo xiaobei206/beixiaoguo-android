@@ -100,6 +100,7 @@ private fun TvRoot() {
     var showSaved by rememberSaveable { mutableStateOf(false) }
     var showEpisodes by rememberSaveable { mutableStateOf(false) }
     var showSpeed by rememberSaveable { mutableStateOf(false) }
+    var showQuality by rememberSaveable { mutableStateOf(false) }
     var speedValue by remember { mutableFloatStateOf(1f) }
     var query by rememberSaveable { mutableStateOf("") }
     var searchResults by remember { mutableStateOf<List<WorkCard>>(emptyList()) }
@@ -120,8 +121,8 @@ private fun TvRoot() {
                     showPlayer = true
                     showSearch = false
                     showSaved = false
-                    val progress = library.progress(card.id)
-                    engine.play(detail, progress?.episodeIndex ?: 0)
+                    val progress = library.progress(card)
+                    engine.play(detail, progress?.episodeIndex ?: 0, progress?.positionMs ?: 0L)
                 }
                 .onFailure { error = it.message ?: "作品详情加载失败" }
         }
@@ -135,10 +136,11 @@ private fun TvRoot() {
     }
     DisposableEffect(engine) { onDispose { engine.release() } }
 
-    BackHandler(enabled = showEpisodes || showSpeed || showPlayer || showSearch || showSaved) {
+    BackHandler(enabled = showEpisodes || showSpeed || showQuality || showPlayer || showSearch || showSaved) {
         when {
             showEpisodes -> showEpisodes = false
             showSpeed -> showSpeed = false
+            showQuality -> showQuality = false
             showPlayer -> { showPlayer = false; engine.pause() }
             showSearch -> showSearch = false
             showSaved -> showSaved = false
@@ -181,7 +183,9 @@ private fun TvRoot() {
                     Button(onClick = { engine.pauseOrResume() }) { Text(if (playback.isPlaying) "暂停" else "继续播放") }
                     OutlinedButton(onClick = { engine.nextEpisode() }) { Text("下一集") }
                     OutlinedButton(onClick = { showEpisodes = true }, enabled = selectedDetail?.episodes?.isNotEmpty() == true) { Text("选集") }
+                    OutlinedButton(onClick = { showQuality = true }, enabled = playback.availableVariants.isNotEmpty()) { Text("清晰度") }
                     OutlinedButton(onClick = { speedValue = playback.speed; showSpeed = true }) { Text(String.format(Locale.US, "%.1fx", playback.speed)) }
+                    OutlinedButton(onClick = { engine.setAutoPlayNext(!playback.autoPlayNext) }) { Text(if (playback.autoPlayNext) "连播：开" else "连播：关") }
                     OutlinedButton(onClick = { showPlayer = false; engine.pause() }) { Text("返回首页") }
                 }
                 if (playback.status == "failed") {
@@ -220,7 +224,7 @@ private fun TvRoot() {
                     OutlinedButton(onClick = { showSaved = false }) { Text("返回") }
                 }
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(16.dp), modifier = Modifier.padding(top = 20.dp)) {
-                    items(library.favorites() + library.followUps() + library.history(), key = { it.hardKey }) { card ->
+                    items((library.favorites() + library.followUps() + library.history()).distinctBy { it.hardKey }, key = { it.hardKey }) { card ->
                         TvWorkTile(card, onClick = { playWork(card) })
                     }
                 }
@@ -288,6 +292,26 @@ private fun TvRoot() {
             confirmButton = { TextButton(onClick = { showEpisodes = false }) { Text("关闭") } }
         )
     }
+    if (showQuality) {
+        AlertDialog(
+            onDismissRequest = { showQuality = false },
+            title = { Text("选择清晰度") },
+            text = {
+                LazyColumn(Modifier.heightIn(max = 360.dp)) {
+                    items(playback.availableVariants.mapIndexed { index, title -> index to title }, key = { it.first }) { item ->
+                        TextButton(
+                            onClick = { engine.selectVariant(item.first); showQuality = false },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(item.second + if (item.second == playback.variantTitle) "  · 当前" else "")
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showQuality = false }) { Text("关闭") } }
+        )
+    }
+
     if (showSpeed) {
         AlertDialog(
             onDismissRequest = { showSpeed = false },
