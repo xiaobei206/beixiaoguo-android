@@ -67,6 +67,10 @@ for ABI in arm64-v8a x86_64; do
 done
 grep -Fxq "classes.jar" <<< "$AAR_ENTRIES"
 
+echo "Installing the Core-pinned SPDX 2.3 validator for license/NOTICE generation..."
+python3 -m pip install --disable-pip-version-check --no-input \
+  --requirement "$CORE_SOURCE_DIR/bindings/scripts/requirements-spdx-validation.txt"
+
 echo "Generating Core license/NOTICE inventory from the same exact source commit..."
 (
   cd "$CORE_SOURCE_DIR"
