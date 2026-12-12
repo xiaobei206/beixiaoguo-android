@@ -16,7 +16,7 @@
 
 - 正式 Android Release pin：v1.0.0，AAR SHA-256 `15deee2ac5867ef2c8094ca83f94c5bc2348e3ddb99a6944055b8609eaad0cc5`；
 - Debug 测试 pin：Core PR #17，源码 SHA `d620fa71552f673dfcc761b68631672db0c4652f`；Android CI 从该固定源码编译 AAR，脚本为 `scripts/fetch-core-pr17-aar.sh`；
-- Mobile/TV 当前测试版本为 0.1.2 / versionCode 3；正式 Release workflow 仍调用原 v1.0.0 下载脚本。
+- Mobile/TV 当前测试版本为 0.1.3 / versionCode 4；正式 Release workflow 仍调用原 v1.0.0 下载脚本。
 - 最低 Android API 24，打包 ABI 仅 arm64-v8a 和 x86_64。
 - 不同时嵌入 Go Core。Core 通过 AAR 提供 Rust runtime。
 - lvguo-core 标注 GPL-3.0；本仓库只参考公开的高层架构思路，不复制其 Java/Kotlin 源文件。
@@ -96,3 +96,10 @@
 - The APK embeds `CORE_BUILD_PROVENANCE.txt`; Mobile startup records it in the persistent full DEBUG TXT, including the built AAR SHA-256.
 - Core PR #17 remains unmerged/unreleased. Android formal Release stays on Core v1.0.0.
 - Do not claim the parser fix is accepted until the APK is installed and live upstream ranking categories/rows are checked on the target device.
+
+
+## 2026-12-12 DEBUG 导出 Player 线程修复
+
+导出失败 `Player is accessed on the wrong thread` 的根因是 UI 导出回调先切到 `Dispatchers.IO`，然后才求值 `engine.diagnosticsSnapshot()`；该函数访问 Media3 Player 与 TrackGroup，必须运行在应用主线程。
+
+现在先用 `Dispatchers.Main.immediate` 捕获快照字符串，再调用负责 IO 文件写入的 `PlaybackDiagnostics.exportToDownloads`。`CorePlaybackEngine.diagnosticsSnapshot()` 有 `@MainThread` 标注，新增 dispatcher 边界单元测试。Mobile/TV 测试包版本升级到 0.1.3 / versionCode 4。真机导出仍需用本次 APK 实测。

@@ -986,8 +986,12 @@ private fun SettingsPage(engine: CorePlaybackEngine, onLicense: () -> Unit) {
                 exportStatus = "正在收集完整日志并写入 Downloads…"
                 scope.launch {
                     val result = runCatching {
-                        withContext(Dispatchers.IO) {
-                            PlaybackDiagnostics.exportToDownloads(context, engine.diagnosticsSnapshot())
+                        capturePlaybackSnapshotThenExport(
+                            snapshotDispatcher = Dispatchers.Main.immediate,
+                            captureSnapshot = engine::diagnosticsSnapshot
+                        ) { playbackSnapshot ->
+                            // exportToDownloads performs file I/O on Dispatchers.IO itself.
+                            PlaybackDiagnostics.exportToDownloads(context, playbackSnapshot)
                         }
                     }
                     exportBusy = false

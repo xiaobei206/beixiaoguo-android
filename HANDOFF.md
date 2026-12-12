@@ -69,5 +69,12 @@ xiaobei206/beixiaoguo-core-rust 的 v1.0.0 中 crates/core-protocol/src/catalog.
 - Core 精确源码 Release SDK CI：https://github.com/xiaobei206/beixiaoguo-core-rust/actions/runs/48987795583
 - Debug CI 用 scripts/fetch-core-pr17-aar.sh 从该 SHA 重新编译 AAR，拒绝分支漂移；并生成同 SHA 的 Cargo license/NOTICE 清单。
 - 每次 APK 内嵌 CORE_BUILD_PROVENANCE.txt；Mobile 启动时把它写入完整 DEBUG TXT，包含 Core 源码 SHA、实际 AAR SHA-256、NDK 与工具链信息。
-- Mobile/TV 测试版本均为 0.1.2 / versionCode 3。Android 正式 Release workflow 继续使用原 v1.0.0 下载脚本，不受本次 Debug 测试 pin 影响。
+- Mobile/TV 测试版本均为 0.1.3 / versionCode 4。Android 正式 Release workflow 继续使用原 v1.0.0 下载脚本，不受本次 Debug 测试 pin 影响。
 - 尚未完成：PR17 AAR 在 Android CI 下的实际重编译、APK 安装与真实上游榜单/播放真机验证。
+
+## 2026-12-12 DEBUG 导出线程修复
+
+- 已定位：SettingsPage 在 `withContext(Dispatchers.IO)` 内求值 `engine.diagnosticsSnapshot()`，而该函数读取 ExoPlayer 的 `player.playbackState/currentPosition/currentTracks` 等主线程对象，触发 Player accessed on the wrong thread。
+- 修复：先通过 `Dispatchers.Main.immediate` 捕获完整 Player/Tracks 快照，再把纯字符串交给 `PlaybackDiagnostics.exportToDownloads`；文件写入由该函数内部的 Dispatchers.IO 完成。
+- `CorePlaybackEngine.diagnosticsSnapshot()` 标注 `@MainThread`；新增独立 dispatcher 回归测试验证快照采集与后台导出分属两个线程。
+- Mobile/TV 测试版本升级到 0.1.3 / versionCode 4；Core PR #17 的固定 SHA 和正式 Release v1.0.0 路径保持不变。

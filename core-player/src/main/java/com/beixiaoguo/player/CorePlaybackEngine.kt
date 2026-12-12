@@ -484,7 +484,12 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
     }
 
 
-    /** Full current player/track state appended to the exported diagnostic bundle. */
+    /**
+     * Full current player/track state appended to the exported diagnostic bundle.
+     * Media3 Player is application-main-thread confined; callers must capture this
+     * snapshot on Dispatchers.Main before handing the resulting String to IO export.
+     */
+    @androidx.annotation.MainThread
     fun diagnosticsSnapshot(): String = buildString {
         val current = mutableState.value
         appendLine("PlaybackSnapshot=" + current)
