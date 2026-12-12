@@ -194,6 +194,8 @@ data class PlaybackSnapshot(
     val videoWidth: Int = 0,
     val videoHeight: Int = 0,
     val firstFrameMs: Long = 0L,
+    val availableVariants: List<String> = emptyList(),
+    val autoPlayNext: Boolean = true,
     val failureLayer: PlaybackFailureLayer? = null
 )
 
@@ -213,6 +215,8 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
     private var decoderFallbacks = 0
     private var networkRetries = 0
     private var requestStartedAt = 0L
+    private var pendingStartPositionMs = 0L
+    private var autoPlayNextEnabled = true
 
     init {
         player.addListener(object : Player.Listener {
@@ -229,6 +233,19 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
                 }
                 update { it.copy(status = next, positionMs = player.currentPosition.coerceAtLeast(0L), durationMs = player.duration.takeIf { d -> d > 0 } ?: it.durationMs) }
                 PlaybackDiagnostics.record("Player state=" + next)
+                if (playbackState == Player.STATE_ENDED && autoPlayNextEnabled) {
+                    val detail = activeDetail
+                    val nextIndex = activeEpisodeIndex + 1
+                    val token = generation.get()
+                    if (detail != null && nextIndex < detail.episodes.size) {
+                        scope.launch {
+                            delay(250)
+                            if (token == generation.get() && player.playbackState == Player.STATE_ENDED) {
+                                play(detail, nextIndex)
+                            }
+                        }
+                    }
+                }
             }
             override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) {
                 update { it.copy(videoWidth = videoSize.width, videoHeight = videoSize.height) }
@@ -266,7 +283,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
         }
     }
 
-    fun play(detail: WorkDetail, episodeIndex: Int = 0) {
+    fun play(detail: WorkDetail, episodeIndex: Int = 0, startPositionMs: Long = 0L) {
         val token = generation.incrementAndGet()
         activeDetail = detail
         activeEpisodeIndex = episodeIndex.coerceIn(0, (detail.episodes.size - 1).coerceAtLeast(0))
@@ -274,6 +291,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
         activeVariantIndex = 0
         decoderFallbacks = 0
         networkRetries = 0
+        pendingStartPositionMs = startPositionMs.coerceAtLeast(0L)
         player.playWhenReady = false
         player.stop()
         requestStartedAt = SystemClock.elapsedRealtime()
@@ -282,7 +300,8 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
             workId = detail.card.id, workTitle = detail.card.title,
             episodeId = episode?.id.orEmpty(), episodeTitle = episode?.title.orEmpty(),
             episodeIndex = activeEpisodeIndex, positionMs = 0L, durationMs = episode?.durationMs ?: 0L,
-            isPlaying = false, variantTitle = "", decoderName = "", firstFrameMs = 0L, failureLayer = null) }
+            isPlaying = false, variantTitle = "", decoderName = "", firstFrameMs = 0L,
+            availableVariants = emptyList(), failureLayer = null) }
         if (episode == null) {
             fail(IllegalStateException("No episode in series detail"), PlaybackFailureLayer.UNKNOWN)
             return
@@ -298,6 +317,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
                     val parsed = parseVariants(raw)
                     if (parsed.isEmpty()) throw IllegalStateException("Core 没有返回可用的播放地址")
                     variants = parsed.sortedWith(compareByDescending<PlaybackVariant> { it.shortSide }.thenBy { it.title })
+                    update { it.copy(availableVariants = variants.map { item -> item.title }) }
                     activateVariantLocked(token, 0)
                 } catch (error: Throwable) {
                     if (token == generation.get()) fail(error, PlaybackRecoveryPolicy.classify(error))
@@ -325,6 +345,25 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
         val speed = (requested * 10).toInt().coerceIn(5, 50) / 10f
         player.setPlaybackSpeed(speed)
         update { it.copy(speed = speed) }
+    }
+
+    fun setAutoPlayNext(enabled: Boolean) {
+        autoPlayNextEnabled = enabled
+        update { it.copy(autoPlayNext = enabled) }
+    }
+
+    fun selectVariant(index: Int) {
+        if (index !in variants.indices) return
+        decoderFallbacks = 0
+        networkRetries = 0
+        val token = generation.get()
+        scope.launch {
+            operationMutex.withLock {
+                if (token != generation.get()) return@withLock
+                runCatching { activateVariantLocked(token, index) }
+                    .onFailure { if (token == generation.get()) fail(it, PlaybackRecoveryPolicy.classify(it)) }
+            }
+        }
     }
     fun attach(view: TextureView) { player.setVideoTextureView(view) }
     fun detach(view: TextureView) { player.clearVideoTextureView(view) }
@@ -368,7 +407,10 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
             .setAllowCrossProtocolRedirects(false).setDefaultRequestProperties(prepared.headers)
         val dataFactory = DefaultDataSource.Factory(appContext, httpFactory)
         val mediaSource = DefaultMediaSourceFactory(dataFactory).createMediaSource(MediaItem.fromUri(prepared.url))
+        val wantedPosition = if (mutableState.value.positionMs > 0L) mutableState.value.positionMs else pendingStartPositionMs
         player.setMediaSource(mediaSource)
+        if (wantedPosition > 0L) player.seekTo(wantedPosition)
+        pendingStartPositionMs = 0L
         requestStartedAt = SystemClock.elapsedRealtime()
         player.prepare()
         player.playWhenReady = true

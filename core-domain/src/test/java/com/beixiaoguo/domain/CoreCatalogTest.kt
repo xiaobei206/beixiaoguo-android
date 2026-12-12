@@ -13,5 +13,6 @@ class CoreCatalogTest {
         assertEquals(ContentIdentity.softDedupKey(" 重生后，我成了总裁！ ", 24),
             ContentIdentity.softDedupKey("重生后，我成了总裁", 24))
         assertNotEquals(ContentIdentity.softDedupKey("同名短剧", 24), ContentIdentity.softDedupKey("同名短剧", 25))
+        assertEquals("", ContentIdentity.softDedupKey("同名但集数未知", 0))
     }
 }

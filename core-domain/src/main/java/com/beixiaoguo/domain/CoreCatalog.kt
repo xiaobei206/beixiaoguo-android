@@ -24,7 +24,7 @@ data class WorkCard(
     fun storedJson(): String = JSONObject()
         .put("id", id).put("title", title).put("description", description)
         .put("cover_url", coverUrl).put("episode_count", episodeCount)
-        .put("source_id", sourceId).put("raw_json", rawJson).toString()
+        .put("source_id", sourceId).toString()
 
     companion object {
         fun fromStoredJson(value: JSONObject) = WorkCard(
@@ -56,7 +56,7 @@ object ContentIdentity {
     fun softDedupKey(title: String, episodeCount: Int): String {
         val normalized = Normalizer.normalize(title, Normalizer.Form.NFKC)
             .lowercase(Locale.ROOT).filter { it.isLetterOrDigit() }
-        return if (normalized.isBlank()) "" else normalized + "#" + episodeCount.coerceAtLeast(0)
+        return if (normalized.isBlank() || episodeCount <= 0) "" else normalized + "#" + episodeCount
     }
 }
 
@@ -87,17 +87,17 @@ class LocalLibraryStore(context: Context) {
     @Synchronized fun followUps() = readCards("followups")
     @Synchronized fun history() = readCards("history")
 
-    @Synchronized fun progress(workId: String): PlaybackProgress? {
-        val raw = prefs.getString("progress:" + workId, null) ?: return null
+    @Synchronized fun progress(card: WorkCard): PlaybackProgress? {
+        val raw = prefs.getString("progress:" + card.hardKey, null) ?: return null
         return runCatching {
             val value = JSONObject(raw)
-            PlaybackProgress(workId, value.optString("episode_id"), value.optInt("episode_index"),
+            PlaybackProgress(card.id, value.optString("episode_id"), value.optInt("episode_index"),
                 value.optLong("position_ms").coerceAtLeast(0L), value.optLong("updated_at_ms"))
         }.getOrNull()
     }
 
     @Synchronized fun recordProgress(card: WorkCard, episodeId: String, episodeIndex: Int, positionMs: Long) {
-        prefs.edit().putString("progress:" + card.id, JSONObject()
+        prefs.edit().putString("progress:" + card.hardKey, JSONObject()
             .put("episode_id", episodeId).put("episode_index", episodeIndex.coerceAtLeast(0))
             .put("position_ms", positionMs.coerceAtLeast(0L)).put("updated_at_ms", System.currentTimeMillis()).toString()).apply()
         val rows = history().toMutableList()
@@ -200,7 +200,7 @@ class CoreCatalogRepository(private val core: BeixiaoguoClient, private val libr
         val keys = HashSet<String>()
         return filtered.filter { card ->
             val key = ContentIdentity.softDedupKey(card.title, card.episodeCount)
-            key.isNotBlank() && keys.add(key)
+            key.isBlank() || keys.add(key)
         }
     }
 
