@@ -50,6 +50,7 @@ data class Episode(
 )
 data class WorkDetail(val card: WorkCard, val episodes: List<Episode>, val synopsis: String = "", val rawJson: String = "{}")
 data class PlaybackProgress(val workId: String, val episodeId: String, val episodeIndex: Int, val positionMs: Long, val updatedAtMs: Long)
+data class FollowUpNotice(val card: WorkCard, val previousEpisodeCount: Int, val currentEpisodeCount: Int)
 
 data class DanmakuComment(
     val id: String,
@@ -106,6 +107,35 @@ class LocalLibraryStore(context: Context) {
     @Synchronized fun followUps() = readCards("followups")
     @Synchronized fun history() = readCards("history")
 
+    @Synchronized fun isIgnored(card: WorkCard): Boolean = ignoredWorkKeys().contains(card.hardKey)
+
+    @Synchronized fun markNotInterested(card: WorkCard) {
+        val keys = ignoredWorkKeys().toMutableSet()
+        keys.add(card.hardKey)
+        // Keep this local feedback set bounded on long-lived installations.
+        while (keys.size > 2_000) keys.remove(keys.first())
+        prefs.edit().putStringSet("feed_ignored_work_keys", keys).apply()
+    }
+
+    @Synchronized fun followUpScanDue(nowMs: Long = System.currentTimeMillis()): Boolean =
+        nowMs - prefs.getLong("last_followup_scan_ms", 0L) >= FOLLOWUP_SCAN_INTERVAL_MS
+
+    @Synchronized fun markFollowUpScanComplete(nowMs: Long = System.currentTimeMillis()) {
+        prefs.edit().putLong("last_followup_scan_ms", nowMs).apply()
+    }
+
+    @Synchronized fun updateFollowUpSnapshot(card: WorkCard) {
+        val rows = followUps().toMutableList()
+        val index = rows.indexOfFirst { it.hardKey == card.hardKey }
+        if (index >= 0) {
+            rows[index] = card
+            saveCards("followups", rows)
+        }
+    }
+
+    private fun ignoredWorkKeys(): Set<String> =
+        prefs.getStringSet("feed_ignored_work_keys", emptySet())?.toSet() ?: emptySet()
+
     @Synchronized fun progress(card: WorkCard): PlaybackProgress? {
         val raw = prefs.getString("progress:" + card.hardKey, null) ?: return null
         return runCatching {
@@ -157,6 +187,10 @@ class LocalLibraryStore(context: Context) {
         val array = JSONArray()
         rows.forEach { array.put(JSONObject(it.storedJson())) }
         prefs.edit().putString(key, array.toString()).apply()
+    }
+
+    private companion object {
+        const val FOLLOWUP_SCAN_INTERVAL_MS = 6L * 60L * 60L * 1000L
     }
 }
 
@@ -234,6 +268,22 @@ class CoreCatalogRepository(private val core: BeixiaoguoClient, private val libr
             )
         }
 
+    /** Foreground-only, throttled scan. A new season or source is never inferred from title similarity. */
+    suspend fun scanFollowUps(maxItems: Int = 12, nowMs: Long = System.currentTimeMillis()): List<FollowUpNotice> =
+        withContext(Dispatchers.IO) {
+            if (!library.followUpScanDue(nowMs)) return@withContext emptyList()
+            val notices = mutableListOf<FollowUpNotice>()
+            for (saved in library.followUps().take(maxItems.coerceIn(1, 20))) {
+                val latest = runCatching { detail(saved.id, saved) }.getOrNull()?.card ?: continue
+                if (saved.episodeCount > 0 && latest.episodeCount > saved.episodeCount) {
+                    notices += FollowUpNotice(saved, saved.episodeCount, latest.episodeCount)
+                }
+                if (latest.episodeCount > 0) library.updateFollowUpSnapshot(latest)
+            }
+            library.markFollowUpScanComplete(nowMs)
+            notices
+        }
+
     private fun ensureReady() {
         if (deviceReady.get()) return
         core.ensureActiveDevice()
@@ -247,7 +297,7 @@ class CoreCatalogRepository(private val core: BeixiaoguoClient, private val libr
             .put("seen_ids", JSONArray(library.seenIds().toList())).put("limit", 40).put("max_seen_ids", 5000)
         val filtered = runCatching { parseCards(core.filterForYouFeed(request.toString())) }.getOrDefault(cards)
         val keys = HashSet<String>()
-        return filtered.filter { card ->
+        return filtered.filter { card -> !library.isIgnored(card) }.filter { card ->
             val key = ContentIdentity.softDedupKey(card.title, card.episodeCount)
             key.isBlank() || keys.add(key)
         }
