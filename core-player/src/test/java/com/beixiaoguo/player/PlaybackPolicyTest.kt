@@ -40,8 +40,8 @@ class PlaybackPolicyTest {
     }
 
     @Test fun diagnosticsAreVerbatimAndDoNotRedactUrlsHeadersOrMessages() {
-        val raw = "Stage=resolve_playback_done; url=https://stream.example.com/v1/play.mp4?quality=1080p&episode=3&sign=abc123&token=xyz\\n" +
-            "Cookie: sid999; X-BXG-Capability: secret_cap_value\\nAuthorization: Bearer bearer_secret_123"
+        val raw = "Stage=resolve_playback_done; url=https://stream.example.com/v1/play.mp4?quality=1080p&episode=3&sign=abc123&token=xyz\n" +
+            "Cookie: sid999; X-BXG-Capability: secret_cap_value\nAuthorization: Bearer bearer_secret_123"
         assertEquals(raw, PlaybackDiagnostics.diagnosticText(raw))
     }
     @Test fun variantShortSideParsesResolutionFromTitle() {

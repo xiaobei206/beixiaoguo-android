@@ -82,7 +82,7 @@
 
 1. 从最新 main HEAD 找到完全匹配 SHA 的最新 Android Actions run，核对 Unit tests、Build mobile and TV APKs、Upload debug APKs 三步，不得使用旧 SHA 的成功结果代替。
 2. 安装对应 run 的最新 mobile Debug APK 到上述 Xiaomi 设备，实测推荐页、周榜、高分榜、新剧并至少播放一集。
-3. 若播放仍失败，复制完整脱敏诊断，重点读取 Terminal failure 的 stage 和之前最后一条 Stage；不要猜是解码器故障。
+3. 若播放仍失败，复制完整原始 DEBUG 诊断，重点读取 Terminal failure 的 stage 和之前最后一条 Stage；不要猜是解码器故障。
 4. 当前 Android 临时补丁若仍失败，要沿 Core v1.0.0 固定契约继续定位；任何 Core 修复必须产生新不可变版本，禁止覆盖 v1.0.0。
 
 实机验收仍未完成前，不得称所有播放故障已修复。
