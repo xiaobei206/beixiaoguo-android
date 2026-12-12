@@ -1,6 +1,7 @@
 package com.beixiaoguo.tv
 
 import android.os.Bundle
+import android.os.SystemClock
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -43,6 +44,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -59,6 +61,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
@@ -108,6 +116,10 @@ private fun TvRoot() {
     var followUpNotices by remember { mutableStateOf<List<FollowUpNotice>>(emptyList()) }
     var selectedDetail by remember { mutableStateOf<WorkDetail?>(null) }
     var showPlayer by rememberSaveable { mutableStateOf(false) }
+    var showPlayerControls by remember { mutableStateOf(true) }
+    var lastControlsInteractionMs by remember { mutableLongStateOf(0L) }
+    var showDecoderDialog by rememberSaveable { mutableStateOf(false) }
+    var decoderReportText by remember { mutableStateOf("") }
     var showSearch by rememberSaveable { mutableStateOf(false) }
     var showSaved by rememberSaveable { mutableStateOf(false) }
     var showEpisodes by rememberSaveable { mutableStateOf(false) }
@@ -117,6 +129,11 @@ private fun TvRoot() {
     var query by rememberSaveable { mutableStateOf("") }
     var searchResults by remember { mutableStateOf<List<WorkCard>>(emptyList()) }
     var revision by remember { mutableIntStateOf(0) }
+
+    fun touchControls() {
+        showPlayerControls = true
+        lastControlsInteractionMs = SystemClock.elapsedRealtime()
+    }
 
     suspend fun refresh() {
         error = ""
@@ -131,6 +148,7 @@ private fun TvRoot() {
                 .onSuccess { detail ->
                     selectedDetail = detail
                     showPlayer = true
+                    touchControls()
                     showSearch = false
                     showSaved = false
                     val progress = library.progress(card)
@@ -181,14 +199,42 @@ private fun TvRoot() {
         if (detail != null && playback.episodeId.isNotBlank() && playback.positionMs > 0L)
             library.recordProgress(detail.card, playback.episodeId, playback.episodeIndex, playback.positionMs)
     }
-    DisposableEffect(engine) { onDispose { engine.release() } }
+    LaunchedEffect(showPlayer, showPlayerControls, lastControlsInteractionMs, showEpisodes, showQuality, showSpeed, playback.status) {
+        if (showPlayer && showPlayerControls && !showEpisodes && !showQuality && !showSpeed &&
+            playback.status == "playing"
+        ) {
+            delay(5_000)
+            showPlayerControls = false
+        }
+    }
 
-    BackHandler(enabled = showEpisodes || showSpeed || showQuality || showPlayer || showSearch || showSaved) {
+    DisposableEffect(context, engine) {
+        val lifecycleOwner = context as? LifecycleOwner
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                engine.pause()
+                val detail = selectedDetail
+                val snapshot = engine.state.value
+                if (detail != null && snapshot.episodeId.isNotBlank() && snapshot.positionMs > 0L) {
+                    library.recordProgress(detail.card, snapshot.episodeId, snapshot.episodeIndex, snapshot.positionMs)
+                }
+            }
+        }
+        lifecycleOwner?.lifecycle?.addObserver(observer)
+        onDispose {
+            lifecycleOwner?.lifecycle?.removeObserver(observer)
+            engine.release()
+        }
+    }
+
+    BackHandler(enabled = showDecoderDialog || showEpisodes || showSpeed || showQuality || showPlayer || showSearch || showSaved) {
         when {
+            showDecoderDialog -> showDecoderDialog = false
             showEpisodes -> showEpisodes = false
             showSpeed -> showSpeed = false
             showQuality -> showQuality = false
-            showPlayer -> { showPlayer = false; engine.pause() }
+            showPlayer && showPlayerControls && playback.status == "playing" -> showPlayerControls = false
+            showPlayer -> { showPlayer = false; engine.pause(); revision++ }
             showSearch -> showSearch = false
             showSaved -> showSaved = false
         }
@@ -362,10 +408,31 @@ private fun TvRoot() {
                 }
                 Spacer(Modifier.height(16.dp))
                 Text("遥控器：方向键移动焦点，确定选择，返回退出播放。", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                OutlinedButton(onClick = { PlaybackDiagnostics.record("TV user opened decoder report"); error = DecoderCapabilities.report() },
-                    modifier = Modifier.padding(top = 8.dp)) { Text("解码器诊断") }
+                OutlinedButton(
+                    onClick = {
+                        PlaybackDiagnostics.record("TV user opened decoder report")
+                        decoderReportText = DecoderCapabilities.report() + "\n\n" + PlaybackDiagnostics.report()
+                        showDecoderDialog = true
+                    },
+                    modifier = Modifier.padding(top = 8.dp)
+                ) { Text("解码器与播放诊断") }
             }
         }
+    }
+
+    if (showDecoderDialog) {
+        AlertDialog(
+            onDismissRequest = { showDecoderDialog = false },
+            title = { Text("TV 解码器与脱敏诊断") },
+            text = {
+                Text(
+                    decoderReportText,
+                    Modifier.heightIn(max = 460.dp).verticalScroll(rememberScrollState()),
+                    style = MaterialTheme.typography.bodySmall
+                )
+            },
+            confirmButton = { TextButton(onClick = { showDecoderDialog = false }) { Text("关闭") } }
+        )
     }
 
     if (showEpisodes && selectedDetail != null) {
@@ -459,8 +526,7 @@ private fun TvWorkTile(card: WorkCard, onClick: () -> Unit) {
     var focused by remember { mutableStateOf(false) }
     Card(
         modifier = Modifier.width(192.dp).height(292.dp)
-            .onFocusChanged { focused = it.isFocused }
-            .focusable()
+            .onFocusChanged { focused = it.hasFocus }
             .clickable(onClick = onClick)
             .then(if (focused) Modifier.border(3.dp, Color(0xFFB6D4FF), RoundedCornerShape(14.dp)) else Modifier),
         colors = CardDefaults.cardColors(containerColor = Color(0xFF17191F)),
