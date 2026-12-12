@@ -6,6 +6,7 @@ import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Build
 import android.os.SystemClock
+import android.util.Log
 import android.view.SurfaceView
 import android.view.TextureView
 import androidx.media3.exoplayer.analytics.AnalyticsListener
@@ -169,34 +170,6 @@ object PlaybackRecoveryPolicy {
     }
 }
 
-/** In-memory bounded ring. DEBUG diagnostic text is retained verbatim, with no redaction. */
-object PlaybackDiagnostics {
-    private const val LIMIT = 160
-    private val lock = Any()
-    private val rows = ArrayDeque<String>()
-
-    internal fun diagnosticText(message: String): String = message
-
-    fun record(message: String) {
-        val stamp = SimpleDateFormat("HH:mm:ss.SSS", Locale.ROOT).format(Date())
-        synchronized(lock) {
-            rows.addLast(stamp + " | " + diagnosticText(message))
-            while (rows.size > LIMIT) rows.removeFirst()
-        }
-    }
-
-    fun report(): String = synchronized(lock) {
-        buildString {
-            appendLine("Beixiaoguo Android playback diagnostics")
-            appendLine("Device: " + Build.MANUFACTURER + " " + Build.MODEL)
-            appendLine("Android API: " + Build.VERSION.SDK_INT)
-            appendLine("Core: beixiaoguo-core-rust v1.0.0 / ABI 1")
-            appendLine("DEBUG diagnostics are unredacted: raw URLs, query values, Core JSON and error messages are retained.")
-            rows.forEach { appendLine(it) }
-        }
-    }
-}
-
 data class PlaybackVariant(
     val url: String,
     val title: String,
@@ -330,7 +303,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
                 PlaybackDiagnostics.record("Decoder initialized; durationMs=" + initializationDurationMs + "; name=" + decoderName)
             }
             override fun onVideoCodecError(eventTime: AnalyticsListener.EventTime, videoCodecError: Exception) {
-                PlaybackDiagnostics.record("Codec event error=" + videoCodecError.javaClass.simpleName)
+                PlaybackDiagnostics.recordThrowable("Codec event error=" + videoCodecError.javaClass.simpleName, videoCodecError)
             }
         })
         scope.launch {
@@ -510,6 +483,50 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
         }
     }
 
+
+    /** Full current player/track state appended to the exported diagnostic bundle. */
+    fun diagnosticsSnapshot(): String = buildString {
+        val current = mutableState.value
+        appendLine("PlaybackSnapshot=" + current)
+        appendLine("Player.playbackState=" + player.playbackState)
+        appendLine("Player.playWhenReady=" + player.playWhenReady)
+        appendLine("Player.isPlaying=" + player.isPlaying)
+        appendLine("Player.currentPositionMs=" + player.currentPosition)
+        appendLine("Player.bufferedPositionMs=" + player.bufferedPosition)
+        appendLine("Player.durationMs=" + player.duration)
+        appendLine("Player.currentMediaId=" + (player.currentMediaItem?.mediaId ?: ""))
+        appendLine("Player.currentUri=" + (player.currentMediaItem?.localConfiguration?.uri?.toString() ?: ""))
+        appendLine("Player.playbackParameters=" + player.playbackParameters)
+        appendLine("Player.videoSize=" + current.videoWidth + "x" + current.videoHeight)
+        appendLine("Player.decoder=" + current.decoderName + "; firstFrameMs=" + current.firstFrameMs)
+        appendLine("Recovery.decoderFallbacks=" + decoderFallbacks + "; networkRetries=" + networkRetries)
+        appendLine("ActiveEpisodeIndex=" + activeEpisodeIndex)
+        appendLine("Variants_BEGIN")
+        variants.forEachIndexed { index, variant ->
+            appendLine("Variant[$index] title=" + variant.title + "; width=" + variant.width +
+                "; height=" + variant.height + "; protected=" + variant.protected +
+                "; url=" + variant.url + "; headerNames=" + variant.headers.keys.joinToString(",") +
+                "; alternateUrlCount=" + variant.alternateUrls.size)
+        }
+        appendLine("Variants_END")
+        appendLine("Tracks_BEGIN")
+        player.currentTracks.groups.forEachIndexed { groupIndex, group ->
+            appendLine("Group[$groupIndex] type=" + group.type + "; selected=" + group.isSelected +
+                "; supported=" + group.isSupported + "; adaptive=" + group.isAdaptiveSupported +
+                "; length=" + group.length)
+            for (trackIndex in 0 until group.length) {
+                val format = group.getTrackFormat(trackIndex)
+                appendLine("Track[$groupIndex:$trackIndex] selected=" + group.isTrackSelected(trackIndex) +
+                    "; supported=" + group.isTrackSupported(trackIndex) +
+                    "; id=" + (format.id ?: "") + "; mime=" + (format.sampleMimeType ?: "") +
+                    "; codecs=" + (format.codecs ?: "") + "; size=" + format.width + "x" + format.height +
+                    "; frameRate=" + format.frameRate + "; bitrate=" + format.bitrate +
+                    "; language=" + (format.language ?: ""))
+            }
+        }
+        appendLine("Tracks_END")
+    }
+
     fun attach(view: TextureView) { player.setVideoTextureView(view) }
     fun detach(view: TextureView) { player.clearVideoTextureView(view) }
     fun attach(view: SurfaceView) { player.setVideoSurfaceView(view) }
@@ -558,7 +575,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
                     PlaybackDiagnostics.record("Stage=proxy_start; index=" + index)
                     diagnosticStage = "proxy_start"
                     val rawProxy = core.startMediaProxy(variant.url)
-                    PlaybackDiagnostics.record("Stage=proxy_response_raw; raw=" + rawProxy)
+                    PlaybackDiagnostics.record("Stage=proxy_response_raw; raw=" + PlaybackDiagnostics.formatJsonForLog(rawProxy))
                     diagnosticStage = "proxy_response_parse"
                     val proxy = JSONObject(rawProxy)
                     val proxyData = proxy.optJSONObject("data") ?: proxy
@@ -697,7 +714,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
         return firstString(root, "error", "error_code", "message", "code").ifBlank { "unspecified_core_error" }
     }
 
-    private fun summarizeCoreJson(raw: String): String = "rawCoreJson=" + raw
+    private fun summarizeCoreJson(raw: String): String = "rawCoreJson=" + PlaybackDiagnostics.formatJsonForLog(raw)
     private fun firstString(obj: JSONObject, vararg keys: String): String {
         for (key in keys) {
             val value = obj.opt(key)
@@ -709,7 +726,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
 
     private fun handlePlaybackError(error: PlaybackException) {
         val layer = PlaybackRecoveryPolicy.classify(error)
-        PlaybackDiagnostics.record("Playback error; stage=exo_player_error; layer=" + layer + "; type=" + error.javaClass.simpleName + "; code=" + error.errorCode + "; msg=" + (error.message ?: ""))
+        PlaybackDiagnostics.recordThrowable("Playback error; stage=exo_player_error; layer=" + layer + "; type=" + error.javaClass.simpleName + "; code=" + error.errorCode + "; msg=" + (error.message ?: ""), error)
         val token = generation.get()
         if (layer == PlaybackFailureLayer.DECODER) {
             val next = PlaybackRecoveryPolicy.nextDecoderFallback(activeVariantIndex, variants.size, decoderFallbacks)
@@ -786,7 +803,8 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
         val cause = effectiveError.cause
         val causeText = if (cause == null) "" else ";cause=" + cause.javaClass.simpleName + ":" + diagnosticErrorText(cause)
         PlaybackDiagnostics.record("Terminal failure; stage=" + effectiveStage + "; layer=" + layer +
-            "; errorType=" + effectiveError.javaClass.simpleName + "; msg=" + diagnosticErrorText(effectiveError) + causeText)
+            "; errorType=" + effectiveError.javaClass.name + "; msg=" + diagnosticErrorText(effectiveError) + causeText +
+            "\nSTACKTRACE_BEGIN\n" + Log.getStackTraceString(effectiveError) + "\nSTACKTRACE_END")
     }
 
     private fun diagnosticErrorText(error: Throwable): String = when (error) {

@@ -63,9 +63,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
@@ -90,17 +88,22 @@ import com.beixiaoguo.player.DanmakuOverlayView
 import com.beixiaoguo.player.DecoderCapabilities
 import com.beixiaoguo.player.PlaybackDiagnostics
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Locale
 import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        PlaybackDiagnostics.initialize(applicationContext)
+        CoreClientProvider.setDiagnosticSink(PlaybackDiagnostics::record)
+        PlaybackDiagnostics.record("APP_ACTIVITY_CREATE; savedInstanceState=" + (savedInstanceState != null))
         window.statusBarColor = android.graphics.Color.BLACK
         window.navigationBarColor = android.graphics.Color.BLACK
         setContent { MaterialTheme(colorScheme = darkColorScheme()) { MobileRoot(lifecycleOwner = this@MainActivity) } }
@@ -114,7 +117,7 @@ private fun MobileRoot(lifecycleOwner: LifecycleOwner) {
     val context = LocalContext.current
     val client = remember { CoreClientProvider.get(context) }
     val library = remember { LocalLibraryStore(context) }
-    val repository = remember { CoreCatalogRepository(client, library) }
+    val repository = remember { CoreCatalogRepository(client, library, PlaybackDiagnostics::record) }
     val engine = remember { CorePlaybackEngine(context, client) }
     val playback by engine.state.collectAsState()
     val scope = rememberCoroutineScope()
@@ -141,6 +144,7 @@ private fun MobileRoot(lifecycleOwner: LifecycleOwner) {
     var speedValue by remember { mutableFloatStateOf(1f) }
 
     suspend fun refreshFeed() {
+        PlaybackDiagnostics.record("HOME_REFRESH_START")
         feedLoading = true
         loadError = ""
         feed = emptyList()
@@ -153,6 +157,10 @@ private fun MobileRoot(lifecycleOwner: LifecycleOwner) {
             do {
                 val previousCursor = cursor
                 val page = repository.discoverPage("推荐", cursor)
+                PlaybackDiagnostics.record("HOME_PAGE_PARSED page=" + attempts +
+                    "; items=" + page.items.size + "; hasMore=" + page.hasMore +
+                    "; cursorLength=" + page.cursor.length +
+                    "; ids=" + page.items.take(20).joinToString(",") { it.id })
                 feed = (feed + page.items).distinctBy { it.hardKey }
                 cursor = page.cursor
                 hasMore = page.hasMore && cursor.isNotBlank() && cursor != previousCursor
@@ -161,9 +169,12 @@ private fun MobileRoot(lifecycleOwner: LifecycleOwner) {
             feedCursor = cursor
             feedHasMore = hasMore
             if (feed.isEmpty()) loadError = "推荐接口已响应，但暂未解析出可展示作品（已检查 " + attempts + " 页）"
+            PlaybackDiagnostics.record("HOME_REFRESH_DONE pages=" + attempts + "; cards=" + feed.size +
+                "; hasMore=" + feedHasMore + "; error=" + loadError)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Throwable) {
+            PlaybackDiagnostics.recordThrowable("HOME_REFRESH_FAILED", error)
             loadError = error.message ?: "推荐目录请求失败"
         } finally {
             feedLoading = false
@@ -173,15 +184,20 @@ private fun MobileRoot(lifecycleOwner: LifecycleOwner) {
     suspend fun loadMoreFeed() {
         if (feedLoadingMore || !feedHasMore || feedCursor.isBlank()) return
         val previousCursor = feedCursor
+        PlaybackDiagnostics.record("HOME_LOAD_MORE_START; cursorLength=" + previousCursor.length +
+            "; existingCards=" + feed.size)
         feedLoadingMore = true
         try {
             val page = repository.discoverPage("推荐", previousCursor)
+            PlaybackDiagnostics.record("HOME_LOAD_MORE_PAGE; items=" + page.items.size +
+                "; hasMore=" + page.hasMore + "; cursorLength=" + page.cursor.length)
             feed = (feed + page.items).distinctBy { it.hardKey }
             feedCursor = page.cursor
             feedHasMore = page.hasMore && page.cursor.isNotBlank() && page.cursor != previousCursor
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Throwable) {
+            PlaybackDiagnostics.recordThrowable("HOME_LOAD_MORE_FAILED", error)
             loadError = error.message ?: "推荐流加载更多失败"
             feedHasMore = false
         } finally {
@@ -191,6 +207,8 @@ private fun MobileRoot(lifecycleOwner: LifecycleOwner) {
 
     // Clicked cards are pinned into the single feed state machine; no parallel play path.
     fun playWork(card: WorkCard) {
+        PlaybackDiagnostics.record("UI_PLAY_WORK; id=" + card.id + "; title=" + card.title +
+            "; source=" + card.sourceId + "; episodeCount=" + card.episodeCount)
         loadError = ""
         pinnedWork = card
         pendingPinKey = card.hardKey
@@ -474,7 +492,7 @@ private fun MobileRoot(lifecycleOwner: LifecycleOwner) {
                     )
                     2 -> NewReleasesPage(repository, onPlay = ::playWork, onFavorite = { card -> library.toggleFavorite(card); libraryRevision++ })
                     3 -> SavedPage(
-                        library, libraryRevision, onPlay = ::playWork, onRefresh = { libraryRevision++ },
+                        library, libraryRevision, engine = engine, onPlay = ::playWork, onRefresh = { libraryRevision++ },
                         onLicense = {
                             licenseText = runCatching {
                                 context.assets.open("licenses/CORE_THIRD_PARTY_LICENSES_AND_NOTICES.md").bufferedReader().use { it.readText() }
@@ -884,6 +902,7 @@ private fun ReleaseRow(entry: ReleaseEntry, onPlay: (WorkCard) -> Unit, onFavori
 private fun SavedPage(
     library: LocalLibraryStore,
     revision: Int,
+    engine: CorePlaybackEngine,
     onPlay: (WorkCard) -> Unit,
     onRefresh: () -> Unit,
     onLicense: () -> Unit
@@ -901,7 +920,7 @@ private fun SavedPage(
             }
         }
         if (section == 3) {
-            SettingsPage(onLicense = onLicense)
+            SettingsPage(engine = engine, onLicense = onLicense)
         } else if (rows.isEmpty()) {
             Text("这里还没有内容", color = MaterialTheme.colorScheme.onSurfaceVariant)
         } else {
@@ -939,26 +958,64 @@ private fun WorkRow(
 }
 
 @Composable
-private fun SettingsPage(onLicense: () -> Unit) {
-    val clipboard = LocalClipboardManager.current
+private fun SettingsPage(engine: CorePlaybackEngine, onLicense: () -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var decoderReport by remember { mutableStateOf("") }
+    var exportBusy by remember { mutableStateOf(false) }
+    var exportStatus by remember { mutableStateOf("") }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         Text("我的 · 诊断", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(8.dp))
         Text("Core: beixiaoguo-core-rust v1.0.0 · ABI 1")
         Text("新贝小果采用 Rust Core 单一运行时，媒体播放由 Media3 负责解码与渲染。")
         Spacer(Modifier.height(12.dp))
-        Button(onClick = { decoderReport = DecoderCapabilities.report() }, modifier = Modifier.fillMaxWidth()) { Text("检测本机视频解码器") }
-        OutlinedButton(onClick = { clipboard.setText(AnnotatedString(PlaybackDiagnostics.report())) }, modifier = Modifier.fillMaxWidth()) {
-            Text("复制脱敏播放诊断")
+        Button(onClick = { decoderReport = DecoderCapabilities.report() }, modifier = Modifier.fillMaxWidth()) {
+            Text("检测本机视频解码器")
         }
-        OutlinedButton(onClick = onLicense, modifier = Modifier.fillMaxWidth()) { Text("第三方许可证与声明") }
-        if (decoderReport.isNotBlank()) {
-            Text(decoderReport, Modifier.padding(top = 12.dp).heightIn(max = 400.dp).verticalScroll(rememberScrollState()),
-                style = MaterialTheme.typography.bodySmall)
+        OutlinedButton(
+            enabled = !exportBusy,
+            onClick = {
+                exportBusy = true
+                exportStatus = "正在收集完整日志并写入 Downloads…"
+                scope.launch {
+                    val result = runCatching {
+                        withContext(Dispatchers.IO) {
+                            PlaybackDiagnostics.exportToDownloads(context, engine.diagnosticsSnapshot())
+                        }
+                    }
+                    exportBusy = false
+                    exportStatus = result.fold(
+                        { if (it.publicDownloads) "已导出到公共下载目录：" + it.displayLocation
+                            else "公共 Downloads 不可用，已回退保存到应用目录：" + it.displayLocation },
+                        { "导出失败：" + (it.message ?: it.javaClass.simpleName) }
+                    )
+                    result.exceptionOrNull()?.let { PlaybackDiagnostics.recordThrowable("DIAGNOSTIC_EXPORT_FAILED", it) }
+                    PlaybackDiagnostics.record("DIAGNOSTIC_EXPORT_RESULT; " + exportStatus)
+                }
+            },
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text(if (exportBusy) "正在导出完整 DEBUG TXT…" else "导出完整 DEBUG TXT（全部会话 / HTTP / Core / 播放器）")
         }
-        Spacer(Modifier.height(12.dp))
-        Text("诊断不会记录完整播放 URL、Cookie、Token 或密钥。能力枚举不是实机播放保证。")
+        if (exportStatus.isNotBlank()) {
+            Text(exportStatus, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall)
+        }
+        Text(
+            "TXT 会尽可能收集完整会话日志、Core 请求/响应、首页解析、榜单、详情、播放选流、代理、Media3 状态、轨道/编码器信息和异常堆栈。日志保存在应用私有目录，导出文件优先写入 Downloads/Beixiaoguo。",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Text(
+            "隐私提醒：为排查问题，文件会保留原始媒体 URL、部分签名查询参数、作品/集数 ID、标题和 Core JSON；已识别的 Cookie、Authorization、Token、密钥字段会脱敏。请勿公开上传，只私下提供给项目维护者。",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.error
+        )
+        Spacer(Modifier.height(8.dp))
+        if (decoderReport.isNotBlank()) Text(decoderReport, style = MaterialTheme.typography.bodySmall)
+        OutlinedButton(onClick = onLicense, modifier = Modifier.fillMaxWidth()) {
+            Text("第三方许可证与声明")
+        }
     }
 }
 
