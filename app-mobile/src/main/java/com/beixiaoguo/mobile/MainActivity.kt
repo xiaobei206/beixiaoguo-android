@@ -120,6 +120,9 @@ private fun MobileRoot() {
     val scope = rememberCoroutineScope()
 
     var feed by remember { mutableStateOf<List<WorkCard>>(emptyList()) }
+    var feedCursor by remember { mutableStateOf("") }
+    var feedHasMore by remember { mutableStateOf(false) }
+    var feedLoadingMore by remember { mutableStateOf(false) }
     var loadError by remember { mutableStateOf("") }
     var danmakuComments by remember { mutableStateOf<List<DanmakuComment>>(emptyList()) }
     var danmakuEnabled by rememberSaveable { mutableStateOf(true) }
@@ -138,9 +141,34 @@ private fun MobileRoot() {
 
     suspend fun refreshFeed() {
         loadError = ""
-        runCatching { repository.discover("推荐") }
-            .onSuccess { feed = it }
+        feedCursor = ""
+        feedHasMore = false
+        runCatching { repository.discoverPage("推荐", "") }
+            .onSuccess { page ->
+                feed = page.items
+                feedCursor = page.cursor
+                feedHasMore = page.hasMore && page.cursor.isNotBlank()
+            }
             .onFailure { loadError = it.message ?: "目录请求失败" }
+    }
+
+    suspend fun loadMoreFeed() {
+        if (feedLoadingMore || !feedHasMore || feedCursor.isBlank()) return
+        val previousCursor = feedCursor
+        feedLoadingMore = true
+        try {
+            val page = repository.discoverPage("推荐", previousCursor)
+            feed = (feed + page.items).distinctBy { it.hardKey }
+            feedCursor = page.cursor
+            feedHasMore = page.hasMore && page.cursor.isNotBlank() && page.cursor != previousCursor
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            loadError = error.message ?: "推荐流加载更多失败"
+            feedHasMore = false
+        } finally {
+            feedLoadingMore = false
+        }
     }
 
     // Clicked cards are pinned into the single feed state machine; no parallel play path.
@@ -174,6 +202,15 @@ private fun MobileRoot() {
         }
     }
     val selectedCard = pagerCards.getOrNull(pagerState.currentPage)
+
+    LaunchedEffect(tab, pagerState.currentPage, pagerCards.size, feedHasMore, feedLoadingMore) {
+        if (tab == 0 && pagerCards.isNotEmpty() &&
+            pagerState.currentPage >= (pagerCards.size - 4).coerceAtLeast(0) &&
+            feedHasMore && !feedLoadingMore
+        ) {
+            loadMoreFeed()
+        }
+    }
 
     LaunchedEffect(tab, selectedCard?.hardKey, pendingPinKey) {
         if (tab != 0) {
@@ -403,7 +440,13 @@ private fun MobileRoot() {
         } else {
             Column(Modifier.fillMaxSize().padding(bottom = 64.dp).padding(horizontal = 16.dp, vertical = 12.dp)) {
                 when (tab) {
-                    1 -> RankPage(repository, onPlay = ::playWork)
+                    1 -> RankPage(
+                        repository = repository,
+                        library = library,
+                        libraryRevision = libraryRevision,
+                        onPlay = ::playWork,
+                        onFavorite = { card -> library.toggleFavorite(card); libraryRevision++ }
+                    )
                     2 -> NewReleasesPage(repository, onPlay = ::playWork, onFavorite = { card -> library.toggleFavorite(card); libraryRevision++ })
                     3 -> SavedPage(
                         library, libraryRevision, onPlay = ::playWork, onRefresh = { libraryRevision++ },
@@ -613,8 +656,15 @@ private fun SearchPage(
 }
 
 @Composable
-private fun RankPage(repository: CoreCatalogRepository, onPlay: (WorkCard) -> Unit) {
+private fun RankPage(
+    repository: CoreCatalogRepository,
+    library: LocalLibraryStore,
+    libraryRevision: Int,
+    onPlay: (WorkCard) -> Unit,
+    onFavorite: (WorkCard) -> Unit
+) {
     val scope = rememberCoroutineScope()
+    val favoriteKeys = remember(libraryRevision) { library.favorites().map { it.hardKey }.toSet() }
     var groups by remember { mutableStateOf<List<RankGroup>>(emptyList()) }
     var selectedId by rememberSaveable { mutableStateOf("") }
     var rows by remember { mutableStateOf<List<RankedWork>>(emptyList()) }
@@ -672,7 +722,7 @@ private fun RankPage(repository: CoreCatalogRepository, onPlay: (WorkCard) -> Un
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.Bold
                     )
-                    WorkRow(item.card, onPlay, onFavorite = {})
+                    WorkRow(item.card, onPlay, onFavorite, isFavorite = item.card.hardKey in favoriteKeys)
                     if (item.author.isNotBlank()) Text(item.author, color = MaterialTheme.colorScheme.onSurfaceVariant,
                         style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(start = 94.dp, bottom = 5.dp))
                     Divider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
@@ -832,7 +882,12 @@ private fun SavedPage(
 }
 
 @Composable
-private fun WorkRow(card: WorkCard, onPlay: (WorkCard) -> Unit, onFavorite: (WorkCard) -> Unit) {
+private fun WorkRow(
+    card: WorkCard,
+    onPlay: (WorkCard) -> Unit,
+    onFavorite: (WorkCard) -> Unit,
+    isFavorite: Boolean = false
+) {
     Row(Modifier.fillMaxWidth().padding(vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
         AsyncImage(model = card.coverUrl, contentDescription = null, modifier = Modifier.size(width = 82.dp, height = 112.dp),
             contentScale = ContentScale.Crop)
@@ -843,7 +898,7 @@ private fun WorkRow(card: WorkCard, onPlay: (WorkCard) -> Unit, onFavorite: (Wor
                 style = MaterialTheme.typography.bodySmall)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(onClick = { onPlay(card) }) { Text("播放") }
-                TextButton(onClick = { onFavorite(card) }) { Text("收藏") }
+                TextButton(onClick = { onFavorite(card) }) { Text(if (isFavorite) "已收藏" else "收藏") }
             }
         }
     }
