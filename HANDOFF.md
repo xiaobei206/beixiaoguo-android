@@ -1,0 +1,63 @@
+# HANDOFF — Beixiaoguo Android
+
+这是下一次 GPT 对话的根目录接力入口。新对话先读本文件，再读 docs/HANDOFF.md；必须从当前 main HEAD 和匹配的 CI 重新确认状态，不要依赖旧对话中的代码包或推测。
+
+## 仓库与执行约定
+
+- 仓库：https://github.com/xiaobei206/beixiaoguo-android
+- 主分支：main。每个任务先读取实际 HEAD SHA 和同一 SHA 对应的最新 Actions run。
+- 用户希望直接完成源码修改、回归测试和构建验证，不要只写规划，不要要求重复提供已经给出的日志。
+- 所有代码修改后核对 Unit tests、Build mobile and TV APKs、Upload debug APKs。当前 SHA 的 CI 未绿不得称构建通过；旧 SHA 绿灯不能代替新 SHA。
+- CI 通过不等于真机通过；Xiaomi / Huawei 设备结果必须有真实设备操作或诊断记录支持。
+
+## Core 固定项
+
+- 当前 Android 集成 beixiaoguo-core-rust v1.0.0。
+- Android AAR SHA-256：15deee2ac5867ef2c8094ca83f94c5bc2348e3ddb99a6944055b8609eaad0cc5。
+- 下载和校验脚本：scripts/fetch-core-aar.sh。
+- 构建使用仓库 Gradle Wrapper：./gradlew --no-daemon testDebugUnitTest，以及 ./gradlew --no-daemon :app-mobile:assembleDebug :app-tv:assembleDebug。
+- 外部明文 HTTP 视频默认拒绝，只允许 HTTPS 媒体与 Core loopback 代理；不可全局打开 cleartext。
+- 不将旧 Go Core 与 Rust Core 同时打包。Core 版本/Tag/AAR 都按不可变版本处理。
+
+## 必读源码与文档
+
+1. core-domain/src/main/java/com/beixiaoguo/domain/CoreCatalog.kt — 推荐/榜单/新剧目录 JSON 解析、分集解析、本地收藏。
+2. core-player/src/main/java/com/beixiaoguo/player/CorePlaybackEngine.kt — ResolvePlayback、流地址、代理、Media3 起播和诊断。
+3. app-mobile/src/main/java/com/beixiaoguo/mobile/MainActivity.kt — 推荐 VerticalPager、榜单、新剧与单一播放入口。
+4. app-tv/src/main/java/com/beixiaoguo/tv/TvActivity.kt — 电视端焦点、控制栏与播放宿主。
+5. docs/CORE_INTEGRATION.md、docs/FEATURE_MATRIX.md、docs/P0_DEVICE_VALIDATION.md、docs/HANDOFF.md。
+6. docs/GEMINI_REVIEW_PROMPT.md — Gemini 必须审查当前源码与当前 HEAD 对应 CI。
+
+## 当前 P0 实机故障
+
+设备 Xiaomi 24122RKC7C，Android API 37；APK 显示 Core v1.0.0 / ABI 1。
+
+- 推荐页打开后为空，显示重新加载。
+- 榜单报 beixiaoguo:catalog.rank_groups.tress:protocol，且 UI 还显示暂无榜单内容。
+- 新剧页能显示条目但点击播放失败。
+- 旧诊断只有 Terminal failure、layer=UNKNOWN、errorType=IllegalStateException；旧包没有足够的阶段信息。
+
+## 榜单根因线索（已检查固定 Core v1.0.0 源码）
+
+xiaobei206/beixiaoguo-core-rust 的 v1.0.0 中 crates/core-protocol/src/catalog.rs 的 preflight_rank_groups_tree 对整个响应 JSON 树设 512 个节点预算，超限映射 catalog.rank_groups.tree protocol error。Android 对该已知错误暂时回退到 Core v1.0.0 接受的数值默认 cell_id 7224069876808155173，并显示“经典榜（临时入口）”。golden fixtures 里的 book_rank_week / 2 是 rank_algo，不是 row 请求需要的数值 cell_id，不能原样复用。不要把临时 fallback 写成永久 Core 修复，也不要把网络失败都回退成静态榜单。若 rank rows 失败，应升级 Core 源码、测试、发行新不可变版本并同步修改 AAR SHA。
+
+## 代码修复目标与诊断要求
+
+- 首次没有已看记录时，推荐过滤器返回空不能抹掉有效原始推荐列表；首屏无条目但有游标时最多尝试 3 页；加载中不提前展示重新加载。
+- 榜单错误与“暂无榜单内容”不可同时展示。fallback 状态须可见，榜单内容仍由 Core 查询。
+- WorkDetail.diagnosticSummary 仅包含字段名、计数、成功标记等结构元数据，不包含原始 JSON/URL。
+- 播放日志需带 Stage=play_start、resolve_playback、parse_variants、proxy、media_source 和 exo_prepare；Terminal failure 要含 stage、异常类和脱敏 message。
+- URL 整体（包括路径及 query）、Cookie、Bearer、Token、密钥、X-BXG-Capability 都不得进入诊断明文。
+- 详情数组/分集 ID、stream URL、proxy URL 要兼容 Core 常见字段；明确处理 success=false / ok=false。
+
+## 新对话的操作步骤
+
+1. 读取当前 main HEAD SHA、最新 Actions run URL、每个关键 step 结论。
+2. 查完上述源码后，安装当前 SHA 对应 run 的 Debug APK 到 Xiaomi 设备复验推荐、榜单、新剧和播放。
+3. 仍失败时使用最新完整脱敏诊断，按最后的 Stage 确定失败点；不要凭一行 IllegalStateException 就判定解码问题。
+4. 修复期间补回归测试，并确认最新 SHA 的 CI 三个关键步骤全绿；提供准确 run URL 和 APK artifact 入口。
+5. Core 永久修复只能走新的不可变 Core 发行版本；不要覆盖 v1.0.0。
+
+## 尚未完成/不得宣称已验收
+
+真实媒体磁盘缓存、自定义 FFI DataSource、实际 1080p 预热下载、多源独立适配器、跨设备观看进度同步、正式签名 Release，以及 Xiaomi/Huawei 真机兼容性仍需另行实现或验收。

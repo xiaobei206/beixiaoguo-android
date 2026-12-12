@@ -60,6 +60,11 @@ class PlaybackPolicyTest {
         val bearerHeader = PlaybackDiagnostics.sanitize("Authorization: Bearer bearer_secret_123")
         assertFalse(bearerHeader.contains("bearer_secret_123"))
         assertTrue(bearerHeader.contains("Authorization=[REDACTED]"))
+
+        val pathSecret = PlaybackDiagnostics.sanitize("Core failed at https://private.example/path/secret-segment")
+        assertFalse(pathSecret.contains("private.example"))
+        assertFalse(pathSecret.contains("secret-segment"))
+        assertTrue(pathSecret.contains("[URL_REDACTED]"))
     }
 
     @Test fun variantShortSideParsesResolutionFromTitle() {

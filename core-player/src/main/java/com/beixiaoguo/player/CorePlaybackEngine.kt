@@ -18,6 +18,7 @@ import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import com.beixiaoguo.core.BeixiaoguoClient
+import com.beixiaoguo.core.CoreException
 import com.beixiaoguo.domain.Episode
 import com.beixiaoguo.domain.WorkDetail
 import kotlinx.coroutines.CancellationException
@@ -179,12 +180,14 @@ object PlaybackDiagnostics {
     private val secretParamRegex = Regex(
         """(?i)\b(access[_-]?token|refresh[_-]?token|token|secret|signature|sign|api[_-]?key|key)\s*[:=]\s*([^&\s,;]+)"""
     )
-    private val urlQueryRegex = Regex("""https?://[^\s?]+\?[^\s]+""")
+    private val urlQueryRegex = Regex("""(?i)\bhttps?://[^\s?]+\?[^\s]+""")
+    private val urlRegex = Regex("""(?i)\bhttps?://[^\s,;"<>]+""")
     private val newlineRegex = Regex("""[\r\n]+""")
 
     internal fun sanitize(message: String): String {
         var safe = message.take(500)
         safe = safe.replace(urlQueryRegex, "[URL_WITH_QUERY_REDACTED]")
+        safe = safe.replace(urlRegex, "[URL_REDACTED]")
         safe = safe.replace(secretHeaderRegex) { match ->
             val header = match.groupValues[1]
             "$header=[REDACTED]"
@@ -268,6 +271,9 @@ data class PlaybackSnapshot(
     val autoPlayNext: Boolean = true,
     val failureLayer: PlaybackFailureLayer? = null
 )
+
+private class PlaybackStageException(val stageName: String, cause: Throwable) :
+    IllegalStateException(cause.message ?: cause.javaClass.simpleName, cause)
 
 @OptIn(UnstableApi::class)
 class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
@@ -378,6 +384,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
         player.stop()
         requestStartedAt = SystemClock.elapsedRealtime()
         val episode = detail.episodes.getOrNull(activeEpisodeIndex)
+        PlaybackDiagnostics.record("Stage=play_start; episodeCount=" + detail.episodes.size + "; " + detail.diagnosticSummary)
         update { it.copy(status = "loading", message = "正在载入播放资源…",
             workId = detail.card.id, workTitle = detail.card.title,
             episodeId = episode?.id.orEmpty(), episodeTitle = episode?.title.orEmpty(),
@@ -385,36 +392,50 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
             isPlaying = false, variantTitle = "", decoderName = "", firstFrameMs = 0L,
             videoWidth = 0, videoHeight = 0, availableVariants = emptyList(), failureLayer = null) }
         if (episode == null) {
-            fail(IllegalStateException("No episode in series detail"), PlaybackFailureLayer.UNKNOWN)
+            fail("detail_empty_episodes", IllegalStateException("No episode in series detail"), PlaybackFailureLayer.UNKNOWN)
             return
         }
         if (episode.playabilityKnown && !episode.playable) {
-            fail(IllegalStateException("Episode is currently unavailable"), PlaybackFailureLayer.RESOURCE)
+            fail("episode_unplayable", IllegalStateException("Episode is currently unavailable"), PlaybackFailureLayer.RESOURCE)
             return
         }
 
         val taskEpoch = activeJobGeneration.incrementAndGet()
         activeJob = scope.launch {
+            var stage = "wait_previous_cancellation"
             try {
                 cancellation?.join()
                 if (token != generation.get()) return@launch
+                stage = "stop_previous_proxy"
+                PlaybackDiagnostics.record("Stage=" + stage)
                 stopProxySafely()
                 if (token != generation.get()) return@launch
                 val options = JSONObject().put("quality", "1080p")
                     .put("capabilities", DecoderCapabilities.jsonCapabilities())
                 // Native ResolvePlayback may block; it is intentionally not protected by the proxy mutex.
+                stage = "resolve_playback"
+                PlaybackDiagnostics.record("Stage=resolve_playback_start")
                 val raw = withContext(Dispatchers.IO) { core.resolvePlayback(episode.id, options.toString()) }
                 if (token != generation.get()) return@launch
+                PlaybackDiagnostics.record("Stage=resolve_playback_done; " + summarizeCoreJson(raw))
+                stage = "parse_variants"
                 val parsed = parseVariants(raw)
-                if (parsed.isEmpty()) throw IllegalStateException("Core 没有返回可用的播放地址")
+                PlaybackDiagnostics.record("Stage=parse_variants_done; count=" + parsed.size)
+                if (parsed.isEmpty()) throw IllegalStateException("Core returned no playable variants")
                 // parseVariants already preserves selected_stream priority. Never re-sort here.
                 variants = parsed
                 update { it.copy(availableVariants = variants.map { item -> item.title }) }
+                stage = "activate_variant"
+                PlaybackDiagnostics.record("Stage=activate_variant_start; index=0")
                 activateVariantLocked(token, 0)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Throwable) {
-                if (token == generation.get()) fail(error, PlaybackRecoveryPolicy.classify(error))
+                if (token == generation.get()) {
+                    val staged = error as? PlaybackStageException
+                    val failure = staged?.cause ?: error
+                    fail(staged?.stageName ?: stage, failure, PlaybackRecoveryPolicy.classify(failure))
+                }
             } finally {
                 if (token == generation.get() && taskEpoch == activeJobGeneration.get()) activeJob = null
             }
@@ -535,6 +556,8 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
     }
 
     private suspend fun activateVariantLocked(token: Long, index: Int) {
+        var diagnosticStage = "activate_variant"
+        try {
         if (token != generation.get()) return
         val variant = variants.getOrNull(index) ?: throw IllegalStateException("没有可尝试的播放档位")
         activeVariantIndex = index
@@ -544,22 +567,36 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
         if (resumePosition > 0L) pendingStartPositionMs = resumePosition
 
         update { it.copy(status = "loading", message = "尝试播放 " + variant.title, variantTitle = variant.title, failureLayer = null) }
+        PlaybackDiagnostics.record("Stage=activate_variant; index=" + index + "; protected=" + variant.protected)
+        diagnosticStage = "stop_previous_proxy"
         val prepared = proxyMutex.withLock {
             withContext(Dispatchers.IO) {
                 runCatching { core.stopMediaProxy() }
                 if (!variant.protected) {
                     PreparedSource(variant.url, variant.headers)
                 } else {
-                    val proxy = JSONObject(core.startMediaProxy(variant.url))
-                    val proxyUrl = proxy.optString("url")
-                    if (proxyUrl.isBlank()) throw IllegalStateException("Core 受保护媒体代理未返回地址")
-                    val headerObject = proxy.optJSONObject("headers") ?: JSONObject()
+                    PlaybackDiagnostics.record("Stage=proxy_start; index=" + index)
+                    diagnosticStage = "proxy_start"
+                    val rawProxy = core.startMediaProxy(variant.url)
+                    diagnosticStage = "proxy_response_parse"
+                    val proxy = JSONObject(rawProxy)
+                    val proxyData = proxy.optJSONObject("data") ?: proxy
+                    val proxyKeys = proxy.keys().asSequence().take(12).joinToString(",")
+                    if ((proxy.has("success") && !proxy.optBoolean("success", true)) ||
+                        (proxy.has("ok") && !proxy.optBoolean("ok", true))) {
+                        throw IllegalStateException("Core media proxy rejected: " + extractCoreError(proxy))
+                    }
+                    val proxyUrl = firstString(proxyData, "url", "proxy_url", "proxyUrl", "local_url", "localUrl", "stream_url", "streamUrl")
+                        .ifBlank { firstString(proxy, "url", "proxy_url", "proxyUrl", "local_url", "localUrl", "stream_url", "streamUrl") }
+                    val headerObject = proxyData.optJSONObject("headers") ?: proxy.optJSONObject("headers") ?: JSONObject()
                     val headers = mutableMapOf<String, String>()
                     val names = headerObject.keys()
                     while (names.hasNext()) {
                         val name = names.next()
                         headerObject.optString(name).takeIf { it.isNotBlank() }?.let { headers[name] = it }
                     }
+                    PlaybackDiagnostics.record("Stage=proxy_done; keys=[" + proxyKeys + "]; hasUrl=" + proxyUrl.isNotBlank() + "; headerCount=" + headers.size)
+                    if (proxyUrl.isBlank()) throw IllegalStateException("Core media proxy returned blank url; keys=[" + proxyKeys + "]")
                     PreparedSource(proxyUrl, headers)
                 }
             }
@@ -568,26 +605,43 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
             if (variant.protected) stopProxySafely()
             return
         }
+        diagnosticStage = "media_url_policy"
+        PlaybackDiagnostics.record("Stage=media_url_policy; allowed=" + PlaybackRecoveryPolicy.isAllowedMediaUrl(prepared.url))
         if (!PlaybackRecoveryPolicy.isAllowedMediaUrl(prepared.url)) {
             throw IllegalArgumentException("External cleartext HTTP media is blocked by the Android security policy")
         }
         val httpFactory = DefaultHttpDataSource.Factory().setConnectTimeoutMs(12_000).setReadTimeoutMs(20_000)
             .setAllowCrossProtocolRedirects(false).setDefaultRequestProperties(prepared.headers)
         val dataFactory = DefaultDataSource.Factory(appContext, httpFactory)
+        diagnosticStage = "media_source_create"
+        PlaybackDiagnostics.record("Stage=media_source_create")
         val mediaSource = DefaultMediaSourceFactory(dataFactory).createMediaSource(MediaItem.fromUri(prepared.url))
         if (resumePosition > 0L) pendingStartPositionMs = resumePosition
+        diagnosticStage = "player_set_media_source"
         player.setMediaSource(mediaSource)
         if (pendingStartPositionMs > 0L) player.seekTo(pendingStartPositionMs)
         requestStartedAt = SystemClock.elapsedRealtime()
+        diagnosticStage = "exo_prepare"
+        PlaybackDiagnostics.record("Stage=exo_prepare_start; resumeMs=" + pendingStartPositionMs)
         player.prepare()
         player.playWhenReady = true
         update { it.copy(status = "buffering", message = "正在等待首帧…", variantTitle = variant.title, failureLayer = null) }
-        PlaybackDiagnostics.record("Selected playback variant; protected=" + variant.protected + "; index=" + index)
+        PlaybackDiagnostics.record("Stage=exo_prepare_done; protected=" + variant.protected + "; index=" + index)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            throw PlaybackStageException(diagnosticStage, error)
+        }
     }
 
     private fun parseVariants(raw: String): List<PlaybackVariant> {
         val root = JSONObject(raw)
-        val payload = root.optJSONObject("data") ?: root
+        if ((root.has("success") && !root.optBoolean("success", true)) ||
+            (root.has("ok") && !root.optBoolean("ok", true))) {
+            throw IllegalStateException("Core resolvePlayback rejected: " + extractCoreError(root))
+        }
+        val outerData = root.optJSONObject("data")
+        val payload = outerData?.optJSONObject("data") ?: outerData ?: root
         // Core v1.0.0 returns { success, playback: { streams: [...] },
         // selected_stream: {...}, protection: {...}, diagnostics: {...} }.
         // Keep the Rust-selected variant first; only then try bounded compatible alternatives.
@@ -605,8 +659,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
         val protection = payload.optJSONObject("protection") ?: root.optJSONObject("protection")
         val payloadProtected = protection?.optBoolean("selected_stream_protected", false) ?: false
         val parsed = rows.mapNotNull { item ->
-            val url = firstString(item, "url", "main_url", "mainUrl", "play_url", "playUrl", "stream_url", "streamUrl")
-                .ifBlank { item.optJSONArray("url_list")?.optString(0).orEmpty() }
+            val url = extractStreamUrl(item)
             if (!url.startsWith("https://", true) && !url.startsWith("http://", true)) return@mapNotNull null
             val headers = mutableMapOf<String, String>()
             val headerObject = item.optJSONObject("headers")
@@ -634,11 +687,51 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
                 .orEmpty()
             PlaybackVariant(url, title, width, height, protected, headers, backup)
         }.distinctBy { it.url }
-        val selectedUrl = selected?.let {
-            firstString(it, "url", "main_url", "mainUrl", "play_url", "playUrl", "stream_url", "streamUrl")
-                .ifBlank { it.optJSONArray("url_list")?.optString(0).orEmpty() }
-        }.orEmpty()
+        val selectedUrl = selected?.let(::extractStreamUrl).orEmpty()
         return PlaybackVariantSelector.orderVariants(parsed, selectedUrl)
+    }
+
+    private fun extractStreamUrl(item: JSONObject): String {
+        val direct = firstString(item, "url", "main_url", "mainUrl", "play_url", "playUrl",
+            "stream_url", "streamUrl", "media_url", "mediaUrl", "video_url", "videoUrl", "src")
+        if (direct.isNotBlank()) return direct
+        val list = item.optJSONArray("url_list") ?: item.optJSONArray("urls") ?: return ""
+        for (index in 0 until list.length()) {
+            when (val entry = list.opt(index)) {
+                is String -> if (entry.isNotBlank()) return entry
+                is JSONObject -> firstString(entry, "url", "main_url", "play_url", "stream_url", "src")
+                    .takeIf { it.isNotBlank() }?.let { return it }
+            }
+        }
+        return ""
+    }
+
+    private fun extractCoreError(root: JSONObject): String {
+        val err = root.optJSONObject("error")
+        if (err != null) {
+            val code = firstString(err, "code", "kind", "type")
+            val message = firstString(err, "message", "detail", "reason")
+            return listOf(code, message).filter { it.isNotBlank() }.joinToString(":").ifBlank { "error_object" }
+        }
+        return firstString(root, "error", "error_code", "message", "code").ifBlank { "unspecified_core_error" }
+    }
+
+    private fun summarizeCoreJson(raw: String): String {
+        val root = runCatching { JSONObject(raw) }.getOrNull() ?: return "json=invalid;length=" + raw.length
+        val outerData = root.optJSONObject("data")
+        val data = outerData?.optJSONObject("data") ?: outerData ?: root
+        val playback = data.optJSONObject("playback") ?: root.optJSONObject("playback")
+        val selected = data.optJSONObject("selected_stream") ?: root.optJSONObject("selected_stream")
+        val streams = playback?.optJSONArray("streams") ?: data.optJSONArray("streams") ?: root.optJSONArray("streams")
+        val rootKeys = root.keys().asSequence().take(12).joinToString(",")
+        val dataKeys = if (data === root) "" else data.keys().asSequence().take(12).joinToString(",")
+        val selectedKeys = selected?.keys()?.asSequence()?.take(12)?.joinToString(",").orEmpty()
+        val stream0Keys = streams?.optJSONObject(0)?.keys()?.asSequence()?.take(12)?.joinToString(",").orEmpty()
+        val success = when { root.has("success") -> root.optBoolean("success", true).toString(); root.has("ok") -> root.optBoolean("ok", true).toString(); else -> "na" }
+        val error = if (success == "false") extractCoreError(root) else ""
+        return "rootKeys=[" + rootKeys + "];dataKeys=[" + dataKeys + "];success=" + success +
+            ";error=" + error.take(100) + ";streams=" + (streams?.length() ?: 0) +
+            ";selectedKeys=[" + selectedKeys + "];stream0Keys=[" + stream0Keys + "]"
     }
 
     private fun firstString(obj: JSONObject, vararg keys: String): String {
@@ -652,7 +745,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
 
     private fun handlePlaybackError(error: PlaybackException) {
         val layer = PlaybackRecoveryPolicy.classify(error)
-        PlaybackDiagnostics.record("Playback error; layer=" + layer + "; type=" + error.javaClass.simpleName + "; code=" + error.errorCode)
+        PlaybackDiagnostics.record("Playback error; stage=exo_player_error; layer=" + layer + "; type=" + error.javaClass.simpleName + "; code=" + error.errorCode + "; msg=" + (error.message ?: ""))
         val token = generation.get()
         if (layer == PlaybackFailureLayer.DECODER) {
             val next = PlaybackRecoveryPolicy.nextDecoderFallback(activeVariantIndex, variants.size, decoderFallbacks)
@@ -666,7 +759,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (fallbackError: Throwable) {
-                        if (token == generation.get()) fail(fallbackError, PlaybackRecoveryPolicy.classify(fallbackError))
+                        if (token == generation.get()) fail("recovery_fallback", fallbackError, PlaybackRecoveryPolicy.classify(fallbackError))
                     } finally {
                         if (token == generation.get() && taskEpoch == activeJobGeneration.get()) activeJob = null
                     }
@@ -690,7 +783,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (fallbackError: Throwable) {
-                        if (token == generation.get()) fail(fallbackError, PlaybackRecoveryPolicy.classify(fallbackError))
+                        if (token == generation.get()) fail("recovery_fallback", fallbackError, PlaybackRecoveryPolicy.classify(fallbackError))
                     } finally {
                         if (token == generation.get() && taskEpoch == activeJobGeneration.get()) activeJob = null
                     }
@@ -708,7 +801,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (retryError: Throwable) {
-                        if (token == generation.get()) fail(retryError, PlaybackRecoveryPolicy.classify(retryError))
+                        if (token == generation.get()) fail("network_retry", retryError, PlaybackRecoveryPolicy.classify(retryError))
                     } finally {
                         if (token == generation.get() && taskEpoch == activeJobGeneration.get()) activeJob = null
                     }
@@ -716,12 +809,25 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
                 return
             }
         }
-        fail(error, layer)
+        fail("exo_player_error", error, layer)
     }
 
-    private fun fail(error: Throwable, layer: PlaybackFailureLayer) {
-        update { it.copy(status = "failed", message = PlaybackRecoveryPolicy.userMessage(layer), isPlaying = false, failureLayer = layer) }
-        PlaybackDiagnostics.record("Terminal failure; layer=" + layer + "; errorType=" + error.javaClass.simpleName)
+    private fun fail(error: Throwable, layer: PlaybackFailureLayer) = fail("unspecified", error, layer)
+
+    private fun fail(stage: String, error: Throwable, layer: PlaybackFailureLayer) {
+        val staged = error as? PlaybackStageException
+        val effectiveStage = staged?.stageName ?: stage
+        val effectiveError = staged?.cause ?: error
+        update { it.copy(status = "failed", message = PlaybackRecoveryPolicy.userMessage(layer) + " [" + effectiveStage + "]", isPlaying = false, failureLayer = layer) }
+        val cause = effectiveError.cause
+        val causeText = if (cause == null) "" else ";cause=" + cause.javaClass.simpleName + ":" + diagnosticErrorText(cause)
+        PlaybackDiagnostics.record("Terminal failure; stage=" + effectiveStage + "; layer=" + layer +
+            "; errorType=" + effectiveError.javaClass.simpleName + "; msg=" + diagnosticErrorText(effectiveError) + causeText)
+    }
+
+    private fun diagnosticErrorText(error: Throwable): String = when (error) {
+        is CoreException -> error.code + ":" + (error.message ?: "")
+        else -> error.message ?: ""
     }
 
     private fun update(block: (PlaybackSnapshot) -> PlaybackSnapshot) { mutableState.value = block(mutableState.value) }

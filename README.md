@@ -24,7 +24,7 @@ GitHub Actions 使用仓库内 Gradle Wrapper，下载并校验固定版本的 C
 
 ## 重要文档
 
-先读 `docs/ARCHITECTURE.md`、`docs/CORE_INTEGRATION.md`、`docs/FEATURE_MATRIX.md`、`docs/P0_DEVICE_VALIDATION.md`、`docs/HANDOFF.md`。交给 Gemini 复审时使用 `docs/GEMINI_REVIEW_PROMPT.md`。CI 通过不等于华为电视实机验收。
+新对话接手先读仓库根目录 `HANDOFF.md`，再读 `docs/HANDOFF.md`、`docs/ARCHITECTURE.md`、`docs/CORE_INTEGRATION.md`、`docs/FEATURE_MATRIX.md`、`docs/P0_DEVICE_VALIDATION.md`。交给 Gemini 复审时使用 `docs/GEMINI_REVIEW_PROMPT.md`。CI 通过不等于华为电视实机验收。
 
 ## 许可边界
 

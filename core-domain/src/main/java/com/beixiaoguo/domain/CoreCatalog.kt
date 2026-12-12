@@ -2,6 +2,7 @@ package com.beixiaoguo.domain
 
 import android.content.Context
 import com.beixiaoguo.core.BeixiaoguoClient
+import com.beixiaoguo.core.CoreException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -50,7 +51,14 @@ data class Episode(
     val playable: Boolean = true,
     val playabilityKnown: Boolean = false
 )
-data class WorkDetail(val card: WorkCard, val episodes: List<Episode>, val synopsis: String = "", val rawJson: String = "{}")
+data class WorkDetail(
+    val card: WorkCard,
+    val episodes: List<Episode>,
+    val synopsis: String = "",
+    val rawJson: String = "{}",
+    /** JSON key names/counts only; must never contain media URLs or headers. */
+    val diagnosticSummary: String = ""
+)
 data class PlaybackProgress(val workId: String, val episodeId: String, val episodeIndex: Int, val positionMs: Long, val updatedAtMs: Long)
 data class FollowUpNotice(val card: WorkCard, val previousEpisodeCount: Int, val currentEpisodeCount: Int)
 
@@ -61,7 +69,24 @@ internal object EpisodeCountResolution {
             ?: fallback.coerceAtLeast(0)
 }
 data class CatalogPage(val items: List<WorkCard>, val cursor: String, val hasMore: Boolean)
-data class RankGroup(val id: String, val name: String)
+data class RankGroup(val id: String, val name: String, val isFallback: Boolean = false)
+
+/** Bounded fallback for the known Core v1.0.0 rank-groups tree preflight error. */
+internal object RankGroupFallbackPolicy {
+    private val defaults = listOf(
+        RankGroup("7224069876808155173", "经典榜（临时入口）", isFallback = true)
+    )
+
+    fun fallbackGroups(): List<RankGroup> = defaults
+
+    fun shouldFallback(message: String): Boolean {
+        val normalized = message.lowercase(Locale.ROOT)
+        return normalized.contains("catalog.rank_groups.tree") ||
+            normalized.contains("catalog.rank_groups.tress") ||
+            (normalized.contains("rank_groups") && normalized.contains("protocol") &&
+                (normalized.contains("tree") || normalized.contains("tress") || normalized.contains("node limit")))
+    }
+}
 data class RankedWork(val card: WorkCard, val rank: Int, val score: String = "", val author: String = "")
 data class RankPage(val items: List<RankedWork>, val hasMore: Boolean, val nextOffset: Int)
 data class ReleaseEntry(
@@ -266,11 +291,14 @@ class CoreCatalogRepository(private val core: BeixiaoguoClient, private val libr
         ensureReady()
         val raw = core.discoverCatalog(channel, cursor)
         val root = safeObject(raw)
-        val data = root.optJSONObject("data") ?: root
-        val next = firstText(listOf(data, root), "cursor", "next_cursor", "nextCursor", "next")
+        throwIfExplicitCoreFailure(root, "catalog.discover")
+        val outerData = root.optJSONObject("data")
+        val data = outerData?.optJSONObject("data") ?: outerData ?: root
+        val rows = listOfNotNull(data, outerData, root)
+        val next = firstText(rows, "cursor", "next_cursor", "nextCursor", "next")
         val hasMore = data.optBoolean(
             "has_more",
-            data.optBoolean("hasMore", root.optBoolean("has_more", next.isNotBlank()))
+            data.optBoolean("hasMore", firstBoolean(rows.drop(1), "has_more", next.isNotBlank()))
         )
         CatalogPage(
             items = applyFeedPolicy(parseCards(raw)),
@@ -354,17 +382,31 @@ class CoreCatalogRepository(private val core: BeixiaoguoClient, private val libr
 
     suspend fun rankGroups(): List<RankGroup> = withContext(Dispatchers.IO) {
         ensureReady()
-        val raw = core.catalogRankGroups()
+        val raw = try {
+            core.catalogRankGroups().also { value ->
+                throwIfExplicitCoreFailure(safeObject(value), "catalog.rank_groups")
+            }
+        } catch (error: Throwable) {
+            val coreCode = (error as? CoreException)?.code.orEmpty()
+            val diagnostic = coreCode + ":" + error.message.orEmpty()
+            if (RankGroupFallbackPolicy.shouldFallback(diagnostic) ||
+                RankGroupFallbackPolicy.shouldFallback(error.message.orEmpty())) {
+                return@withContext RankGroupFallbackPolicy.fallbackGroups()
+            }
+            throw error
+        }
         val root = safeObject(raw)
+        val outerData = root.optJSONObject("data")
+        val data = outerData?.optJSONObject("data") ?: outerData ?: root
         val array = runCatching { JSONArray(raw) }.getOrNull()
-            ?: root.optJSONArray("items")
-            ?: root.optJSONArray("groups")
-            ?: root.optJSONObject("data")?.optJSONArray("items")
+            ?: root.optJSONArray("data")
+            ?: outerData?.optJSONArray("data")
+            ?: firstArray(listOfNotNull(data, outerData, root), "items", "groups", "rank_groups", "rankGroups")
             ?: JSONArray()
         (0 until array.length()).mapNotNull { index ->
             val item = array.optJSONObject(index) ?: return@mapNotNull null
-            val id = firstText(listOf(item), "id", "cell_id", "cellId")
-            val name = firstText(listOf(item), "name", "title")
+            val id = firstText(listOf(item), "id", "cell_id", "cellId", "rank_algo", "rankAlgo")
+            val name = firstText(listOf(item), "name", "title", "rank_name", "rankName")
             if (id.isBlank() || name.isBlank()) null else RankGroup(id, name)
         }
     }
@@ -372,8 +414,9 @@ class CoreCatalogRepository(private val core: BeixiaoguoClient, private val libr
     suspend fun rankRows(groupId: String, offset: Int = 0): RankPage = withContext(Dispatchers.IO) {
         ensureReady()
         val root = safeObject(core.catalogRankRows(groupId, offset.coerceAtLeast(0)))
+        throwIfExplicitCoreFailure(root, "catalog.rank_rows")
         val data = root.optJSONObject("data") ?: root
-        val array = data.optJSONArray("items") ?: JSONArray()
+        val array = data.optJSONArray("items") ?: data.optJSONArray("list") ?: JSONArray()
         val items = (0 until array.length()).mapNotNull { index ->
             val item = array.optJSONObject(index) ?: return@mapNotNull null
             val id = firstText(listOf(item), "id", "series_id", "seriesId")
@@ -458,12 +501,15 @@ class CoreCatalogRepository(private val core: BeixiaoguoClient, private val libr
 
     private fun applyFeedPolicy(cards: List<WorkCard>): List<WorkCard> {
         if (cards.isEmpty()) return cards
+        val seenIds = library.seenIds()
         val request = JSONObject()
             .put("items", JSONArray().apply { cards.forEach { put(runCatching { JSONObject(it.rawJson) }.getOrDefault(JSONObject().put("id", it.id).put("title", it.title))) } })
-            .put("seen_ids", JSONArray(library.seenIds().toList())).put("limit", 40).put("max_seen_ids", 5000)
+            .put("seen_ids", JSONArray(seenIds.toList())).put("limit", 40).put("max_seen_ids", 5000)
         val filtered = runCatching { parseCards(core.filterForYouFeed(request.toString())) }.getOrDefault(cards)
+        // A first-run optional filter must not erase a valid Core recommendation page.
+        val candidates = if (filtered.isEmpty() && cards.isNotEmpty() && seenIds.isEmpty()) cards else filtered
         val keys = HashSet<String>()
-        return filtered.filter { card -> !library.isIgnored(card) }.filter { card ->
+        return candidates.filter { card -> !library.isIgnored(card) }.filter { card ->
             val key = ContentIdentity.softDedupKey(card.title, card.episodeCount)
             key.isBlank() || keys.add(key)
         }
@@ -471,66 +517,95 @@ class CoreCatalogRepository(private val core: BeixiaoguoClient, private val libr
 
     private fun parseDetail(raw: String, fallback: WorkCard?): WorkDetail {
         val root = safeObject(raw)
-        val data = root.optJSONObject("data") ?: root
-        val rows = listOfNotNull(data, data.optJSONObject("series"), data.optJSONObject("detail"), data.optJSONObject("work"))
+        throwIfExplicitCoreFailure(root, "catalog.detail")
+        val outerData = root.optJSONObject("data")
+        val data = outerData?.optJSONObject("data") ?: outerData ?: root
+        val rows = listOfNotNull(data, data.optJSONObject("series"), data.optJSONObject("detail"),
+            data.optJSONObject("work"), data.optJSONObject("catalog"), outerData, root)
         val title = firstText(rows, "title", "series_title", "name").ifBlank { fallback?.title ?: "未命名短剧" }
         val intro = firstText(rows, "description", "intro", "series_intro", "synopsis").ifBlank { fallback?.description.orEmpty() }
-        val cover = firstText(rows, "cover_url", "cover", "cover_uri", "series_cover", "coverUrl").ifBlank { fallback?.coverUrl.orEmpty() }
-        val id = firstText(rows, "id", "series_id", "seriesId").ifBlank { fallback?.id.orEmpty() }
-        val episodeArray = firstArray(rows, "episodes", "episode_list", "episodeList", "video_list", "items")
-            ?: root.optJSONArray("episodes") ?: JSONArray()
+        val cover = firstText(rows, "cover_url", "cover", "cover_uri", "series_cover", "coverUrl", "image_url", "thumb", "thumb_url").ifBlank { fallback?.coverUrl.orEmpty() }
+        val id = firstText(rows, "id", "series_id", "seriesId", "book_id", "bookId").ifBlank { fallback?.id.orEmpty() }
+        val episodeArray = firstArray(rows, "episodes", "episode_list", "episodeList", "episode_items", "episodeItems",
+            "video_list", "videoList", "video_items", "videoItems")
+            ?: firstArray(rows, "items", "list") ?: root.optJSONArray("episodes") ?: JSONArray()
         val episodes = (0 until episodeArray.length()).mapNotNull { index ->
             val obj = episodeArray.optJSONObject(index) ?: return@mapNotNull null
-            val episodeId = firstText(listOf(obj), "id", "episode_id", "episodeId", "vid", "video_id", "videoId")
+            val episodeRows = listOfNotNull(obj, obj.optJSONObject("episode"), obj.optJSONObject("video"),
+                obj.optJSONObject("video_detail"), obj.optJSONObject("videoDetail"))
+            val episodeId = firstText(episodeRows, "id", "episode_id", "episodeId", "item_id", "itemId", "vid", "video_id", "videoId")
             if (episodeId.isBlank()) return@mapNotNull null
-            val number = obj.optInt("number", obj.optInt("episode_number", index + 1)).coerceAtLeast(1)
-            val titleValue = firstText(listOf(obj), "title", "name", "episode_title")
-                .ifBlank { "第" + number + "集" }
-            val durationMs = obj.optLong("duration_ms").takeIf { it > 0 }
-                ?: obj.optLong("duration_seconds").takeIf { it > 0 }?.times(1000L)
-                ?: obj.optLong("duration").coerceAtLeast(0) * 1000L
-            Episode(
-                episodeId, titleValue, index, durationMs, obj.toString(),
+            val explicitNumber = firstInt(episodeRows, "number", "episode_number", "episodeNumber", "seq")
+            val number = explicitNumber.takeIf { it > 0 } ?: index + 1
+            val titleValue = firstText(episodeRows, "title", "name", "episode_title", "episodeTitle").ifBlank { "第" + number + "集" }
+            val durationMs = firstInt(episodeRows, "duration_ms", "durationMs").toLong().takeIf { it > 0 }
+                ?: firstInt(episodeRows, "duration_seconds", "durationSeconds").toLong().takeIf { it > 0 }?.times(1000L)
+                ?: firstInt(episodeRows, "duration").toLong().coerceAtLeast(0L) * 1000L
+            Episode(obj.optString("id").ifBlank { episodeId }, titleValue, index, durationMs, obj.toString(),
                 playable = obj.optBoolean("playable", true),
-                playabilityKnown = obj.optBoolean("playability_known", false)
-            )
+                playabilityKnown = obj.optBoolean("playability_known", obj.optBoolean("playabilityKnown", false)))
         }
-        val reportedEpisodeCount = firstInt(
-            rows, "episode_count", "episodeCount", "episode_cnt", "episodes_count", "total_episodes"
-        )
-        val episodeCount = EpisodeCountResolution.resolve(
-            reportedEpisodeCount, episodes.size, fallback?.episodeCount ?: 0
-        )
-        val card = WorkCard(
-            id, title, intro, cover, episodeCount,
-            fallback?.sourceId ?: "beixiaoguo-core", data.toString()
-        )
-        return WorkDetail(card, episodes, intro, root.toString())
+        val reportedEpisodeCount = firstInt(rows, "episode_count", "episodeCount", "episode_cnt",
+            "episodes_count", "total_episodes", "totalEpisodeCount")
+        val episodeCount = EpisodeCountResolution.resolve(reportedEpisodeCount, episodes.size, fallback?.episodeCount ?: 0)
+        val card = WorkCard(id, title, intro, cover, episodeCount, fallback?.sourceId ?: "beixiaoguo-core", data.toString())
+        val success = when {
+            root.has("success") -> root.optBoolean("success", true).toString()
+            root.has("ok") -> root.optBoolean("ok", true).toString()
+            else -> "na"
+        }
+        val errorObject = root.optJSONObject("error") ?: data.optJSONObject("error")
+        val error = if (errorObject != null) firstText(listOf(errorObject), "code", "kind", "type", "message", "detail")
+            else firstText(listOf(root, data), "error_code", "error", "code", "message")
+        val rootKeys = root.keys().asSequence().take(12).joinToString(",")
+        val dataKeys = if (data === root) "" else data.keys().asSequence().take(12).joinToString(",")
+        val firstEpisodeKeys = episodeArray.optJSONObject(0)?.keys()?.asSequence()?.take(12)?.joinToString(",").orEmpty()
+        val summary = "rootKeys=[" + rootKeys + "];dataKeys=[" + dataKeys + "];success=" + success +
+            ";error=" + error.take(80) + ";rawEpisodes=" + episodeArray.length() +
+            ";parsedEpisodes=" + episodes.size + ";firstEpisodeKeys=[" + firstEpisodeKeys + "]"
+        return WorkDetail(card, episodes, intro, root.toString(), diagnosticSummary = summary)
     }
-
     private fun parseCards(raw: String, arrayKey: String = "items"): List<WorkCard> {
         val root = safeObject(raw)
-        val data = root.optJSONObject("data") ?: root
-        val array = data.optJSONArray(arrayKey) ?: data.optJSONArray("list") ?: data.optJSONArray("series")
-            ?: root.optJSONArray(arrayKey) ?: JSONArray()
+        throwIfExplicitCoreFailure(root, "catalog.cards")
+        val outerData = root.optJSONObject("data")
+        val data = outerData?.optJSONObject("data") ?: outerData ?: root
+        val rows = listOfNotNull(data, outerData, root.optJSONObject("result"), root.optJSONObject("payload"), root)
+        val array = runCatching { JSONArray(raw) }.getOrNull() ?: root.optJSONArray("data") ?: firstArray(rows, arrayKey, "items", "list", "series", "feed", "cards", "works", "results", "videos") ?: JSONArray()
         val result = ArrayList<WorkCard>()
         for (index in 0 until array.length()) {
             val obj = array.optJSONObject(index) ?: continue
-            val rows = listOfNotNull(obj, obj.optJSONObject("series"), obj.optJSONObject("video_detail"),
+            val itemRows = listOfNotNull(obj, obj.optJSONObject("series"), obj.optJSONObject("video_detail"),
                 obj.optJSONObject("videoDetail"), obj.optJSONObject("detail"), obj.optJSONObject("work"))
-            val id = firstText(rows, "id", "series_id", "seriesId", "book_id", "bookId", "short_id", "vid")
-            val title = firstText(rows, "title", "series_title", "name", "seriesName")
+            val id = firstText(itemRows, "id", "series_id", "seriesId", "book_id", "bookId", "short_id", "vid", "item_id", "itemId")
+            val title = firstText(itemRows, "title", "series_title", "name", "seriesName", "book_name", "bookName", "video_title")
             if (id.isBlank() || title.isBlank()) continue
             result.add(WorkCard(
-                id, title, firstText(rows, "description", "intro", "series_intro", "synopsis"),
-                firstText(rows, "cover_url", "cover", "cover_uri", "series_cover", "coverUrl", "image_url", "thumb"),
-                firstInt(rows, "episode_count", "episodeCount", "episode_cnt", "episodes_count", "total_episodes"),
+                id, title, firstText(itemRows, "description", "intro", "series_intro", "synopsis"),
+                firstText(itemRows, "cover_url", "cover", "cover_uri", "series_cover", "coverUrl", "image_url", "thumb", "thumb_url"),
+                firstInt(itemRows, "episode_count", "episodeCount", "episode_cnt", "episodes_count", "total_episodes"),
                 "beixiaoguo-core", obj.toString()
             ))
         }
         return result
     }
 
+    private fun throwIfExplicitCoreFailure(root: JSONObject, operation: String) {
+        if ((root.has("success") && !root.optBoolean("success", true)) ||
+            (root.has("ok") && !root.optBoolean("ok", true))) {
+            val errorObject = root.optJSONObject("error")
+            val code = errorObject?.let { firstText(listOf(it), "code", "kind", "type") }.orEmpty()
+            val message = errorObject?.let { firstText(listOf(it), "message", "detail", "reason") }.orEmpty()
+                .ifBlank { firstText(listOf(root), "error", "error_code", "code", "message") }
+            val summary = listOf(code, message).filter { it.isNotBlank() }.joinToString(":").take(120)
+            throw IllegalStateException(operation + " failed" + if (summary.isBlank()) "" else ": " + summary)
+        }
+    }
+
+    private fun firstBoolean(rows: List<JSONObject>, key: String, fallback: Boolean): Boolean {
+        for (row in rows) if (row.has(key)) return row.optBoolean(key, fallback)
+        return fallback
+    }
     private fun parseStrings(raw: String, preferred: String? = null): List<String> {
         val root = safeObject(raw)
         val data = root.optJSONObject("data") ?: root

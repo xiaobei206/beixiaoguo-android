@@ -58,3 +58,31 @@
 复审提示已放在 `docs/GEMINI_REVIEW_PROMPT.md`。审计应重点核对 Core JSON 契约、HTTP callback 取消、播放任务代次、selected_stream 顺序、URL/日志安全、手机和 TV 生命周期、Gradle 实际运行结果及 P0 真机清单。
 
 不要将“CI 成功”描述成“所有视频和电视型号已经播放通过”。
+
+
+## 2026-12-12 手机实机故障接力（P0）
+
+### 设备与症状
+
+用户设备 Xiaomi 24122RKC7C，Android API 37，APK 显示 Core beixiaoguo-core-rust v1.0.0 / ABI 1。推荐页显示空页/重新加载；榜单报 beixiaoguo:catalog.rank_groups.tress:protocol 并同时显示暂无榜单内容；新剧列表可见，但点播失败。旧播放诊断只有 Terminal failure、layer=UNKNOWN 与 IllegalStateException，无法定位阶段。
+
+### 已证实的榜单原因
+
+固定 Core v1.0.0 的 crates/core-protocol/src/catalog.rs 中 preflight_rank_groups_tree 对整个榜单分组 JSON 树有 512 个节点预算；超预算映射为 catalog.rank_groups.tree protocol error。Android 的临时回退仅匹配该特定已知错误，回退到 Core v1.0.0 接受的数值默认 cell_id 7224069876808155173，并显示为单一“经典榜（临时入口）”。Golden fixtures 中的 book_rank_week / 2 是 rank_algo，不是榜单内容请求所需的数值 cell_id，不能直接拿来请求榜单行。它不是 Core 永久修复。若 rank rows 仍报错，须在 Rust Core 中修复有界解析、补回归测试并发行新的不可变版本，再更新 Android AAR pin 和 SHA。
+
+### 本次 Android 改动目标
+
+- 推荐：首次无已看历史时，过滤器结果为空不能清空有效原始推荐页；首屏空且有新游标时最多连续读取 3 页；加载期间不提前显示重新加载。
+- 榜单：只对已知 rank_groups tree/tress protocol 错误使用内置分组回退；普通网络错误不回退；真实加载错误不再同时显示暂无内容。
+- 播放：诊断包含 play_start、resolve_playback、parse_variants、proxy、media-source 与 ExoPlayer prepare 等阶段；末尾错误有 stage、异常类和脱敏后的 message。
+- 目录与播放器 JSON 适配：兼容常见 episode ID/数组、stream URL 和 proxy URL 字段；显式 success=false / ok=false 要转为清晰错误。
+- 绝不把媒体 URL 路径/query、Cookie、Bearer、Token、密钥、X-BXG-Capability 写入诊断。
+
+### 接手后必须完成的验证
+
+1. 从最新 main HEAD 找到完全匹配 SHA 的最新 Android Actions run，核对 Unit tests、Build mobile and TV APKs、Upload debug APKs 三步，不得使用旧 SHA 的成功结果代替。
+2. 安装对应 run 的最新 mobile Debug APK 到上述 Xiaomi 设备，实测推荐页、周榜、高分榜、新剧并至少播放一集。
+3. 若播放仍失败，复制完整脱敏诊断，重点读取 Terminal failure 的 stage 和之前最后一条 Stage；不要猜是解码器故障。
+4. 当前 Android 临时补丁若仍失败，要沿 Core v1.0.0 固定契约继续定位；任何 Core 修复必须产生新不可变版本，禁止覆盖 v1.0.0。
+
+实机验收仍未完成前，不得称所有播放故障已修复。

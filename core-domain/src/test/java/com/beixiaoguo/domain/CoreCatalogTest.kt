@@ -2,6 +2,8 @@ package com.beixiaoguo.domain
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CoreCatalogTest {
@@ -21,5 +23,13 @@ class CoreCatalogTest {
         assertEquals(12, EpisodeCountResolution.resolve(reported = 0, parsedPlayableEpisodes = 12, fallback = 48))
         assertEquals(48, EpisodeCountResolution.resolve(reported = 0, parsedPlayableEpisodes = 0, fallback = 48))
         assertEquals(0, EpisodeCountResolution.resolve(reported = 0, parsedPlayableEpisodes = 0, fallback = 0))
+    }
+
+    @Test fun rankGroupFallbackIsOnlyForTheKnownCoreTreeParserError() {
+        assertTrue(RankGroupFallbackPolicy.shouldFallback("beixiaoguo:catalog.rank_groups.tree:protocol"))
+        assertTrue(RankGroupFallbackPolicy.shouldFallback("beixiaoguo:catalog.rank_groups.tress:protocol"))
+        assertFalse(RankGroupFallbackPolicy.shouldFallback("HTTP timeout while loading catalog.rank_groups"))
+        assertEquals(listOf("7224069876808155173"), RankGroupFallbackPolicy.fallbackGroups().map { it.id })
+        assertTrue(RankGroupFallbackPolicy.fallbackGroups().all { it.isFallback })
     }
 }

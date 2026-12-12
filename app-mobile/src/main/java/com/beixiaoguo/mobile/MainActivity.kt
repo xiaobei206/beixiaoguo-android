@@ -120,6 +120,7 @@ private fun MobileRoot(lifecycleOwner: LifecycleOwner) {
     val scope = rememberCoroutineScope()
 
     var feed by remember { mutableStateOf<List<WorkCard>>(emptyList()) }
+    var feedLoading by remember { mutableStateOf(true) }
     var feedCursor by remember { mutableStateOf("") }
     var feedHasMore by remember { mutableStateOf(false) }
     var feedLoadingMore by remember { mutableStateOf(false) }
@@ -140,16 +141,33 @@ private fun MobileRoot(lifecycleOwner: LifecycleOwner) {
     var speedValue by remember { mutableFloatStateOf(1f) }
 
     suspend fun refreshFeed() {
+        feedLoading = true
         loadError = ""
+        feed = emptyList()
         feedCursor = ""
         feedHasMore = false
-        runCatching { repository.discoverPage("推荐", "") }
-            .onSuccess { page ->
-                feed = page.items
-                feedCursor = page.cursor
-                feedHasMore = page.hasMore && page.cursor.isNotBlank()
-            }
-            .onFailure { loadError = it.message ?: "目录请求失败" }
+        try {
+            var cursor = ""
+            var hasMore = false
+            var attempts = 0
+            do {
+                val previousCursor = cursor
+                val page = repository.discoverPage("推荐", cursor)
+                feed = (feed + page.items).distinctBy { it.hardKey }
+                cursor = page.cursor
+                hasMore = page.hasMore && cursor.isNotBlank() && cursor != previousCursor
+                attempts++
+            } while (feed.isEmpty() && hasMore && attempts < 3)
+            feedCursor = cursor
+            feedHasMore = hasMore
+            if (feed.isEmpty()) loadError = "推荐接口已响应，但暂未解析出可展示作品（已检查 " + attempts + " 页）"
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            loadError = error.message ?: "推荐目录请求失败"
+        } finally {
+            feedLoading = false
+        }
     }
 
     suspend fun loadMoreFeed() {
@@ -339,8 +357,16 @@ private fun MobileRoot(lifecycleOwner: LifecycleOwner) {
                 Column(Modifier.align(Alignment.Center).padding(28.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                     Text("贝小果", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
                     Spacer(Modifier.height(12.dp))
-                    Text(if (loadError.isBlank()) "正在寻找适合你的短剧…" else loadError)
-                    Button(onClick = { scope.launch { refreshFeed() } }) { Text("重新加载") }
+                    Text(
+                        when {
+                            feedLoading -> "正在连接贝小果核心并加载推荐…"
+                            loadError.isNotBlank() -> loadError
+                            else -> "暂时没有可展示的短剧"
+                        }
+                    )
+                    if (!feedLoading) {
+                        Button(onClick = { scope.launch { refreshFeed() } }) { Text("重新加载") }
+                    }
                 }
             } else {
                 VerticalPager(
@@ -698,6 +724,13 @@ private fun RankPage(
 
     Column(Modifier.fillMaxSize()) {
         Text("短剧榜单", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+        if (groups.any { it.isFallback }) {
+            Text(
+                "Core 榜单分组响应触发了解析上限，当前使用内置常见榜单入口；内容仍由 Core 请求。",
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MaterialTheme.typography.bodySmall
+            )
+        }
         if (groups.isNotEmpty()) {
             androidx.compose.foundation.lazy.LazyRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -711,7 +744,9 @@ private fun RankPage(
         }
         if (loading && rows.isEmpty()) Text("正在加载榜单…", Modifier.padding(vertical = 12.dp))
         if (error.isNotBlank()) Text(error, color = Color(0xFFFFB4AB), modifier = Modifier.padding(vertical = 8.dp))
-        if (rows.isEmpty() && !loading) Text("暂无榜单内容", color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (rows.isEmpty() && !loading && error.isBlank()) {
+            Text("暂无榜单内容", color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
         LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             items(rows, key = { it.card.hardKey }) { item ->
                 Column {
