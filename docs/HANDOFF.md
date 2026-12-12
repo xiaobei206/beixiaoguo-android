@@ -7,53 +7,54 @@
 ## 当前结构
 
 - core-ffi：官方 Core AAR、HTTP Host callback、单例 Core client
-- core-domain：Core 目录适配、作品身份、本地收藏/追更/历史/进度
-- core-player：Media3 播放器、解码能力快照、故障分类、有限重试、脱敏诊断
-- app-mobile：竖向信息流、搜索、选集、收藏、追更、历史、设置
-- app-tv：电视精选/继续观看、遥控器焦点、搜索、选集与播放
+- core-domain：Core 目录适配、作品身份、本地收藏/追更/历史/进度、榜单与新剧元数据
+- core-player：Media3 播放器、解码能力快照、错误码分类、取消代次、有限重试、URL 安全策略和脱敏诊断
+- app-mobile：单状态机竖向信息流、带游标加载更多、搜索/联想/热搜、榜单、新剧、我的和播放设置
+- app-tv：独立遥控器布局、自动隐藏控制栏、快捷 seek、解码诊断弹窗、精选/榜单/新剧预览
 
 ## 强约束
 
-- Core 发布 pin：v1.0.0，AAR SHA-256 15deee2ac5867ef2c8094ca83f94c5bc2348e3ddb99a6944055b8609eaad0cc5。
+- Core 发布 pin：v1.0.0，AAR SHA-256 `15deee2ac5867ef2c8094ca83f94c5bc2348e3ddb99a6944055b8609eaad0cc5`。
 - 最低 Android API 24，打包 ABI 仅 arm64-v8a 和 x86_64。
 - 不同时嵌入 Go Core。Core 通过 AAR 提供 Rust runtime。
-- lvguo-core 标注 GPL-3.0；本仓库仅参考公开架构思想，不复制其 Java/Kotlin 源文件。
-- 不在日志输出认证 URL、Cookie、Token、密钥或 X-BXG-Capability。
+- lvguo-core 标注 GPL-3.0；本仓库只参考公开的高层架构思路，不复制其 Java/Kotlin 源文件。
+- 不在日志输出认证 URL、Cookie、Token、Authorization Bearer、密钥或 X-BXG-Capability。
 - 不将标题软去重用作收藏、历史或剧集进度主键。
-- Core v1.0.0 代理只支持其文档声明的部分 ISO CENC cenc 布局，不能宣称支持所有 DRM/加密视频。
+- Core v1.0.0 代理只支持其文档声明的部分 ISO CENC `cenc` 布局，不能宣称支持所有 DRM/加密视频。
+- 外部明文 HTTP 视频 URL 默认拒绝；仅允许 HTTPS 媒体与本机 loopback 代理，不要为了兼容 CDN 全局开启 cleartext。
 
-## 已经提交到 main 的内容
+## 已完成的审计修复（以 main 当前源码为准）
 
-- 初始化多模块 Gradle 项目、README 和 MIT 应用代码许可。
-- Core Host callback / CoreClientProvider。
-- Core 目录、搜索建议、ForYou 去重和本地收藏/追更/历史/播放进度。
-- Media3 播放器、受保护媒体 Core proxy 接入、能力枚举、错误分层和有限重试。
-- 独立手机 Compose 信息流与五入口导航：推荐、榜单、新剧、我的、搜索；设置收在“我的”下。
-- 独立 TV Compose 遥控器宿主：继续观看、精选、榜单预览、新剧预览、收藏/追更、搜索、播放控制。
-- Canvas 弹幕渲染、有限分页加载与显示开关。
-- 本地“不感兴趣”反馈与前台追更扫描（仅对比已登记作品集数变化）。
-- 固定 Core AAR 下载与 SHA-256 验证脚本、Android CI 与 release workflow。
-- 本目录中的架构、Core 接入、功能矩阵和 P0 真机验收文档。
+- 修复 Kotlin 正则双转义造成的日志字符破坏与清晰度匹配失败；补充敏感 URL、Cookie、Authorization Bearer、capability 脱敏测试。
+- 播放器不再二次排序覆盖 Core 的 selected_stream；通过回归测试固定 selected stream 优先级。
+- 以活动 Job、Core.cancel/Host cancelAll 和任务代次保护处理快滑/切集/切画质；网络 ResolvePlayback 不再占用代理互斥区。
+- 恢复进度在首帧确认前保持，防止解码降级重播时回到 00:00。
+- 根据 Media3 PlaybackException.errorCode 区间分类网络、容器/解密、解码和输出错误；外部 HTTP 明文给出明确安全策略提示。
+- 解码能力报告记录横屏 1920×1080 和竖屏 1080×1920；Core 优先编码列表按硬件解码器生成。
+- 手机点播统一经 pending pin + VerticalPager 状态机，视频 TextureView 按视频宽高比布局。
+- TV 控制栏 5 秒无操作自动隐藏、遥控器焦点有明确请求，动作按钮使用 LazyRow，诊断文本用 AlertDialog。
+- 手机和 TV 在各自 Activity 的 ON_STOP 暂停并写入当前进度；LocalLibraryStore 使用有界内存缓存。
+- 手机 ForYou 使用 cursor 翻页；榜单收藏不再是空回调；Canvas 弹幕按倍速推进并按时间范围裁剪绘制。
+- 追更比较优先使用 Core 声明的总集数，不只看当前解析出的可播集数。
+- CI 与本地文档统一使用 Gradle Wrapper；README 与本提示文件路径已核验为仓库实际文件。
 
-## 下一步（先看 Actions）
+## 当前仍未完成
 
-1. 运行并检查 Android CI。若红灯，先修编译/依赖问题，再开始扩功能。
-2. 重点审查 Kotlin/Gradle 编译、Core JSON 结构解析、Host 网络 callback 的取消和错误响应。
-3. 目标华为电视与主力手机仍未完成云端实机验证，使用 P0_DEVICE_VALIDATION.md 逐条验收。
-4. 当前仍未完成的下一阶段：多源独立适配器、下一条实际媒体预热/缓存、推荐曝光和跳过事件、更强的追更续季发现、弹幕偏好持久化、观看记录导出与设备同步契约。
-5. Gemini 审核时提供当前 HEAD SHA、CI 运行链接、完整差异和 Core AAR SHA；不得要求审计模型推测本地实机结果。
+1. 实际媒体持久化磁盘缓存、Rust/FFI 批量 DataSource 和真实 1080p 预热下载。
+2. 多源独立适配器、跨源身份映射与推荐曝光/跳过/完播反馈闭环。
+3. 弹幕偏好持久化、导入导出和跨设备观看进度同步。
+4. Release 签名配置；release workflow 产物目前是 unsigned APK，不能称为正式签名发行包。
+5. 华为电视 ABI、旧版失败媒体样本、竖屏 1080p、HEVC 10-bit、CENC Range/Seek、20 集连播与手机 50 条快速滑动的实机验收。
 
-## Gemini 交叉审查提示
+## 下一步
 
-审查重点：
-- Core v1.0.0 AAR 调用契约与 Host callback JSON 是否一致；
-- DiscoverCatalog、GetSeriesDetail、ResolvePlayback 的 JSON 解析能否覆盖真实响应；
-- 受保护代理是否只用于 Core 标记 protected 的资源，capability 是否始终保密并在关闭时清理；
-- Compose 主线程、播放器切集/销毁和旧会话回调；
-- Media3 API 版本与 Kotlin 编译；
-- TV DPAD 焦点与手机竖屏快速滑动；
-- 日志脱敏、媒体 URL 不持久化、内容身份保守去重；
-- CI 是否真正执行，APK 是否成功生成；
-- 明确区分 CI 证据与华为电视实机证据。
+1. 先看 GitHub Actions 的最新 HEAD SHA 对应 run，确认单测、手机/TV APK 和 artifact 上传均通过。
+2. 按 `docs/P0_DEVICE_VALIDATION.md` 在真实目标设备做验收，保存脱敏日志与设备 ABI 输出。
+3. P0 真机通过后，再开始上面列出的多源、缓存、反馈闭环和同步项目。
+4. Gemini 审核时提供当前 HEAD SHA、最新 CI run URL、完整差异与 Core AAR SHA；不要把较早的成功 run 当作当前 HEAD，也不要让模型推测实机结果。
+
+## Gemini 复审入口
+
+复审提示已放在 `docs/GEMINI_REVIEW_PROMPT.md`。审计应重点核对 Core JSON 契约、HTTP callback 取消、播放任务代次、selected_stream 顺序、URL/日志安全、手机和 TV 生命周期、Gradle 实际运行结果及 P0 真机清单。
 
 不要将“CI 成功”描述成“所有视频和电视型号已经播放通过”。
