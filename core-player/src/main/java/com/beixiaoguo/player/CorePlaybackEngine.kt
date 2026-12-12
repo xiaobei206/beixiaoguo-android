@@ -340,6 +340,26 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
     }
     fun pauseOrResume() { if (player.isPlaying) player.pause() else player.play() }
     fun pause() { player.pause() }
+
+    /** Stop the current media request immediately when the feed selection changes. */
+    fun cancelCurrent() {
+        val token = generation.incrementAndGet()
+        player.playWhenReady = false
+        runCatching { player.stop() }
+        variants = emptyList()
+        update {
+            it.copy(status = "idle", message = "", isPlaying = false, positionMs = 0L,
+                availableVariants = emptyList(), failureLayer = null)
+        }
+        scope.launch {
+            operationMutex.withLock {
+                if (token == generation.get()) {
+                    withContext(Dispatchers.IO) { runCatching { core.stopMediaProxy() } }
+                }
+            }
+        }
+    }
+
     fun seekTo(positionMs: Long) { player.seekTo(positionMs.coerceAtLeast(0L)) }
     fun setSpeed(requested: Float) {
         val speed = (requested * 10).toInt().coerceIn(5, 50) / 10f
@@ -420,10 +440,24 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
 
     private fun parseVariants(raw: String): List<PlaybackVariant> {
         val root = JSONObject(raw)
-        val data = root.optJSONObject("data") ?: root
-        val array = data.optJSONArray("streams") ?: root.optJSONArray("streams")
-        val rows = if (array != null) (0 until array.length()).mapNotNull { array.optJSONObject(it) } else listOf(data)
-        return rows.mapNotNull { item ->
+        val payload = root.optJSONObject("data") ?: root
+        // Core v1.0.0 returns { success, playback: { streams: [...] },
+        // selected_stream: {...}, protection: {...}, diagnostics: {...} }.
+        // Keep the Rust-selected variant first; only then try bounded compatible alternatives.
+        val playback = payload.optJSONObject("playback") ?: root.optJSONObject("playback")
+        val selected = payload.optJSONObject("selected_stream") ?: root.optJSONObject("selected_stream")
+        val array = playback?.optJSONArray("streams")
+            ?: payload.optJSONArray("streams")
+            ?: root.optJSONArray("streams")
+        val streamRows = if (array != null) (0 until array.length()).mapNotNull { array.optJSONObject(it) } else emptyList()
+        val rows = buildList {
+            if (selected != null) add(selected)
+            addAll(streamRows)
+            if (isEmpty() && playback == null && selected == null) add(payload)
+        }
+        val protection = payload.optJSONObject("protection") ?: root.optJSONObject("protection")
+        val payloadProtected = protection?.optBoolean("selected_stream_protected", false) ?: false
+        val parsed = rows.mapNotNull { item ->
             val url = firstString(item, "url", "main_url", "mainUrl", "play_url", "playUrl", "stream_url", "streamUrl")
                 .ifBlank { item.optJSONArray("url_list")?.optString(0).orEmpty() }
             if (!url.startsWith("https://", true) && !url.startsWith("http://", true)) return@mapNotNull null
@@ -431,15 +465,26 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
             val headerObject = item.optJSONObject("headers")
             if (headerObject != null) {
                 val keys = headerObject.keys()
-                while (keys.hasNext()) { val key = keys.next(); headerObject.optString(key).takeIf { it.isNotBlank() }?.let { headers[key] = it } }
+                while (keys.hasNext()) {
+                    val key = keys.next()
+                    headerObject.optString(key).takeIf { it.isNotBlank() }?.let { headers[key] = it }
+                }
             }
-            val protectedByRoot = root.optBoolean("protected", root.optBoolean("is_protected", false))
+            val protectedByRoot = payload.optBoolean("protected", payload.optBoolean("is_protected", payloadProtected))
             val protected = item.optBoolean("protected", item.optBoolean("is_protected", protectedByRoot))
             val width = item.optInt("width", item.optInt("video_width", 0))
             val height = item.optInt("height", item.optInt("video_height", 0))
-            val title = firstString(item, "definition", "quality", "name", "gear").ifBlank { if (height > 0) height.toString() + "p" else "默认档位" }
+            val title = firstString(item, "definition", "quality", "name", "gear")
+                .ifBlank { if (height > 0) height.toString() + "p" else "默认档位" }
             PlaybackVariant(url, title, width, height, protected, headers)
         }.distinctBy { it.url }
+        val selectedUrl = selected?.let { firstString(it, "url", "main_url", "play_url") }.orEmpty()
+        return if (selectedUrl.isNotBlank()) {
+            parsed.sortedWith(compareBy<PlaybackVariant> { if (it.url == selectedUrl) 0 else 1 }
+                .thenByDescending { it.shortSide }.thenBy { it.title })
+        } else {
+            parsed.sortedWith(compareByDescending<PlaybackVariant> { it.shortSide }.thenBy { it.title })
+        }
     }
 
     private fun firstString(obj: JSONObject, vararg keys: String): String {

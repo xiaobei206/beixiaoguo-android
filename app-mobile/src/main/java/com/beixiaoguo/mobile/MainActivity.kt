@@ -152,6 +152,7 @@ private fun MobileRoot() {
             engine.pause()
         } else if (selectedCard != null) {
             if (playback.workId != selectedCard.id || playback.status == "idle") {
+                if (playback.workId != selectedCard.id) engine.cancelCurrent()
                 runCatching { repository.detail(selectedCard) }
                     .onSuccess { detail ->
                         activeDetail = detail
