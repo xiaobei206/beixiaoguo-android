@@ -53,6 +53,7 @@ class DanmakuOverlayView @JvmOverloads constructor(
     private var positioned: List<PositionedComment> = emptyList()
     private var playheadBaseMs = 0L
     private var playheadUpdatedAtMs = SystemClock.elapsedRealtime()
+    private var playbackSpeed = 1.0f
     private var playing = false
     private var overlayEnabled = true
     private var laneHeightPx = 0f
@@ -74,9 +75,10 @@ class DanmakuOverlayView @JvmOverloads constructor(
         invalidate()
     }
 
-    fun updatePlayback(positionMs: Long, isPlaying: Boolean, enabled: Boolean) {
+    fun updatePlayback(positionMs: Long, isPlaying: Boolean, enabled: Boolean, speed: Float = 1.0f) {
         playheadBaseMs = positionMs.coerceAtLeast(0L)
         playheadUpdatedAtMs = SystemClock.elapsedRealtime()
+        playbackSpeed = speed.coerceIn(0.5f, 5.0f)
         playing = isPlaying
         overlayEnabled = enabled
         removeCallbacks(frameTicker)
@@ -94,12 +96,15 @@ class DanmakuOverlayView @JvmOverloads constructor(
         if (!overlayEnabled || positioned.isEmpty() || width <= 0 || height <= 0) return
 
         val position = if (playing) {
-            playheadBaseMs + (SystemClock.elapsedRealtime() - playheadUpdatedAtMs).coerceAtLeast(0L)
+            playheadBaseMs + ((SystemClock.elapsedRealtime() - playheadUpdatedAtMs).coerceAtLeast(0L) * playbackSpeed).toLong()
         } else {
             playheadBaseMs
         }
         val currentWidth = width.toFloat()
-        for (item in positioned) {
+        val startIndex = firstIndexAtOrAfter((position - MAX_DURATION_MS).coerceAtLeast(0L))
+        for (index in startIndex until positioned.size) {
+            val item = positioned[index]
+            if (item.comment.offsetMs > position) break
             val ageMs = position - item.comment.offsetMs
             if (ageMs < 0L || ageMs >= item.durationMs) continue
             val progress = ageMs.toFloat() / item.durationMs.toFloat()
@@ -118,6 +123,16 @@ class DanmakuOverlayView @JvmOverloads constructor(
     override fun onDetachedFromWindow() {
         removeCallbacks(frameTicker)
         super.onDetachedFromWindow()
+    }
+
+    private fun firstIndexAtOrAfter(targetOffsetMs: Long): Int {
+        var low = 0
+        var high = positioned.size
+        while (low < high) {
+            val mid = (low + high) ushr 1
+            if (positioned[mid].comment.offsetMs < targetOffsetMs) low = mid + 1 else high = mid
+        }
+        return low
     }
 
     private fun rebuildLanes() {
@@ -139,7 +154,7 @@ class DanmakuOverlayView @JvmOverloads constructor(
             .forEach { comment ->
                 val textWidth = textPaint.measureText(comment.text)
                 val durationMs = (((width + textWidth) / (110f * density)) * 1000f)
-                    .toLong().coerceIn(2_800L, 18_000L)
+                    .toLong().coerceIn(2_800L, MAX_DURATION_MS)
                 var lane = busyUntil.indexOfFirst { it <= comment.offsetMs }
                 if (lane < 0) {
                     // Avoid a wall of simultaneous comments when all lanes are occupied.
@@ -156,5 +171,6 @@ class DanmakuOverlayView @JvmOverloads constructor(
     private companion object {
         const val FRAME_MS = 33L
         const val MAX_COMMENTS = 2_000
+        const val MAX_DURATION_MS = 18_000L
     }
 }

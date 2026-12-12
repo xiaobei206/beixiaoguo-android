@@ -20,8 +20,10 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import com.beixiaoguo.core.BeixiaoguoClient
 import com.beixiaoguo.domain.Episode
 import com.beixiaoguo.domain.WorkDetail
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -55,16 +57,19 @@ object DecoderCapabilities {
             val details = mimes.mapNotNull { mime ->
                 runCatching {
                     val caps = codec.getCapabilitiesForType(mime).videoCapabilities ?: return@runCatching null
+                    val landscape1080 = runCatching { caps.isSizeSupported(1920, 1080) }.getOrDefault(false)
+                    val portrait1080 = runCatching { caps.isSizeSupported(1080, 1920) }.getOrDefault(false)
                     mime + ":align=" + caps.widthAlignment + "x" + caps.heightAlignment +
-                        ",max=" + caps.supportedWidths.upper + "x" + caps.supportedHeights.upper
+                        ",max=" + caps.supportedWidths.upper + "x" + caps.supportedHeights.upper +
+                        ",1920x1080=" + landscape1080 + ",1080x1920=" + portrait1080
                 }.getOrNull()
             }
             DecoderRecord(codec.name, isHardware(codec), mimes, details)
         }.sortedWith(compareByDescending<DecoderRecord> { it.hardware }.thenBy { it.name })
     }
 
-    fun supportedCoreCodecLabels(): List<String> {
-        val mimes = enumerate().flatMap { it.mimeTypes }.toSet()
+    fun supportedCoreCodecLabels(hardwareOnly: Boolean = false): List<String> {
+        val mimes = enumerate().filter { !hardwareOnly || it.hardware }.flatMap { it.mimeTypes }.toSet()
         return buildList {
             if (MediaFormat.MIMETYPE_VIDEO_AVC in mimes) add("h264")
             if (MediaFormat.MIMETYPE_VIDEO_HEVC in mimes) add("hevc")
@@ -75,8 +80,11 @@ object DecoderCapabilities {
 
     fun jsonCapabilities(): JSONObject {
         val supported = supportedCoreCodecLabels()
-        return JSONObject().put("supported_codecs", JSONArray(supported))
-            .put("preferred_codecs", JSONArray(listOf("h264", "hevc", "av1").filter { it in supported }))
+        val hardware = supportedCoreCodecLabels(hardwareOnly = true)
+        return JSONObject()
+            .put("supported_codecs", JSONArray(supported))
+            .put("hardware_codecs", JSONArray(hardware))
+            .put("preferred_codecs", JSONArray(listOf("h264", "hevc", "av1").filter { it in hardware }))
     }
 
     fun report(): String = buildString {
@@ -107,13 +115,26 @@ object PlaybackRecoveryPolicy {
 
     fun networkRetryDelayMs(attempt: Int) = if (attempt <= 1) 750L else 1500L
 
+    internal fun classifyErrorCode(errorCode: Int): PlaybackFailureLayer? = when (errorCode) {
+        in 2000..2999 -> PlaybackFailureLayer.RESOURCE
+        in 3000..3999 -> PlaybackFailureLayer.CONTAINER_OR_DECRYPTION
+        in 4000..4999 -> PlaybackFailureLayer.DECODER
+        in 5000..5999 -> PlaybackFailureLayer.OUTPUT
+        in 6000..6999 -> PlaybackFailureLayer.CONTAINER_OR_DECRYPTION
+        in 7000..7999 -> PlaybackFailureLayer.OUTPUT
+        else -> null
+    }
+
     fun classify(error: Throwable): PlaybackFailureLayer {
+        if (error is PlaybackException) classifyErrorCode(error.errorCode)?.let { return it }
         val chain = generateSequence(error) { it.cause }.take(12).toList()
         val names = chain.joinToString(" ") { it.javaClass.name + " " + it.message.orEmpty() }.lowercase(Locale.ROOT)
         if (names.contains("decoderinitializationexception") || names.contains("mediacodec") ||
             names.contains("decoder failed") || names.contains("codec error")) return PlaybackFailureLayer.DECODER
-        if (names.contains("cenc") || names.contains("decrypt") || names.contains("mp4") ||
-            names.contains("extractor") || names.contains("malformed container")) return PlaybackFailureLayer.CONTAINER_OR_DECRYPTION
+        if (names.contains("parserexception") || names.contains("cenc") || names.contains("decrypt") ||
+            names.contains("mp4") || names.contains("extractor") || names.contains("malformed container")) {
+            return PlaybackFailureLayer.CONTAINER_OR_DECRYPTION
+        }
         if (chain.any { it is IOException } || names.contains("http") || names.contains("timeout") ||
             names.contains("connection")) return PlaybackFailureLayer.RESOURCE
         if (names.contains("surface") || names.contains("render") || names.contains("output")) return PlaybackFailureLayer.OUTPUT
@@ -139,13 +160,22 @@ object PlaybackDiagnostics {
     private const val LIMIT = 160
     private val lock = Any()
     private val rows = ArrayDeque<String>()
+    private val secretParamRegex = Regex(
+        """(?i)\\b(cookie|authorization|token|secret|signature|sign|key|x-bxg-capability)\\s*[:=]\\s*([^&\\s]+)"""
+    )
+    private val urlQueryRegex = Regex("""https?://[^\\s?]+\\?[^\\s]+""")
+    private val newlineRegex = Regex("""[\\r\\n]+""")
+
+    internal fun sanitize(message: String): String {
+        var safe = message.take(500)
+        safe = safe.replace(urlQueryRegex, "[URL_WITH_QUERY_REDACTED]")
+        safe = safe.replace(secretParamRegex, "$1=[REDACTED]")
+        return safe.replace(newlineRegex, " ")
+    }
 
     fun record(message: String) {
         val stamp = SimpleDateFormat("HH:mm:ss.SSS", Locale.ROOT).format(Date())
-        var safe = message.take(500)
-        safe = safe.replace(Regex("(?i)(cookie|authorization|token|secret|signature|sign|key)=([^&\\\\s]+)"), "$1=[REDACTED]")
-        safe = safe.replace(Regex("https?://[^\\\\s?]+\\\\?[^\\\\s]+"), "[URL_WITH_QUERY_REDACTED]")
-        safe = safe.replace(Regex("[\\\\r\\\\n]"), " ")
+        val safe = sanitize(message)
         synchronized(lock) {
             rows.addLast(stamp + " | " + safe)
             while (rows.size > LIMIT) rows.removeFirst()
@@ -174,8 +204,27 @@ data class PlaybackVariant(
     val alternateUrls: List<String> = emptyList()
 ) {
     val shortSide: Int get() = listOf(width, height).filter { it > 0 }.minOrNull()
-        ?: Regex("(\\\\d{3,4})p", RegexOption.IGNORE_CASE).find(title)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        ?: resolutionRegex.find(title)?.groupValues?.getOrNull(1)?.toIntOrNull()
         ?: 0
+
+    private companion object {
+        val resolutionRegex = Regex("""(\\d{3,4})p""", RegexOption.IGNORE_CASE)
+    }
+}
+
+internal object PlaybackVariantSelector {
+    fun orderVariants(parsed: List<PlaybackVariant>, selectedUrl: String): List<PlaybackVariant> {
+        val deduplicated = parsed.distinctBy { it.url }
+        return if (selectedUrl.isNotBlank()) {
+            deduplicated.sortedWith(
+                compareBy<PlaybackVariant> { if (it.url == selectedUrl) 0 else 1 }
+                    .thenByDescending { it.shortSide }
+                    .thenBy { it.title }
+            )
+        } else {
+            deduplicated.sortedWith(compareByDescending<PlaybackVariant> { it.shortSide }.thenBy { it.title })
+        }
+    }
 }
 
 data class PlaybackSnapshot(
@@ -205,8 +254,11 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
     private val appContext = context.applicationContext
     val player: ExoPlayer = ExoPlayer.Builder(appContext).build()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val operationMutex = Mutex()
+    private val coreControlScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val proxyMutex = Mutex()
     private val generation = AtomicLong(0L)
+    private var activeJob: Job? = null
+    private var cancellationJob: Job? = null
     private val mutableState = MutableStateFlow(PlaybackSnapshot())
     val state: StateFlow<PlaybackSnapshot> = mutableState.asStateFlow()
     private var activeDetail: WorkDetail? = null
@@ -257,6 +309,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
         player.addAnalyticsListener(object : AnalyticsListener {
             override fun onRenderedFirstFrame(eventTime: AnalyticsListener.EventTime, output: Any, renderTimeMs: Long) {
                 val elapsed = (SystemClock.elapsedRealtime() - requestStartedAt).coerceAtLeast(0L)
+                pendingStartPositionMs = 0L
                 update { it.copy(status = "playing", firstFrameMs = elapsed, message = "") }
                 PlaybackDiagnostics.record("First frame ms=" + elapsed)
             }
@@ -276,16 +329,21 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
         scope.launch {
             while (true) {
                 delay(500)
-                if (player.currentMediaItem != null) {
+                if (player.currentMediaItem != null && player.isPlaying) {
                     update { it.copy(positionMs = player.currentPosition.coerceAtLeast(0L),
-                        durationMs = player.duration.takeIf { d -> d > 0 } ?: it.durationMs, isPlaying = player.isPlaying) }
+                        durationMs = player.duration.takeIf { d -> d > 0 } ?: it.durationMs, isPlaying = true) }
                 }
             }
         }
     }
 
     fun play(detail: WorkDetail, episodeIndex: Int = 0, startPositionMs: Long = 0L) {
+        val previousJob = activeJob
+        val needsCoreCancellation = previousJob?.isActive == true
         val token = generation.incrementAndGet()
+        previousJob?.cancel()
+        val cancellation = if (needsCoreCancellation) scheduleCoreCancellation() else cancellationJob
+
         activeDetail = detail
         activeEpisodeIndex = episodeIndex.coerceIn(0, (detail.episodes.size - 1).coerceAtLeast(0))
         variants = emptyList()
@@ -302,7 +360,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
             episodeId = episode?.id.orEmpty(), episodeTitle = episode?.title.orEmpty(),
             episodeIndex = activeEpisodeIndex, positionMs = 0L, durationMs = episode?.durationMs ?: 0L,
             isPlaying = false, variantTitle = "", decoderName = "", firstFrameMs = 0L,
-            availableVariants = emptyList(), failureLayer = null) }
+            videoWidth = 0, videoHeight = 0, availableVariants = emptyList(), failureLayer = null) }
         if (episode == null) {
             fail(IllegalStateException("No episode in series detail"), PlaybackFailureLayer.UNKNOWN)
             return
@@ -311,22 +369,30 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
             fail(IllegalStateException("Episode is currently unavailable"), PlaybackFailureLayer.RESOURCE)
             return
         }
-        scope.launch {
-            operationMutex.withLock {
-                if (token != generation.get()) return@withLock
-                runCatching { withContext(Dispatchers.IO) { core.stopMediaProxy() } }
-                try {
-                    val options = JSONObject().put("quality", "1080p").put("capabilities", DecoderCapabilities.jsonCapabilities())
-                    val raw = withContext(Dispatchers.IO) { core.resolvePlayback(episode.id, options.toString()) }
-                    if (token != generation.get()) return@withLock
-                    val parsed = parseVariants(raw)
-                    if (parsed.isEmpty()) throw IllegalStateException("Core 没有返回可用的播放地址")
-                    variants = parsed.sortedWith(compareByDescending<PlaybackVariant> { it.shortSide }.thenBy { it.title })
-                    update { it.copy(availableVariants = variants.map { item -> item.title }) }
-                    activateVariantLocked(token, 0)
-                } catch (error: Throwable) {
-                    if (token == generation.get()) fail(error, PlaybackRecoveryPolicy.classify(error))
-                }
+
+        activeJob = scope.launch {
+            try {
+                cancellation?.join()
+                if (token != generation.get()) return@launch
+                stopProxySafely()
+                if (token != generation.get()) return@launch
+                val options = JSONObject().put("quality", "1080p")
+                    .put("capabilities", DecoderCapabilities.jsonCapabilities())
+                // Native ResolvePlayback may block; it is intentionally not protected by the proxy mutex.
+                val raw = withContext(Dispatchers.IO) { core.resolvePlayback(episode.id, options.toString()) }
+                if (token != generation.get()) return@launch
+                val parsed = parseVariants(raw)
+                if (parsed.isEmpty()) throw IllegalStateException("Core 没有返回可用的播放地址")
+                // parseVariants already preserves selected_stream priority. Never re-sort here.
+                variants = parsed
+                update { it.copy(availableVariants = variants.map { item -> item.title }) }
+                activateVariantLocked(token, 0)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                if (token == generation.get()) fail(error, PlaybackRecoveryPolicy.classify(error))
+            } finally {
+                if (token == generation.get()) activeJob = null
             }
         }
     }
@@ -346,23 +412,40 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
     fun pauseOrResume() { if (player.isPlaying) player.pause() else player.play() }
     fun pause() { player.pause() }
 
-    /** Stop the current media request immediately when the feed selection changes. */
+    /** Cancel the resolver/native HTTP callbacks without waiting behind their playback lock. */
     fun cancelCurrent() {
-        val token = generation.incrementAndGet()
+        generation.incrementAndGet()
+        activeJob?.cancel()
+        activeJob = null
         player.playWhenReady = false
         runCatching { player.stop() }
         variants = emptyList()
+        pendingStartPositionMs = 0L
+        activeDetail = null
         update {
             it.copy(status = "idle", message = "", isPlaying = false, positionMs = 0L,
                 availableVariants = emptyList(), failureLayer = null)
         }
-        scope.launch {
-            operationMutex.withLock {
-                if (token == generation.get()) {
-                    withContext(Dispatchers.IO) { runCatching { core.stopMediaProxy() } }
+        scheduleCoreCancellation()
+    }
+
+    suspend fun cancelCurrentAndAwait() {
+        cancelCurrent()
+        cancellationJob?.join()
+    }
+
+    private fun scheduleCoreCancellation(): Job {
+        val previous = cancellationJob
+        return coreControlScope.launch {
+            if (previous?.isActive == true) runCatching { previous.join() }
+            // Core.cancel invokes HostCallbacks.cancelAll(); do this before waiting for the proxy mutex.
+            runCatching { core.cancel() }
+            runCatching {
+                proxyMutex.withLock {
+                    runCatching { core.stopMediaProxy() }
                 }
             }
-        }
+        }.also { cancellationJob = it }
     }
 
     fun seekTo(positionMs: Long) { player.seekTo(positionMs.coerceAtLeast(0L)) }
@@ -382,14 +465,20 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
         decoderFallbacks = 0
         networkRetries = 0
         val token = generation.get()
-        scope.launch {
-            operationMutex.withLock {
-                if (token != generation.get()) return@withLock
-                runCatching { activateVariantLocked(token, index) }
-                    .onFailure { if (token == generation.get()) fail(it, PlaybackRecoveryPolicy.classify(it)) }
+        activeJob?.cancel()
+        activeJob = scope.launch {
+            try {
+                activateVariantLocked(token, index)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                if (token == generation.get()) fail(error, PlaybackRecoveryPolicy.classify(error))
+            } finally {
+                if (token == generation.get()) activeJob = null
             }
         }
     }
+
     fun attach(view: TextureView) { player.setVideoTextureView(view) }
     fun detach(view: TextureView) { player.clearVideoTextureView(view) }
     fun attach(view: SurfaceView) { player.setVideoSurfaceView(view) }
@@ -397,45 +486,64 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
 
     fun release() {
         generation.incrementAndGet()
+        activeJob?.cancel()
         runCatching { player.stop() }
         player.release()
         scope.cancel()
-        CoroutineScope(Dispatchers.IO).launch { runCatching { core.stopMediaProxy() } }
+        coreControlScope.launch {
+            runCatching { core.cancel() }
+            runCatching { proxyMutex.withLock { core.stopMediaProxy() } }
+            coreControlScope.cancel()
+        }
+    }
+
+    private suspend fun stopProxySafely() {
+        proxyMutex.withLock {
+            withContext(Dispatchers.IO) { runCatching { core.stopMediaProxy() } }
+        }
     }
 
     private suspend fun activateVariantLocked(token: Long, index: Int) {
         if (token != generation.get()) return
         val variant = variants.getOrNull(index) ?: throw IllegalStateException("没有可尝试的播放档位")
         activeVariantIndex = index
+        val resumePosition = player.currentPosition.takeIf { it > 0L }
+            ?: mutableState.value.positionMs.takeIf { it > 0L }
+            ?: pendingStartPositionMs
+        if (resumePosition > 0L) pendingStartPositionMs = resumePosition
+
         update { it.copy(status = "loading", message = "尝试播放 " + variant.title, variantTitle = variant.title, failureLayer = null) }
-        val prepared = withContext(Dispatchers.IO) {
-            runCatching { core.stopMediaProxy() }
-            if (!variant.protected) PreparedSource(variant.url, variant.headers) else {
-                val proxy = JSONObject(core.startMediaProxy(variant.url))
-                val proxyUrl = proxy.optString("url")
-                if (proxyUrl.isBlank()) throw IllegalStateException("Core 受保护媒体代理未返回地址")
-                val headerObject = proxy.optJSONObject("headers") ?: JSONObject()
-                val headers = mutableMapOf<String, String>()
-                val names = headerObject.keys()
-                while (names.hasNext()) {
-                    val name = names.next()
-                    headerObject.optString(name).takeIf { it.isNotBlank() }?.let { headers[name] = it }
+        val prepared = proxyMutex.withLock {
+            withContext(Dispatchers.IO) {
+                runCatching { core.stopMediaProxy() }
+                if (!variant.protected) {
+                    PreparedSource(variant.url, variant.headers)
+                } else {
+                    val proxy = JSONObject(core.startMediaProxy(variant.url))
+                    val proxyUrl = proxy.optString("url")
+                    if (proxyUrl.isBlank()) throw IllegalStateException("Core 受保护媒体代理未返回地址")
+                    val headerObject = proxy.optJSONObject("headers") ?: JSONObject()
+                    val headers = mutableMapOf<String, String>()
+                    val names = headerObject.keys()
+                    while (names.hasNext()) {
+                        val name = names.next()
+                        headerObject.optString(name).takeIf { it.isNotBlank() }?.let { headers[name] = it }
+                    }
+                    PreparedSource(proxyUrl, headers)
                 }
-                PreparedSource(proxyUrl, headers)
             }
         }
         if (token != generation.get()) {
-            if (variant.protected) withContext(Dispatchers.IO) { runCatching { core.stopMediaProxy() } }
+            if (variant.protected) stopProxySafely()
             return
         }
         val httpFactory = DefaultHttpDataSource.Factory().setConnectTimeoutMs(12_000).setReadTimeoutMs(20_000)
             .setAllowCrossProtocolRedirects(false).setDefaultRequestProperties(prepared.headers)
         val dataFactory = DefaultDataSource.Factory(appContext, httpFactory)
         val mediaSource = DefaultMediaSourceFactory(dataFactory).createMediaSource(MediaItem.fromUri(prepared.url))
-        val wantedPosition = if (mutableState.value.positionMs > 0L) mutableState.value.positionMs else pendingStartPositionMs
+        if (resumePosition > 0L) pendingStartPositionMs = resumePosition
         player.setMediaSource(mediaSource)
-        if (wantedPosition > 0L) player.seekTo(wantedPosition)
-        pendingStartPositionMs = 0L
+        if (pendingStartPositionMs > 0L) player.seekTo(pendingStartPositionMs)
         requestStartedAt = SystemClock.elapsedRealtime()
         player.prepare()
         player.playWhenReady = true
@@ -492,13 +600,11 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
                 .orEmpty()
             PlaybackVariant(url, title, width, height, protected, headers, backup)
         }.distinctBy { it.url }
-        val selectedUrl = selected?.let { firstString(it, "url", "main_url", "play_url") }.orEmpty()
-        return if (selectedUrl.isNotBlank()) {
-            parsed.sortedWith(compareBy<PlaybackVariant> { if (it.url == selectedUrl) 0 else 1 }
-                .thenByDescending { it.shortSide }.thenBy { it.title })
-        } else {
-            parsed.sortedWith(compareByDescending<PlaybackVariant> { it.shortSide }.thenBy { it.title })
-        }
+        val selectedUrl = selected?.let {
+            firstString(it, "url", "main_url", "mainUrl", "play_url", "playUrl", "stream_url", "streamUrl")
+                .ifBlank { it.optJSONArray("url_list")?.optString(0).orEmpty() }
+        }.orEmpty()
+        return PlaybackVariantSelector.orderVariants(parsed, selectedUrl)
     }
 
     private fun firstString(obj: JSONObject, vararg keys: String): String {
@@ -513,15 +619,23 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
     private fun handlePlaybackError(error: PlaybackException) {
         val layer = PlaybackRecoveryPolicy.classify(error)
         PlaybackDiagnostics.record("Playback error; layer=" + layer + "; type=" + error.javaClass.simpleName + "; code=" + error.errorCode)
+        val token = generation.get()
         if (layer == PlaybackFailureLayer.DECODER) {
             val next = PlaybackRecoveryPolicy.nextDecoderFallback(activeVariantIndex, variants.size, decoderFallbacks)
             if (next != null) {
                 decoderFallbacks++
-                val token = generation.get()
-                scope.launch { operationMutex.withLock {
-                    if (token == generation.get()) runCatching { activateVariantLocked(token, next) }
-                        .onFailure { if (token == generation.get()) fail(it, PlaybackRecoveryPolicy.classify(it)) }
-                } }
+                activeJob?.cancel()
+                activeJob = scope.launch {
+                    try {
+                        if (token == generation.get()) activateVariantLocked(token, next)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (fallbackError: Throwable) {
+                        if (token == generation.get()) fail(fallbackError, PlaybackRecoveryPolicy.classify(fallbackError))
+                    } finally {
+                        if (token == generation.get()) activeJob = null
+                    }
+                }
                 return
             }
         } else if (layer == PlaybackFailureLayer.RESOURCE) {
@@ -529,30 +643,37 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
             val backup = current?.alternateUrls?.firstOrNull()
             if (current != null && backup != null) {
                 variants = variants.toMutableList().also { rows ->
-                    rows[activeVariantIndex] = current.copy(
-                        url = backup,
-                        alternateUrls = current.alternateUrls.drop(1)
-                    )
+                    rows[activeVariantIndex] = current.copy(url = backup, alternateUrls = current.alternateUrls.drop(1))
                 }
                 networkRetries = 0
-                val token = generation.get()
                 PlaybackDiagnostics.record("Resource failed; switching to a supplied backup URL for the same rendition")
-                scope.launch {
-                    operationMutex.withLock {
-                        if (token == generation.get()) runCatching { activateVariantLocked(token, activeVariantIndex) }
-                            .onFailure { if (token == generation.get()) fail(it, PlaybackRecoveryPolicy.classify(it)) }
+                activeJob?.cancel()
+                activeJob = scope.launch {
+                    try {
+                        if (token == generation.get()) activateVariantLocked(token, activeVariantIndex)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (fallbackError: Throwable) {
+                        if (token == generation.get()) fail(fallbackError, PlaybackRecoveryPolicy.classify(fallbackError))
+                    } finally {
+                        if (token == generation.get()) activeJob = null
                     }
                 }
                 return
             }
             if (networkRetries < PlaybackRecoveryPolicy.MAX_NETWORK_RETRIES) {
                 networkRetries++
-                val token = generation.get()
-                scope.launch {
-                    delay(PlaybackRecoveryPolicy.networkRetryDelayMs(networkRetries))
-                    operationMutex.withLock {
-                        if (token == generation.get()) runCatching { activateVariantLocked(token, activeVariantIndex) }
-                            .onFailure { if (token == generation.get()) fail(it, PlaybackRecoveryPolicy.classify(it)) }
+                activeJob?.cancel()
+                activeJob = scope.launch {
+                    try {
+                        delay(PlaybackRecoveryPolicy.networkRetryDelayMs(networkRetries))
+                        if (token == generation.get()) activateVariantLocked(token, activeVariantIndex)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (retryError: Throwable) {
+                        if (token == generation.get()) fail(retryError, PlaybackRecoveryPolicy.classify(retryError))
+                    } finally {
+                        if (token == generation.get()) activeJob = null
                     }
                 }
                 return

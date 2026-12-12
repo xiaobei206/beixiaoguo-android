@@ -1,7 +1,9 @@
 package com.beixiaoguo.player
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
 
@@ -10,9 +12,50 @@ class PlaybackPolicyTest {
         assertEquals(PlaybackFailureLayer.RESOURCE, PlaybackRecoveryPolicy.classify(IOException("HTTP timeout")))
         assertNull(PlaybackRecoveryPolicy.nextDecoderFallback(0, 3, PlaybackRecoveryPolicy.MAX_DECODER_FALLBACKS))
     }
+
+    @Test fun errorCodeClassificationMatchesMedia3Ranges() {
+        assertEquals(PlaybackFailureLayer.RESOURCE, PlaybackRecoveryPolicy.classifyErrorCode(2004))
+        assertEquals(PlaybackFailureLayer.CONTAINER_OR_DECRYPTION, PlaybackRecoveryPolicy.classifyErrorCode(3001))
+        assertEquals(PlaybackFailureLayer.DECODER, PlaybackRecoveryPolicy.classifyErrorCode(4001))
+        assertEquals(PlaybackFailureLayer.OUTPUT, PlaybackRecoveryPolicy.classifyErrorCode(5002))
+        assertEquals(PlaybackFailureLayer.CONTAINER_OR_DECRYPTION, PlaybackRecoveryPolicy.classifyErrorCode(6002))
+        assertEquals(PlaybackFailureLayer.OUTPUT, PlaybackRecoveryPolicy.classifyErrorCode(7001))
+        assertEquals(null, PlaybackRecoveryPolicy.classifyErrorCode(9999))
+    }
+
     @Test fun decoderFallbackIsBounded() {
         assertEquals(1, PlaybackRecoveryPolicy.nextDecoderFallback(0, 3, 0))
         assertEquals(2, PlaybackRecoveryPolicy.nextDecoderFallback(1, 3, 1))
         assertNull(PlaybackRecoveryPolicy.nextDecoderFallback(2, 3, 2))
+    }
+
+    @Test fun diagnosticsSanitizationPreservesTextAndRedactsSecrets() {
+        assertEquals("Player state=running next=ready",
+            PlaybackDiagnostics.sanitize("Player state=running\nnext=ready"))
+
+        val leakedUrl = PlaybackDiagnostics.sanitize(
+            "Failed https://stream.example.com/v1/play.mp4?sign=abc123&token=xyz"
+        )
+        assertFalse(leakedUrl.contains("abc123"))
+        assertFalse(leakedUrl.contains("xyz"))
+        assertTrue(leakedUrl.contains("[URL_WITH_QUERY_REDACTED]"))
+
+        val leakedHeader = PlaybackDiagnostics.sanitize("header x-bxg-capability=secret_cap_value Cookie: sid999")
+        assertFalse(leakedHeader.contains("secret_cap_value"))
+        assertFalse(leakedHeader.contains("sid999"))
+    }
+
+    @Test fun variantShortSideParsesResolutionFromTitle() {
+        val v1080 = PlaybackVariant("https://a/1.mp4", "1080P 超清", 0, 0, false, emptyMap())
+        val v720 = PlaybackVariant("https://a/2.mp4", "720p", 0, 0, false, emptyMap())
+        assertEquals(1080, v1080.shortSide)
+        assertEquals(720, v720.shortSide)
+    }
+
+    @Test fun variantOrderingPreservesCoreSelectedStream() {
+        val high = PlaybackVariant("https://a/1080.mp4", "1080p", 1080, 1920, false, emptyMap())
+        val safe = PlaybackVariant("https://a/720.mp4", "720p", 720, 1280, false, emptyMap())
+        val ordered = PlaybackVariantSelector.orderVariants(listOf(high, safe), selectedUrl = safe.url)
+        assertEquals(safe.url, ordered.first().url)
     }
 }
