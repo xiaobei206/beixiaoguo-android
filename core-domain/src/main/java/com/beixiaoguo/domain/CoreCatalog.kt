@@ -1,0 +1,289 @@
+package com.beixiaoguo.domain
+
+import android.content.Context
+import com.beixiaoguo.core.BeixiaoguoClient
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.text.Normalizer
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+
+data class WorkCard(
+    val id: String,
+    val title: String,
+    val description: String = "",
+    val coverUrl: String = "",
+    val episodeCount: Int = 0,
+    /** Hard identities remain source-scoped; title similarity is only a display hint. */
+    val sourceId: String = "beixiaoguo-core",
+    val rawJson: String = "{}"
+) {
+    val hardKey: String get() = sourceId + ":" + id
+    fun storedJson(): String = JSONObject()
+        .put("id", id).put("title", title).put("description", description)
+        .put("cover_url", coverUrl).put("episode_count", episodeCount)
+        .put("source_id", sourceId).put("raw_json", rawJson).toString()
+
+    companion object {
+        fun fromStoredJson(value: JSONObject) = WorkCard(
+            id = value.optString("id"),
+            title = value.optString("title", "未命名短剧"),
+            description = value.optString("description"),
+            coverUrl = value.optString("cover_url"),
+            episodeCount = value.optInt("episode_count"),
+            sourceId = value.optString("source_id", "beixiaoguo-core"),
+            rawJson = value.optString("raw_json", "{}")
+        )
+    }
+}
+
+data class Episode(
+    val id: String,
+    val title: String,
+    val index: Int,
+    val durationMs: Long = 0L,
+    val rawJson: String = "{}"
+)
+data class WorkDetail(val card: WorkCard, val episodes: List<Episode>, val synopsis: String = "", val rawJson: String = "{}")
+data class PlaybackProgress(val workId: String, val episodeId: String, val episodeIndex: Int, val positionMs: Long, val updatedAtMs: Long)
+
+/** Do not use soft keys for persisted progress, bookmarks, or episode identity. */
+object ContentIdentity {
+    fun hardWorkKey(sourceId: String, sourceWorkId: String) = sourceId.trim() + ":" + sourceWorkId.trim()
+    fun hardEpisodeKey(sourceId: String, sourceEpisodeId: String) = sourceId.trim() + ":" + sourceEpisodeId.trim()
+    fun softDedupKey(title: String, episodeCount: Int): String {
+        val normalized = Normalizer.normalize(title, Normalizer.Form.NFKC)
+            .lowercase(Locale.ROOT).filter { it.isLetterOrDigit() }
+        return if (normalized.isBlank()) "" else normalized + "#" + episodeCount.coerceAtLeast(0)
+    }
+}
+
+/** Local-first library; only user actions/meaningful dwell mark content seen. */
+class LocalLibraryStore(context: Context) {
+    private val prefs = context.applicationContext.getSharedPreferences("beixiaoguo-library-v1", Context.MODE_PRIVATE)
+
+    @Synchronized fun isFavorite(card: WorkCard) = favorites().any { it.hardKey == card.hardKey }
+    @Synchronized fun isFollowing(card: WorkCard) = followUps().any { it.hardKey == card.hardKey }
+
+    @Synchronized fun toggleFavorite(card: WorkCard): Boolean {
+        val rows = favorites().toMutableList()
+        val removed = rows.removeAll { it.hardKey == card.hardKey }
+        if (!removed) rows.add(0, card)
+        saveCards("favorites", rows.take(500))
+        return !removed
+    }
+
+    @Synchronized fun toggleFollowUp(card: WorkCard): Boolean {
+        val rows = followUps().toMutableList()
+        val removed = rows.removeAll { it.hardKey == card.hardKey }
+        if (!removed) rows.add(0, card)
+        saveCards("followups", rows.take(500))
+        return !removed
+    }
+
+    @Synchronized fun favorites() = readCards("favorites")
+    @Synchronized fun followUps() = readCards("followups")
+    @Synchronized fun history() = readCards("history")
+
+    @Synchronized fun progress(workId: String): PlaybackProgress? {
+        val raw = prefs.getString("progress:" + workId, null) ?: return null
+        return runCatching {
+            val value = JSONObject(raw)
+            PlaybackProgress(workId, value.optString("episode_id"), value.optInt("episode_index"),
+                value.optLong("position_ms").coerceAtLeast(0L), value.optLong("updated_at_ms"))
+        }.getOrNull()
+    }
+
+    @Synchronized fun recordProgress(card: WorkCard, episodeId: String, episodeIndex: Int, positionMs: Long) {
+        prefs.edit().putString("progress:" + card.id, JSONObject()
+            .put("episode_id", episodeId).put("episode_index", episodeIndex.coerceAtLeast(0))
+            .put("position_ms", positionMs.coerceAtLeast(0L)).put("updated_at_ms", System.currentTimeMillis()).toString()).apply()
+        val rows = history().toMutableList()
+        rows.removeAll { it.hardKey == card.hardKey }
+        rows.add(0, card)
+        saveCards("history", rows.take(100))
+    }
+
+    @Synchronized fun seenIds(): Set<String> = prefs.getStringSet("feed_seen_ids", emptySet())?.toSet() ?: emptySet()
+    @Synchronized fun markFeedSeen(card: WorkCard) {
+        val ids = seenIds().toMutableSet()
+        ids.add(card.id)
+        if (ids.size > 5_000) {
+            val keep = ids.toList().takeLast(4_000).toSet()
+            ids.clear(); ids.addAll(keep)
+        }
+        prefs.edit().putStringSet("feed_seen_ids", ids).apply()
+    }
+
+    @Synchronized fun searchHistory(): List<String> = runCatching {
+        val array = JSONArray(prefs.getString("search_history", "[]"))
+        (0 until array.length()).mapNotNull { array.optString(it).takeIf(String::isNotBlank) }
+    }.getOrDefault(emptyList())
+
+    @Synchronized fun recordSearch(query: String) {
+        val value = query.trim().take(128)
+        if (value.isEmpty()) return
+        val rows = (listOf(value) + searchHistory().filterNot { it.equals(value, true) }).take(30)
+        prefs.edit().putString("search_history", JSONArray(rows).toString()).apply()
+    }
+
+    private fun readCards(key: String): List<WorkCard> = runCatching {
+        val array = JSONArray(prefs.getString(key, "[]"))
+        (0 until array.length()).mapNotNull { i -> runCatching { WorkCard.fromStoredJson(array.getJSONObject(i)) }.getOrNull() }
+    }.getOrDefault(emptyList())
+
+    private fun saveCards(key: String, rows: List<WorkCard>) {
+        val array = JSONArray()
+        rows.forEach { array.put(JSONObject(it.storedJson())) }
+        prefs.edit().putString(key, array.toString()).apply()
+    }
+}
+
+/** Calls Rust catalog/search/feed services; no parallel Go implementation is embedded. */
+class CoreCatalogRepository(private val core: BeixiaoguoClient, private val library: LocalLibraryStore) {
+    private val deviceReady = AtomicBoolean(false)
+
+    suspend fun discover(channel: String = "推荐"): List<WorkCard> = withContext(Dispatchers.IO) {
+        ensureReady()
+        applyFeedPolicy(parseCards(core.discoverCatalog(channel, "")))
+    }
+
+    suspend fun search(query: String): List<WorkCard> = withContext(Dispatchers.IO) {
+        ensureReady()
+        val q = query.trim()
+        if (q.isEmpty()) return@withContext emptyList()
+        library.recordSearch(q)
+        parseCards(core.searchCatalog(q, "", 30))
+    }
+
+    suspend fun detail(card: WorkCard): WorkDetail = detail(card.id, card)
+    suspend fun detail(workId: String, fallback: WorkCard? = null): WorkDetail = withContext(Dispatchers.IO) {
+        ensureReady()
+        parseDetail(core.getSeriesDetail(workId), fallback)
+    }
+
+    suspend fun suggestions(prefix: String): List<String> = withContext(Dispatchers.IO) {
+        if (prefix.isBlank()) return@withContext library.searchHistory().take(12)
+        val local = library.searchHistory().filter { it.contains(prefix, true) }
+        val remote = runCatching { parseStrings(core.searchSuggestions(prefix)) }.getOrDefault(emptyList())
+        val merged = runCatching {
+            val request = JSONObject().put("primary", JSONArray(remote.map { JSONObject().put("text", it) }))
+                .put("secondary", JSONArray(local.map { JSONObject().put("text", it) })).put("limit", 12)
+            parseStrings(core.mergeSearchSuggestions(request.toString()), "suggestions")
+        }.getOrDefault(remote + local)
+        merged.distinctBy { it.trim().lowercase(Locale.ROOT) }.take(12)
+    }
+
+    suspend fun hotSearch(): List<String> = withContext(Dispatchers.IO) {
+        runCatching { parseStrings(core.hotSearch()) }.getOrDefault(emptyList())
+    }
+
+    suspend fun newReleases(): List<WorkCard> = withContext(Dispatchers.IO) {
+        ensureReady()
+        parseCards(core.newReleases("", ""))
+    }
+
+    private fun ensureReady() {
+        if (deviceReady.get()) return
+        core.ensureActiveDevice()
+        deviceReady.set(true)
+    }
+
+    private fun applyFeedPolicy(cards: List<WorkCard>): List<WorkCard> {
+        if (cards.isEmpty()) return cards
+        val request = JSONObject()
+            .put("items", JSONArray().apply { cards.forEach { put(runCatching { JSONObject(it.rawJson) }.getOrDefault(JSONObject().put("id", it.id).put("title", it.title))) } })
+            .put("seen_ids", JSONArray(library.seenIds().toList())).put("limit", 40).put("max_seen_ids", 5000)
+        val filtered = runCatching { parseCards(core.filterForYouFeed(request.toString())) }.getOrDefault(cards)
+        val keys = HashSet<String>()
+        return filtered.filter { card ->
+            val key = ContentIdentity.softDedupKey(card.title, card.episodeCount)
+            key.isNotBlank() && keys.add(key)
+        }
+    }
+
+    private fun parseDetail(raw: String, fallback: WorkCard?): WorkDetail {
+        val root = safeObject(raw)
+        val data = root.optJSONObject("data") ?: root
+        val rows = listOfNotNull(data, data.optJSONObject("series"), data.optJSONObject("detail"), data.optJSONObject("work"))
+        val title = firstText(rows, "title", "series_title", "name").ifBlank { fallback?.title ?: "未命名短剧" }
+        val intro = firstText(rows, "description", "intro", "series_intro", "synopsis").ifBlank { fallback?.description.orEmpty() }
+        val cover = firstText(rows, "cover_url", "cover", "cover_uri", "series_cover", "coverUrl").ifBlank { fallback?.coverUrl.orEmpty() }
+        val id = firstText(rows, "id", "series_id", "seriesId").ifBlank { fallback?.id.orEmpty() }
+        val episodeArray = firstArray(rows, "episodes", "episode_list", "episodeList", "video_list", "items")
+            ?: root.optJSONArray("episodes") ?: JSONArray()
+        val episodes = (0 until episodeArray.length()).mapNotNull { index ->
+            val obj = episodeArray.optJSONObject(index) ?: return@mapNotNull null
+            val episodeId = firstText(listOf(obj), "id", "episode_id", "episodeId", "vid", "video_id", "videoId")
+            if (episodeId.isBlank()) return@mapNotNull null
+            val titleValue = firstText(listOf(obj), "title", "name", "episode_title")
+                .ifBlank { "第" + (index + 1) + "集" }
+            val durationMs = obj.optLong("duration_ms").takeIf { it > 0 } ?: obj.optLong("duration").coerceAtLeast(0) * 1000L
+            Episode(episodeId, titleValue, index, durationMs, obj.toString())
+        }
+        val card = WorkCard(id, title, intro, cover, episodes.size.takeIf { it > 0 } ?: fallback?.episodeCount ?: 0,
+            fallback?.sourceId ?: "beixiaoguo-core", data.toString())
+        return WorkDetail(card, episodes, intro, root.toString())
+    }
+
+    private fun parseCards(raw: String, arrayKey: String = "items"): List<WorkCard> {
+        val root = safeObject(raw)
+        val data = root.optJSONObject("data") ?: root
+        val array = data.optJSONArray(arrayKey) ?: data.optJSONArray("list") ?: data.optJSONArray("series")
+            ?: root.optJSONArray(arrayKey) ?: JSONArray()
+        val result = ArrayList<WorkCard>()
+        for (index in 0 until array.length()) {
+            val obj = array.optJSONObject(index) ?: continue
+            val rows = listOfNotNull(obj, obj.optJSONObject("series"), obj.optJSONObject("video_detail"),
+                obj.optJSONObject("videoDetail"), obj.optJSONObject("detail"), obj.optJSONObject("work"))
+            val id = firstText(rows, "id", "series_id", "seriesId", "book_id", "bookId", "short_id", "vid")
+            val title = firstText(rows, "title", "series_title", "name", "seriesName")
+            if (id.isBlank() || title.isBlank()) continue
+            result.add(WorkCard(
+                id, title, firstText(rows, "description", "intro", "series_intro", "synopsis"),
+                firstText(rows, "cover_url", "cover", "cover_uri", "series_cover", "coverUrl", "image_url", "thumb"),
+                firstInt(rows, "episode_count", "episodeCount", "episode_cnt", "episodes_count", "total_episodes"),
+                "beixiaoguo-core", obj.toString()
+            ))
+        }
+        return result
+    }
+
+    private fun parseStrings(raw: String, preferred: String? = null): List<String> {
+        val root = safeObject(raw)
+        val data = root.optJSONObject("data") ?: root
+        val array = preferred?.let { data.optJSONArray(it) } ?: data.optJSONArray("suggestions")
+            ?: data.optJSONArray("items") ?: data.optJSONArray("words") ?: root.optJSONArray("suggestions") ?: JSONArray()
+        return (0 until array.length()).mapNotNull { index ->
+            when (val value = array.opt(index)) {
+                is String -> value.takeIf(String::isNotBlank)
+                is JSONObject -> firstText(listOf(value), "text", "title", "word", "keyword").takeIf(String::isNotBlank)
+                else -> null
+            }
+        }
+    }
+
+    private fun safeObject(raw: String) = runCatching { JSONObject(raw) }.getOrDefault(JSONObject())
+    private fun firstText(rows: List<JSONObject>, vararg keys: String): String {
+        for (row in rows) for (key in keys) {
+            val value = row.opt(key)
+            if (value is String && value.isNotBlank()) return value
+            if (value is Number) return value.toString()
+        }
+        return ""
+    }
+    private fun firstInt(rows: List<JSONObject>, vararg keys: String): Int {
+        for (row in rows) for (key in keys) {
+            val value = row.opt(key)
+            if (value is Number) return value.toInt().coerceAtLeast(0)
+            if (value is String) value.toIntOrNull()?.let { return it.coerceAtLeast(0) }
+        }
+        return 0
+    }
+    private fun firstArray(rows: List<JSONObject>, vararg keys: String): JSONArray? {
+        for (row in rows) for (key in keys) row.optJSONArray(key)?.let { return it }
+        return null
+    }
+}
