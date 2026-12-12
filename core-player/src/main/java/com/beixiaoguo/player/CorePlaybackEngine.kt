@@ -1,0 +1,448 @@
+package com.beixiaoguo.player
+
+import android.content.Context
+import android.media.MediaCodecInfo
+import android.media.MediaCodecList
+import android.media.MediaFormat
+import android.os.Build
+import android.os.SystemClock
+import android.view.SurfaceView
+import android.view.TextureView
+import androidx.media3.common.AnalyticsListener
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import com.beixiaoguo.core.BeixiaoguoClient
+import com.beixiaoguo.domain.Episode
+import com.beixiaoguo.domain.WorkDetail
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.IOException
+import java.text.SimpleDateFormat
+import java.util.ArrayDeque
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
+
+data class DecoderRecord(val name: String, val hardware: Boolean, val mimeTypes: List<String>, val details: List<String>)
+
+object DecoderCapabilities {
+    fun enumerate(): List<DecoderRecord> {
+        val infos = runCatching { MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos }.getOrDefault(emptyArray())
+        return infos.filterNot { it.isEncoder }.mapNotNull { codec ->
+            val mimes = codec.supportedTypes.map { it.lowercase(Locale.ROOT) }.filter {
+                it == MediaFormat.MIMETYPE_VIDEO_AVC || it == MediaFormat.MIMETYPE_VIDEO_HEVC ||
+                    it == "video/av01" || it == "video/x-vnd.on2.vp9"
+            }
+            if (mimes.isEmpty()) return@mapNotNull null
+            val details = mimes.mapNotNull { mime ->
+                runCatching {
+                    val caps = codec.getCapabilitiesForType(mime).videoCapabilities ?: return@runCatching null
+                    mime + ":align=" + caps.widthAlignment + "x" + caps.heightAlignment +
+                        ",max=" + caps.supportedWidths.upper + "x" + caps.supportedHeights.upper
+                }.getOrNull()
+            }
+            DecoderRecord(codec.name, isHardware(codec), mimes, details)
+        }.sortedWith(compareByDescending<DecoderRecord> { it.hardware }.thenBy { it.name })
+    }
+
+    fun supportedCoreCodecLabels(): List<String> {
+        val mimes = enumerate().flatMap { it.mimeTypes }.toSet()
+        return buildList {
+            if (MediaFormat.MIMETYPE_VIDEO_AVC in mimes) add("h264")
+            if (MediaFormat.MIMETYPE_VIDEO_HEVC in mimes) add("hevc")
+            if ("video/av01" in mimes) add("av1")
+            if ("video/x-vnd.on2.vp9" in mimes) add("vp9")
+        }
+    }
+
+    fun jsonCapabilities(): JSONObject {
+        val supported = supportedCoreCodecLabels()
+        return JSONObject().put("supported_codecs", JSONArray(supported))
+            .put("preferred_codecs", JSONArray(listOf("h264", "hevc", "av1").filter { it in supported }))
+    }
+
+    fun report(): String = buildString {
+        appendLine("Beixiaoguo decoder capability snapshot")
+        appendLine("Device: " + Build.MANUFACTURER + " " + Build.MODEL + " / Android API " + Build.VERSION.SDK_INT)
+        appendLine("Capability enumeration is advisory; real playback on the target device is the acceptance test.")
+        enumerate().forEach { row ->
+            appendLine((if (row.hardware) "[HW] " else "[SW/unknown] ") + row.name)
+            row.details.forEach { appendLine("  " + it) }
+        }
+    }
+
+    private fun isHardware(codec: MediaCodecInfo): Boolean {
+        if (Build.VERSION.SDK_INT >= 29) {
+            return runCatching { codec.isHardwareAccelerated && !codec.isSoftwareOnly }.getOrDefault(false)
+        }
+        val name = codec.name.lowercase(Locale.ROOT)
+        return !(name.startsWith("omx.google.") || name.startsWith("c2.android.") ||
+            name.startsWith("omx.ffmpeg.") || name.startsWith("c2.ffmpeg.") || name.contains(".sw"))
+    }
+}
+
+enum class PlaybackFailureLayer { RESOURCE, CONTAINER_OR_DECRYPTION, DECODER, OUTPUT, UNKNOWN }
+
+object PlaybackRecoveryPolicy {
+    const val MAX_NETWORK_RETRIES = 1
+    const val MAX_DECODER_FALLBACKS = 2
+
+    fun networkRetryDelayMs(attempt: Int) = if (attempt <= 1) 750L else 1500L
+
+    fun classify(error: Throwable): PlaybackFailureLayer {
+        val chain = generateSequence(error) { it.cause }.take(12).toList()
+        val names = chain.joinToString(" ") { it.javaClass.name + " " + it.message.orEmpty() }.lowercase(Locale.ROOT)
+        if (names.contains("decoderinitializationexception") || names.contains("mediacodec") ||
+            names.contains("decoder failed") || names.contains("codec error")) return PlaybackFailureLayer.DECODER
+        if (names.contains("cenc") || names.contains("decrypt") || names.contains("mp4") ||
+            names.contains("extractor") || names.contains("malformed container")) return PlaybackFailureLayer.CONTAINER_OR_DECRYPTION
+        if (chain.any { it is IOException } || names.contains("http") || names.contains("timeout") ||
+            names.contains("connection")) return PlaybackFailureLayer.RESOURCE
+        if (names.contains("surface") || names.contains("render") || names.contains("output")) return PlaybackFailureLayer.OUTPUT
+        return PlaybackFailureLayer.UNKNOWN
+    }
+
+    fun nextDecoderFallback(currentIndex: Int, variantCount: Int, attempts: Int): Int? {
+        if (attempts >= MAX_DECODER_FALLBACKS) return null
+        return (currentIndex + 1).takeIf { it < variantCount }
+    }
+
+    fun userMessage(layer: PlaybackFailureLayer): String = when (layer) {
+        PlaybackFailureLayer.RESOURCE -> "资源请求失败，请检查网络或重试"
+        PlaybackFailureLayer.CONTAINER_OR_DECRYPTION -> "媒体容器或解密处理失败"
+        PlaybackFailureLayer.DECODER -> "当前设备无法解码此档位"
+        PlaybackFailureLayer.OUTPUT -> "视频画面输出异常，请重试播放"
+        PlaybackFailureLayer.UNKNOWN -> "播放失败，请查看诊断信息"
+    }
+}
+
+/** In-memory ring only. Never record credential-bearing URLs, headers, cookies, tokens or keys. */
+object PlaybackDiagnostics {
+    private const val LIMIT = 160
+    private val lock = Any()
+    private val rows = ArrayDeque<String>()
+
+    fun record(message: String) {
+        val stamp = SimpleDateFormat("HH:mm:ss.SSS", Locale.ROOT).format(Date())
+        var safe = message.take(500)
+        safe = safe.replace(Regex("(?i)(cookie|authorization|token|secret|signature|sign|key)=([^&\\\\s]+)"), "$1=[REDACTED]")
+        safe = safe.replace(Regex("https?://[^\\\\s?]+\\\\?[^\\\\s]+"), "[URL_WITH_QUERY_REDACTED]")
+        safe = safe.replace(Regex("[\\\\r\\\\n]"), " ")
+        synchronized(lock) {
+            rows.addLast(stamp + " | " + safe)
+            while (rows.size > LIMIT) rows.removeFirst()
+        }
+    }
+
+    fun report(): String = synchronized(lock) {
+        buildString {
+            appendLine("Beixiaoguo Android playback diagnostics")
+            appendLine("Device: " + Build.MANUFACTURER + " " + Build.MODEL)
+            appendLine("Android API: " + Build.VERSION.SDK_INT)
+            appendLine("Core: beixiaoguo-core-rust v1.0.0 / ABI 1")
+            appendLine("Values are sanitized; this report does not include media URLs or credentials.")
+            rows.forEach { appendLine(it) }
+        }
+    }
+}
+
+data class PlaybackVariant(
+    val url: String,
+    val title: String,
+    val width: Int,
+    val height: Int,
+    val protected: Boolean,
+    val headers: Map<String, String>
+) {
+    val shortSide: Int get() = listOf(width, height).filter { it > 0 }.minOrNull()
+        ?: Regex("(\\\\d{3,4})p", RegexOption.IGNORE_CASE).find(title)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        ?: 0
+}
+
+data class PlaybackSnapshot(
+    val status: String = "idle",
+    val message: String = "",
+    val workId: String = "",
+    val workTitle: String = "",
+    val episodeId: String = "",
+    val episodeTitle: String = "",
+    val episodeIndex: Int = 0,
+    val positionMs: Long = 0L,
+    val durationMs: Long = 0L,
+    val isPlaying: Boolean = false,
+    val speed: Float = 1.0f,
+    val variantTitle: String = "",
+    val decoderName: String = "",
+    val videoWidth: Int = 0,
+    val videoHeight: Int = 0,
+    val firstFrameMs: Long = 0L,
+    val failureLayer: PlaybackFailureLayer? = null
+)
+
+@OptIn(UnstableApi::class)
+class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
+    private val appContext = context.applicationContext
+    val player: ExoPlayer = ExoPlayer.Builder(appContext).build()
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val operationMutex = Mutex()
+    private val generation = AtomicLong(0L)
+    private val mutableState = MutableStateFlow(PlaybackSnapshot())
+    val state: StateFlow<PlaybackSnapshot> = mutableState.asStateFlow()
+    private var activeDetail: WorkDetail? = null
+    private var activeEpisodeIndex = 0
+    private var variants: List<PlaybackVariant> = emptyList()
+    private var activeVariantIndex = 0
+    private var decoderFallbacks = 0
+    private var networkRetries = 0
+    private var requestStartedAt = 0L
+
+    init {
+        player.addListener(object : Player.Listener {
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                update { it.copy(isPlaying = isPlaying, status = if (isPlaying) "playing" else if (it.status == "playing") "paused" else it.status) }
+            }
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                val next = when (playbackState) {
+                    Player.STATE_BUFFERING -> "buffering"
+                    Player.STATE_READY -> if (player.isPlaying) "playing" else "ready"
+                    Player.STATE_ENDED -> "ended"
+                    Player.STATE_IDLE -> if (mutableState.value.status == "loading") "loading" else "idle"
+                    else -> mutableState.value.status
+                }
+                update { it.copy(status = next, positionMs = player.currentPosition.coerceAtLeast(0L), durationMs = player.duration.takeIf { d -> d > 0 } ?: it.durationMs) }
+                PlaybackDiagnostics.record("Player state=" + next)
+            }
+            override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) {
+                update { it.copy(videoWidth = videoSize.width, videoHeight = videoSize.height) }
+                PlaybackDiagnostics.record("Video size=" + videoSize.width + "x" + videoSize.height)
+            }
+            override fun onPlayerError(error: PlaybackException) { handlePlaybackError(error) }
+        })
+        player.addAnalyticsListener(object : AnalyticsListener {
+            override fun onRenderedFirstFrame(eventTime: AnalyticsListener.EventTime, output: Any, renderTimeMs: Long) {
+                val elapsed = (SystemClock.elapsedRealtime() - requestStartedAt).coerceAtLeast(0L)
+                update { it.copy(status = "playing", firstFrameMs = elapsed, message = "") }
+                PlaybackDiagnostics.record("First frame ms=" + elapsed)
+            }
+            override fun onVideoDecoderInitialized(
+                eventTime: AnalyticsListener.EventTime,
+                decoderName: String,
+                initializedTimestampMs: Long,
+                initializationDurationMs: Long
+            ) {
+                update { it.copy(decoderName = decoderName) }
+                PlaybackDiagnostics.record("Decoder initialized; durationMs=" + initializationDurationMs + "; name=" + decoderName)
+            }
+            override fun onVideoCodecError(eventTime: AnalyticsListener.EventTime, videoCodecError: Exception) {
+                PlaybackDiagnostics.record("Codec event error=" + videoCodecError.javaClass.simpleName)
+            }
+        })
+        scope.launch {
+            while (true) {
+                delay(500)
+                if (player.currentMediaItem != null) {
+                    update { it.copy(positionMs = player.currentPosition.coerceAtLeast(0L),
+                        durationMs = player.duration.takeIf { d -> d > 0 } ?: it.durationMs, isPlaying = player.isPlaying) }
+                }
+            }
+        }
+    }
+
+    fun play(detail: WorkDetail, episodeIndex: Int = 0) {
+        val token = generation.incrementAndGet()
+        activeDetail = detail
+        activeEpisodeIndex = episodeIndex.coerceIn(0, (detail.episodes.size - 1).coerceAtLeast(0))
+        variants = emptyList()
+        activeVariantIndex = 0
+        decoderFallbacks = 0
+        networkRetries = 0
+        player.playWhenReady = false
+        player.stop()
+        requestStartedAt = SystemClock.elapsedRealtime()
+        val episode = detail.episodes.getOrNull(activeEpisodeIndex)
+        update { it.copy(status = "loading", message = "正在载入播放资源…",
+            workId = detail.card.id, workTitle = detail.card.title,
+            episodeId = episode?.id.orEmpty(), episodeTitle = episode?.title.orEmpty(),
+            episodeIndex = activeEpisodeIndex, positionMs = 0L, durationMs = episode?.durationMs ?: 0L,
+            isPlaying = false, variantTitle = "", decoderName = "", firstFrameMs = 0L, failureLayer = null) }
+        if (episode == null) {
+            fail(IllegalStateException("No episode in series detail"), PlaybackFailureLayer.UNKNOWN)
+            return
+        }
+        scope.launch {
+            operationMutex.withLock {
+                if (token != generation.get()) return@withLock
+                runCatching { withContext(Dispatchers.IO) { core.stopMediaProxy() } }
+                try {
+                    val options = JSONObject().put("quality", "1080p").put("capabilities", DecoderCapabilities.jsonCapabilities())
+                    val raw = withContext(Dispatchers.IO) { core.resolvePlayback(episode.id, options.toString()) }
+                    if (token != generation.get()) return@withLock
+                    val parsed = parseVariants(raw)
+                    if (parsed.isEmpty()) throw IllegalStateException("Core 没有返回可用的播放地址")
+                    variants = parsed.sortedWith(compareByDescending<PlaybackVariant> { it.shortSide }.thenBy { it.title })
+                    activateVariantLocked(token, 0)
+                } catch (error: Throwable) {
+                    if (token == generation.get()) fail(error, PlaybackRecoveryPolicy.classify(error))
+                }
+            }
+        }
+    }
+
+    fun nextEpisode() {
+        val detail = activeDetail ?: return
+        if (activeEpisodeIndex + 1 < detail.episodes.size) play(detail, activeEpisodeIndex + 1)
+    }
+    fun previousEpisode() {
+        val detail = activeDetail ?: return
+        if (activeEpisodeIndex > 0) play(detail, activeEpisodeIndex - 1)
+    }
+    fun chooseEpisode(index: Int) {
+        val detail = activeDetail ?: return
+        if (index in detail.episodes.indices) play(detail, index)
+    }
+    fun pauseOrResume() { if (player.isPlaying) player.pause() else player.play() }
+    fun pause() { player.pause() }
+    fun seekTo(positionMs: Long) { player.seekTo(positionMs.coerceAtLeast(0L)) }
+    fun setSpeed(requested: Float) {
+        val speed = (requested * 10).toInt().coerceIn(5, 50) / 10f
+        player.setPlaybackSpeed(speed)
+        update { it.copy(speed = speed) }
+    }
+    fun attach(view: TextureView) { player.setVideoTextureView(view) }
+    fun detach(view: TextureView) { player.clearVideoTextureView(view) }
+    fun attach(view: SurfaceView) { player.setVideoSurfaceView(view) }
+    fun detach(view: SurfaceView) { player.clearVideoSurfaceView(view) }
+
+    fun release() {
+        generation.incrementAndGet()
+        runCatching { player.stop() }
+        player.release()
+        scope.cancel()
+        CoroutineScope(Dispatchers.IO).launch { runCatching { core.stopMediaProxy() } }
+    }
+
+    private suspend fun activateVariantLocked(token: Long, index: Int) {
+        if (token != generation.get()) return
+        val variant = variants.getOrNull(index) ?: throw IllegalStateException("没有可尝试的播放档位")
+        activeVariantIndex = index
+        update { it.copy(status = "loading", message = "尝试播放 " + variant.title, variantTitle = variant.title, failureLayer = null) }
+        val prepared = withContext(Dispatchers.IO) {
+            runCatching { core.stopMediaProxy() }
+            if (!variant.protected) PreparedSource(variant.url, variant.headers) else {
+                val proxy = JSONObject(core.startMediaProxy(variant.url))
+                val proxyUrl = proxy.optString("url")
+                if (proxyUrl.isBlank()) throw IllegalStateException("Core 受保护媒体代理未返回地址")
+                val headerObject = proxy.optJSONObject("headers") ?: JSONObject()
+                val headers = mutableMapOf<String, String>()
+                val names = headerObject.keys()
+                while (names.hasNext()) {
+                    val name = names.next()
+                    headerObject.optString(name).takeIf { it.isNotBlank() }?.let { headers[name] = it }
+                }
+                PreparedSource(proxyUrl, headers)
+            }
+        }
+        if (token != generation.get()) {
+            if (variant.protected) withContext(Dispatchers.IO) { runCatching { core.stopMediaProxy() } }
+            return
+        }
+        val httpFactory = DefaultHttpDataSource.Factory().setConnectTimeoutMs(12_000).setReadTimeoutMs(20_000)
+            .setAllowCrossProtocolRedirects(false).setDefaultRequestProperties(prepared.headers)
+        val dataFactory = DefaultDataSource.Factory(appContext, httpFactory)
+        val mediaSource = DefaultMediaSourceFactory(dataFactory).createMediaSource(MediaItem.fromUri(prepared.url))
+        player.setMediaSource(mediaSource)
+        requestStartedAt = SystemClock.elapsedRealtime()
+        player.prepare()
+        player.playWhenReady = true
+        update { it.copy(status = "buffering", message = "正在等待首帧…", variantTitle = variant.title, failureLayer = null) }
+        PlaybackDiagnostics.record("Selected playback variant; protected=" + variant.protected + "; index=" + index)
+    }
+
+    private fun parseVariants(raw: String): List<PlaybackVariant> {
+        val root = JSONObject(raw)
+        val data = root.optJSONObject("data") ?: root
+        val array = data.optJSONArray("streams") ?: root.optJSONArray("streams")
+        val rows = if (array != null) (0 until array.length()).mapNotNull { array.optJSONObject(it) } else listOf(data)
+        return rows.mapNotNull { item ->
+            val url = firstString(item, "url", "main_url", "mainUrl", "play_url", "playUrl", "stream_url", "streamUrl")
+                .ifBlank { item.optJSONArray("url_list")?.optString(0).orEmpty() }
+            if (!url.startsWith("https://", true) && !url.startsWith("http://", true)) return@mapNotNull null
+            val headers = mutableMapOf<String, String>()
+            val headerObject = item.optJSONObject("headers")
+            if (headerObject != null) {
+                val keys = headerObject.keys()
+                while (keys.hasNext()) { val key = keys.next(); headerObject.optString(key).takeIf { it.isNotBlank() }?.let { headers[key] = it } }
+            }
+            val protectedByRoot = root.optBoolean("protected", root.optBoolean("is_protected", false))
+            val protected = item.optBoolean("protected", item.optBoolean("is_protected", protectedByRoot))
+            val width = item.optInt("width", item.optInt("video_width", 0))
+            val height = item.optInt("height", item.optInt("video_height", 0))
+            val title = firstString(item, "definition", "quality", "name", "gear").ifBlank { if (height > 0) height.toString() + "p" else "默认档位" }
+            PlaybackVariant(url, title, width, height, protected, headers)
+        }.distinctBy { it.url }
+    }
+
+    private fun firstString(obj: JSONObject, vararg keys: String): String {
+        for (key in keys) {
+            val value = obj.opt(key)
+            if (value is String && value.isNotBlank()) return value
+            if (value is Number) return value.toString()
+        }
+        return ""
+    }
+
+    private fun handlePlaybackError(error: PlaybackException) {
+        val layer = PlaybackRecoveryPolicy.classify(error)
+        PlaybackDiagnostics.record("Playback error; layer=" + layer + "; type=" + error.javaClass.simpleName + "; code=" + error.errorCode)
+        if (layer == PlaybackFailureLayer.DECODER) {
+            val next = PlaybackRecoveryPolicy.nextDecoderFallback(activeVariantIndex, variants.size, decoderFallbacks)
+            if (next != null) {
+                decoderFallbacks++
+                val token = generation.get()
+                scope.launch { operationMutex.withLock {
+                    if (token == generation.get()) runCatching { activateVariantLocked(token, next) }
+                        .onFailure { if (token == generation.get()) fail(it, PlaybackRecoveryPolicy.classify(it)) }
+                } }
+                return
+            }
+        } else if (layer == PlaybackFailureLayer.RESOURCE && networkRetries < PlaybackRecoveryPolicy.MAX_NETWORK_RETRIES) {
+            networkRetries++
+            val token = generation.get()
+            scope.launch {
+                delay(PlaybackRecoveryPolicy.networkRetryDelayMs(networkRetries))
+                operationMutex.withLock {
+                    if (token == generation.get()) runCatching { activateVariantLocked(token, activeVariantIndex) }
+                        .onFailure { if (token == generation.get()) fail(it, PlaybackRecoveryPolicy.classify(it)) }
+                }
+            }
+            return
+        }
+        fail(error, layer)
+    }
+
+    private fun fail(error: Throwable, layer: PlaybackFailureLayer) {
+        update { it.copy(status = "failed", message = PlaybackRecoveryPolicy.userMessage(layer), isPlaying = false, failureLayer = layer) }
+        PlaybackDiagnostics.record("Terminal failure; layer=" + layer + "; errorType=" + error.javaClass.simpleName)
+    }
+
+    private fun update(block: (PlaybackSnapshot) -> PlaybackSnapshot) { mutableState.value = block(mutableState.value) }
+    private data class PreparedSource(val url: String, val headers: Map<String, String>)
+}
