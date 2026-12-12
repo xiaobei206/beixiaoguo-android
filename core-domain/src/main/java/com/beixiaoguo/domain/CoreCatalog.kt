@@ -53,6 +53,13 @@ data class Episode(
 data class WorkDetail(val card: WorkCard, val episodes: List<Episode>, val synopsis: String = "", val rawJson: String = "{}")
 data class PlaybackProgress(val workId: String, val episodeId: String, val episodeIndex: Int, val positionMs: Long, val updatedAtMs: Long)
 data class FollowUpNotice(val card: WorkCard, val previousEpisodeCount: Int, val currentEpisodeCount: Int)
+
+internal object EpisodeCountResolution {
+    fun resolve(reported: Int, parsedPlayableEpisodes: Int, fallback: Int): Int =
+        reported.takeIf { it > 0 }
+            ?: parsedPlayableEpisodes.takeIf { it > 0 }
+            ?: fallback.coerceAtLeast(0)
+}
 data class CatalogPage(val items: List<WorkCard>, val cursor: String, val hasMore: Boolean)
 data class RankGroup(val id: String, val name: String)
 data class RankedWork(val card: WorkCard, val rank: Int, val score: String = "", val author: String = "")
@@ -488,8 +495,16 @@ class CoreCatalogRepository(private val core: BeixiaoguoClient, private val libr
                 playabilityKnown = obj.optBoolean("playability_known", false)
             )
         }
-        val card = WorkCard(id, title, intro, cover, episodes.size.takeIf { it > 0 } ?: fallback?.episodeCount ?: 0,
-            fallback?.sourceId ?: "beixiaoguo-core", data.toString())
+        val reportedEpisodeCount = firstInt(
+            rows, "episode_count", "episodeCount", "episode_cnt", "episodes_count", "total_episodes"
+        )
+        val episodeCount = EpisodeCountResolution.resolve(
+            reportedEpisodeCount, episodes.size, fallback?.episodeCount ?: 0
+        )
+        val card = WorkCard(
+            id, title, intro, cover, episodeCount,
+            fallback?.sourceId ?: "beixiaoguo-core", data.toString()
+        )
         return WorkDetail(card, episodes, intro, root.toString())
     }
 
