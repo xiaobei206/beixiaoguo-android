@@ -77,6 +77,22 @@ object PlaybackDiagnostics {
             "; wallTime=" + SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSZ", Locale.ROOT).format(Date()))
     }
 
+    /** Kept for existing policy tests and TV diagnostics; persistent export remains the full source. */
+    internal fun diagnosticText(message: String): String = message
+
+    /** Compact on-screen diagnostics compatibility for the TV debug dialog. */
+    fun report(): String = synchronized(lock) {
+        buildString {
+            appendLine("Beixiaoguo Android playback diagnostics")
+            appendLine("Device: " + Build.MANUFACTURER + " " + Build.MODEL)
+            appendLine("Android API: " + Build.VERSION.SDK_INT)
+            appendLine("Core: beixiaoguo-core-rust v1.0.0 / ABI 1")
+            appendLine("PersistentDirectory=" + currentDirectoryPath())
+            appendLine("Recent in-memory events (latest " + MEMORY_ROWS + " max)")
+            recentRows.forEach { appendLine(it) }
+        }
+    }
+
     fun record(message: String) {
         val now = SimpleDateFormat("HH:mm:ss.SSS", Locale.ROOT).format(Date())
         val row = now +
