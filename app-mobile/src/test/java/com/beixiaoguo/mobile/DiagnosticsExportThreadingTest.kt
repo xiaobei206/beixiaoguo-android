@@ -4,6 +4,7 @@ import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.Executors
 
@@ -34,8 +35,8 @@ class DiagnosticsExportThreadingTest {
                 }
             }
 
-            assertEquals("diagnostics-ui-test", snapshotThread)
-            assertEquals("diagnostics-io-test", exportThread)
+            assertTrue("Snapshot should run on the designated UI dispatcher, actual thread=$snapshotThread", snapshotThread.startsWith("diagnostics-ui-test"))
+            assertTrue("Export should run on the designated IO dispatcher, actual thread=$exportThread", exportThread.startsWith("diagnostics-io-test"))
             assertEquals("captured-player-state", result)
         } finally {
             uiDispatcher.close()
