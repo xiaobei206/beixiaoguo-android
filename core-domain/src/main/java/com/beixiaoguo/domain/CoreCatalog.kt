@@ -3,6 +3,8 @@ package com.beixiaoguo.domain
 import android.content.Context
 import com.beixiaoguo.core.BeixiaoguoClient
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -51,6 +53,24 @@ data class Episode(
 data class WorkDetail(val card: WorkCard, val episodes: List<Episode>, val synopsis: String = "", val rawJson: String = "{}")
 data class PlaybackProgress(val workId: String, val episodeId: String, val episodeIndex: Int, val positionMs: Long, val updatedAtMs: Long)
 data class FollowUpNotice(val card: WorkCard, val previousEpisodeCount: Int, val currentEpisodeCount: Int)
+data class RankGroup(val id: String, val name: String)
+data class RankedWork(val card: WorkCard, val rank: Int, val score: String = "", val author: String = "")
+data class RankPage(val items: List<RankedWork>, val hasMore: Boolean, val nextOffset: Int)
+data class ReleaseEntry(
+    val card: WorkCard,
+    val online: Boolean,
+    val publishAt: String = "",
+    val heat: String = "",
+    val note: String = "",
+    val categories: List<String> = emptyList()
+)
+data class ReleasePage(
+    val date: String,
+    val dates: List<String>,
+    val items: List<ReleaseEntry>,
+    val hasMore: Boolean,
+    val cursor: String
+)
 
 data class DanmakuComment(
     val id: String,
@@ -120,8 +140,13 @@ class LocalLibraryStore(context: Context) {
     @Synchronized fun followUpScanDue(nowMs: Long = System.currentTimeMillis()): Boolean =
         nowMs - prefs.getLong("last_followup_scan_ms", 0L) >= FOLLOWUP_SCAN_INTERVAL_MS
 
-    @Synchronized fun markFollowUpScanComplete(nowMs: Long = System.currentTimeMillis()) {
-        prefs.edit().putLong("last_followup_scan_ms", nowMs).apply()
+    @Synchronized fun markFollowUpScanComplete(
+        nowMs: Long = System.currentTimeMillis(),
+        succeeded: Boolean = true
+    ) {
+        // A transient source error should retry in about 30 minutes, not wait a full day.
+        val nextDueBase = if (succeeded) nowMs else nowMs - FOLLOWUP_SCAN_INTERVAL_MS + 30L * 60L * 1000L
+        prefs.edit().putLong("last_followup_scan_ms", nextDueBase).apply()
     }
 
     @Synchronized fun updateFollowUpSnapshot(card: WorkCard) {
@@ -197,6 +222,8 @@ class LocalLibraryStore(context: Context) {
 /** Calls Rust catalog/search/feed services; no parallel Go implementation is embedded. */
 class CoreCatalogRepository(private val core: BeixiaoguoClient, private val library: LocalLibraryStore) {
     private val deviceReady = AtomicBoolean(false)
+    private val readinessLock = Any()
+    private val followUpScanMutex = Mutex()
 
     suspend fun discover(channel: String = "推荐"): List<WorkCard> = withContext(Dispatchers.IO) {
         ensureReady()
@@ -233,9 +260,89 @@ class CoreCatalogRepository(private val core: BeixiaoguoClient, private val libr
         runCatching { parseStrings(core.hotSearch()) }.getOrDefault(emptyList())
     }
 
-    suspend fun newReleases(): List<WorkCard> = withContext(Dispatchers.IO) {
+    suspend fun newReleases(): List<WorkCard> = newReleasePage().items.filter { it.online }.map { it.card }
+
+    suspend fun newReleasePage(date: String = "", cursor: String = ""): ReleasePage = withContext(Dispatchers.IO) {
         ensureReady()
-        parseCards(core.newReleases("", ""))
+        val root = safeObject(core.newReleases(date, cursor))
+        val data = root.optJSONObject("data") ?: root
+        val array = data.optJSONArray("items") ?: JSONArray()
+        val entries = (0 until array.length()).mapNotNull { index ->
+            val item = array.optJSONObject(index) ?: return@mapNotNull null
+            val id = firstText(listOf(item), "series_id", "id", "seriesId", "book_id")
+            val title = firstText(listOf(item), "title", "series_title", "name")
+            if (id.isBlank() || title.isBlank()) return@mapNotNull null
+            val categories = item.optJSONArray("categories")?.let { values ->
+                (0 until values.length()).mapNotNull { values.optString(it).takeIf(String::isNotBlank) }
+            }.orEmpty()
+            val card = WorkCard(
+                id = id,
+                title = title,
+                description = firstText(listOf(item), "description", "intro", "synopsis"),
+                coverUrl = firstText(listOf(item), "cover_url", "cover", "image_url"),
+                episodeCount = firstInt(listOf(item), "episode_count", "episode_cnt"),
+                sourceId = "beixiaoguo-core",
+                rawJson = item.toString()
+            )
+            ReleaseEntry(
+                card = card,
+                online = item.optBoolean("online", true),
+                publishAt = firstText(listOf(item), "publish_at", "publish_time"),
+                heat = firstText(listOf(item), "heat", "rank_score"),
+                note = firstText(listOf(item), "note", "status_text"),
+                categories = categories
+            )
+        }
+        val datesArray = data.optJSONArray("dates") ?: JSONArray()
+        ReleasePage(
+            date = data.optString("date"),
+            dates = (0 until datesArray.length()).mapNotNull { datesArray.optString(it).takeIf(String::isNotBlank) },
+            items = entries,
+            hasMore = data.optBoolean("has_more"),
+            cursor = data.optString("cursor")
+        )
+    }
+
+    suspend fun rankGroups(): List<RankGroup> = withContext(Dispatchers.IO) {
+        ensureReady()
+        val raw = core.catalogRankGroups()
+        val root = safeObject(raw)
+        val array = runCatching { JSONArray(raw) }.getOrNull()
+            ?: root.optJSONArray("items")
+            ?: root.optJSONArray("groups")
+            ?: root.optJSONObject("data")?.optJSONArray("items")
+            ?: JSONArray()
+        (0 until array.length()).mapNotNull { index ->
+            val item = array.optJSONObject(index) ?: return@mapNotNull null
+            val id = firstText(listOf(item), "id", "cell_id", "cellId")
+            val name = firstText(listOf(item), "name", "title")
+            if (id.isBlank() || name.isBlank()) null else RankGroup(id, name)
+        }
+    }
+
+    suspend fun rankRows(groupId: String, offset: Int = 0): RankPage = withContext(Dispatchers.IO) {
+        ensureReady()
+        val root = safeObject(core.catalogRankRows(groupId, offset.coerceAtLeast(0)))
+        val data = root.optJSONObject("data") ?: root
+        val array = data.optJSONArray("items") ?: JSONArray()
+        val items = (0 until array.length()).mapNotNull { index ->
+            val item = array.optJSONObject(index) ?: return@mapNotNull null
+            val id = firstText(listOf(item), "id", "series_id", "seriesId")
+            val title = firstText(listOf(item), "title", "name")
+            if (id.isBlank() || title.isBlank()) return@mapNotNull null
+            val card = WorkCard(
+                id = id,
+                title = title,
+                description = firstText(listOf(item), "description", "intro"),
+                coverUrl = firstText(listOf(item), "cover_url", "cover"),
+                episodeCount = firstInt(listOf(item), "episode_count", "episodeCount"),
+                sourceId = "beixiaoguo-core",
+                rawJson = item.toString()
+            )
+            RankedWork(card, firstInt(listOf(item), "rank", "position").coerceAtLeast(index + 1),
+                firstText(listOf(item), "rank_score", "score", "heat"), firstText(listOf(item), "author", "actor"))
+        }
+        RankPage(items, data.optBoolean("has_more"), data.optInt("next_offset", offset + items.size))
     }
 
     /** Loads one bounded time-window of comments; Core binds continuation cursors to this work/episode. */
@@ -270,24 +377,34 @@ class CoreCatalogRepository(private val core: BeixiaoguoClient, private val libr
 
     /** Foreground-only, throttled scan. A new season or source is never inferred from title similarity. */
     suspend fun scanFollowUps(maxItems: Int = 12, nowMs: Long = System.currentTimeMillis()): List<FollowUpNotice> =
-        withContext(Dispatchers.IO) {
-            if (!library.followUpScanDue(nowMs)) return@withContext emptyList()
-            val notices = mutableListOf<FollowUpNotice>()
-            for (saved in library.followUps().take(maxItems.coerceIn(1, 20))) {
-                val latest = runCatching { detail(saved.id, saved) }.getOrNull()?.card ?: continue
-                if (saved.episodeCount > 0 && latest.episodeCount > saved.episodeCount) {
-                    notices += FollowUpNotice(saved, saved.episodeCount, latest.episodeCount)
+        followUpScanMutex.withLock {
+            withContext(Dispatchers.IO) {
+                if (!library.followUpScanDue(nowMs)) return@withContext emptyList()
+                val notices = mutableListOf<FollowUpNotice>()
+                var succeeded = true
+                for (saved in library.followUps().take(maxItems.coerceIn(1, 20))) {
+                    val latest = runCatching { detail(saved.id, saved) }.getOrNull()?.card
+                    if (latest == null) {
+                        succeeded = false
+                        continue
+                    }
+                    if (saved.episodeCount > 0 && latest.episodeCount > saved.episodeCount) {
+                        notices += FollowUpNotice(saved, saved.episodeCount, latest.episodeCount)
+                    }
+                    if (latest.episodeCount > 0) library.updateFollowUpSnapshot(latest)
                 }
-                if (latest.episodeCount > 0) library.updateFollowUpSnapshot(latest)
+                library.markFollowUpScanComplete(nowMs, succeeded)
+                notices
             }
-            library.markFollowUpScanComplete(nowMs)
-            notices
         }
 
     private fun ensureReady() {
         if (deviceReady.get()) return
-        core.ensureActiveDevice()
-        deviceReady.set(true)
+        synchronized(readinessLock) {
+            if (deviceReady.get()) return
+            core.ensureActiveDevice()
+            deviceReady.set(true)
+        }
     }
 
     private fun applyFeedPolicy(cards: List<WorkCard>): List<WorkCard> {
