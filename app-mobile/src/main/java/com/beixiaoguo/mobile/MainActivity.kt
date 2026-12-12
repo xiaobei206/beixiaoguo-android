@@ -71,6 +71,7 @@ import coil.compose.AsyncImage
 import com.beixiaoguo.coreadapter.CoreClientProvider
 import com.beixiaoguo.domain.CoreCatalogRepository
 import com.beixiaoguo.domain.DanmakuComment
+import com.beixiaoguo.domain.FollowUpNotice
 import com.beixiaoguo.domain.Episode
 import com.beixiaoguo.domain.LocalLibraryStore
 import com.beixiaoguo.domain.WorkCard
@@ -110,6 +111,7 @@ private fun MobileRoot() {
     var loadError by remember { mutableStateOf("") }
     var danmakuComments by remember { mutableStateOf<List<DanmakuComment>>(emptyList()) }
     var danmakuEnabled by rememberSaveable { mutableStateOf(true) }
+    var followUpNotices by remember { mutableStateOf<List<FollowUpNotice>>(emptyList()) }
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var activeDetail by remember { mutableStateOf<WorkDetail?>(null) }
     var pinnedWork by remember { mutableStateOf<WorkCard?>(null) }
@@ -142,7 +144,16 @@ private fun MobileRoot() {
         }
     }
 
-    LaunchedEffect(Unit) { refreshFeed() }
+    LaunchedEffect(Unit) {
+        refreshFeed()
+        followUpNotices = runCatching { repository.scanFollowUps() }.getOrDefault(emptyList())
+    }
+    LaunchedEffect(tab) {
+        if (tab == 2) {
+            val newNotices = runCatching { repository.scanFollowUps() }.getOrDefault(emptyList())
+            if (newNotices.isNotEmpty()) followUpNotices = newNotices
+        }
+    }
     val pagerCards = remember(feed, pinnedWork) {
         if (pinnedWork != null && feed.none { it.hardKey == pinnedWork!!.hardKey }) listOf(pinnedWork!!) + feed else feed
     }
@@ -288,6 +299,16 @@ private fun MobileRoot() {
                         }, enabled = selectedCard != null) {
                             Text(if (selectedCard != null && library.isFollowing(selectedCard)) "已追更" else "追更", color = Color.White)
                         }
+                        TextButton(onClick = {
+                            selectedCard?.let { card ->
+                                library.markNotInterested(card)
+                                feed = feed.filterNot { it.hardKey == card.hardKey }
+                                if (pinnedWork?.hardKey == card.hardKey) pinnedWork = null
+                                libraryRevision++
+                            }
+                        }, enabled = selectedCard != null) {
+                            Text("不感兴趣", color = Color.White)
+                        }
                     }
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(formatTime(if (playback.durationMs > 0) playback.positionMs else 0L), color = Color.White, style = MaterialTheme.typography.labelSmall)
@@ -426,6 +447,32 @@ private fun MobileRoot() {
             },
             confirmButton = { Button(onClick = { engine.setSpeed(speedValue); showSpeed = false }) { Text("应用") } },
             dismissButton = { TextButton(onClick = { showSpeed = false }) { Text("取消") } }
+        )
+    }
+
+    if (followUpNotices.isNotEmpty()) {
+        AlertDialog(
+            onDismissRequest = { followUpNotices = emptyList() },
+            title = { Text("追更有新进展") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    followUpNotices.take(5).forEach { notice ->
+                        Text(
+                            notice.card.title + "：更新至 " + notice.currentEpisodeCount +
+                                " 集（此前 " + notice.previousEpisodeCount + " 集）"
+                        )
+                    }
+                    if (followUpNotices.size > 5) Text("另有 " + (followUpNotices.size - 5) + " 部作品有更新")
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val card = followUpNotices.firstOrNull()?.card
+                    followUpNotices = emptyList()
+                    if (card != null) playWork(card)
+                }) { Text("查看作品") }
+            },
+            dismissButton = { TextButton(onClick = { followUpNotices = emptyList() }) { Text("知道了") } }
         )
     }
 

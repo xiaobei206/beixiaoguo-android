@@ -65,6 +65,7 @@ import coil.compose.AsyncImage
 import com.beixiaoguo.coreadapter.CoreClientProvider
 import com.beixiaoguo.domain.CoreCatalogRepository
 import com.beixiaoguo.domain.DanmakuComment
+import com.beixiaoguo.domain.FollowUpNotice
 import com.beixiaoguo.domain.LocalLibraryStore
 import com.beixiaoguo.domain.WorkCard
 import com.beixiaoguo.domain.WorkDetail
@@ -99,6 +100,7 @@ private fun TvRoot() {
     var error by remember { mutableStateOf("") }
     var danmakuComments by remember { mutableStateOf<List<DanmakuComment>>(emptyList()) }
     var danmakuEnabled by rememberSaveable { mutableStateOf(true) }
+    var followUpNotices by remember { mutableStateOf<List<FollowUpNotice>>(emptyList()) }
     var selectedDetail by remember { mutableStateOf<WorkDetail?>(null) }
     var showPlayer by rememberSaveable { mutableStateOf(false) }
     var showSearch by rememberSaveable { mutableStateOf(false) }
@@ -133,7 +135,10 @@ private fun TvRoot() {
         }
     }
 
-    LaunchedEffect(Unit) { refresh() }
+    LaunchedEffect(Unit) {
+        refresh()
+        followUpNotices = runCatching { repository.scanFollowUps() }.getOrDefault(emptyList())
+    }
     LaunchedEffect(playback.workId, playback.episodeId) {
         danmakuComments = emptyList()
         val detail = selectedDetail ?: return@LaunchedEffect
@@ -224,6 +229,14 @@ private fun TvRoot() {
                     OutlinedButton(onClick = { speedValue = playback.speed; showSpeed = true }) { Text(String.format(Locale.US, "%.1fx", playback.speed)) }
                     OutlinedButton(onClick = { engine.setAutoPlayNext(!playback.autoPlayNext) }) { Text(if (playback.autoPlayNext) "连播：开" else "连播：关") }
                     OutlinedButton(onClick = { danmakuEnabled = !danmakuEnabled }) { Text(if (danmakuEnabled) "弹幕：开" else "弹幕：关") }
+                    OutlinedButton(onClick = {
+                        selectedDetail?.card?.let { card ->
+                            library.markNotInterested(card)
+                            works = works.filterNot { it.hardKey == card.hardKey }
+                            engine.cancelCurrent()
+                            showPlayer = false
+                        }
+                    }) { Text("不感兴趣") }
                     OutlinedButton(onClick = { showPlayer = false; engine.pause() }) { Text("返回首页") }
                 }
                 if (playback.status == "failed") {
@@ -356,6 +369,30 @@ private fun TvRoot() {
                 }
             },
             confirmButton = { TextButton(onClick = { showQuality = false }) { Text("关闭") } }
+        )
+    }
+
+    if (followUpNotices.isNotEmpty()) {
+        AlertDialog(
+            onDismissRequest = { followUpNotices = emptyList() },
+            title = { Text("追更有新进展") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    followUpNotices.take(5).forEach { notice ->
+                        Text(notice.card.title + "：更新至 " + notice.currentEpisodeCount +
+                            " 集（此前 " + notice.previousEpisodeCount + " 集）")
+                    }
+                    if (followUpNotices.size > 5) Text("另有 " + (followUpNotices.size - 5) + " 部作品有更新")
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val card = followUpNotices.firstOrNull()?.card
+                    followUpNotices = emptyList()
+                    if (card != null) playWork(card)
+                }) { Text("查看作品") }
+            },
+            dismissButton = { TextButton(onClick = { followUpNotices = emptyList() }) { Text("知道了") } }
         )
     }
 
