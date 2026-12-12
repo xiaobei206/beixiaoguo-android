@@ -67,6 +67,9 @@ import com.beixiaoguo.domain.CoreCatalogRepository
 import com.beixiaoguo.domain.DanmakuComment
 import com.beixiaoguo.domain.FollowUpNotice
 import com.beixiaoguo.domain.LocalLibraryStore
+import com.beixiaoguo.domain.RankedWork
+import com.beixiaoguo.domain.ReleaseEntry
+import com.beixiaoguo.domain.RankGroup
 import com.beixiaoguo.domain.WorkCard
 import com.beixiaoguo.domain.WorkDetail
 import com.beixiaoguo.player.CorePlaybackEngine
@@ -97,6 +100,8 @@ private fun TvRoot() {
     val playback by engine.state.collectAsState()
     val scope = rememberCoroutineScope()
     var works by remember { mutableStateOf<List<WorkCard>>(emptyList()) }
+    var rankedRows by remember { mutableStateOf<List<RankedWork>>(emptyList()) }
+    var releaseEntries by remember { mutableStateOf<List<ReleaseEntry>>(emptyList()) }
     var error by remember { mutableStateOf("") }
     var danmakuComments by remember { mutableStateOf<List<DanmakuComment>>(emptyList()) }
     var danmakuEnabled by rememberSaveable { mutableStateOf(true) }
@@ -138,6 +143,14 @@ private fun TvRoot() {
     LaunchedEffect(Unit) {
         refresh()
         followUpNotices = runCatching { repository.scanFollowUps() }.getOrDefault(emptyList())
+        runCatching {
+            val groups = repository.rankGroups()
+            groups.firstOrNull()?.let { repository.rankRows(it.id, 0).items }
+        }.onSuccess { rankedRows = it.orEmpty().take(24) }
+            .onFailure { PlaybackDiagnostics.record("TV rank preview unavailable: " + it.javaClass.simpleName) }
+        runCatching { repository.newReleasePage() }
+            .onSuccess { releaseEntries = it.items.filter { item -> item.online }.take(24) }
+            .onFailure { PlaybackDiagnostics.record("TV new-release preview unavailable: " + it.javaClass.simpleName) }
     }
     LaunchedEffect(playback.workId, playback.episodeId) {
         danmakuComments = emptyList()
@@ -312,6 +325,34 @@ private fun TvRoot() {
                 } else {
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(16.dp), modifier = Modifier.padding(top = 10.dp)) {
                         items(works, key = { it.hardKey }) { card -> TvWorkTile(card, onClick = { playWork(card) }) }
+                    }
+                }
+                Spacer(Modifier.height(22.dp))
+                Text("短剧榜单", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                if (rankedRows.isEmpty()) {
+                    Text("榜单暂不可用", color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(vertical = 8.dp))
+                } else {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(16.dp), modifier = Modifier.padding(top = 10.dp)) {
+                        items(rankedRows, key = { it.card.hardKey }) { ranked ->
+                            Column(horizontalAlignment = Alignment.Start) {
+                                Text("NO. " + ranked.rank, color = MaterialTheme.colorScheme.primary,
+                                    style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                                TvWorkTile(ranked.card, onClick = { playWork(ranked.card) })
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(22.dp))
+                Text("新剧日历", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                if (releaseEntries.isEmpty()) {
+                    Text("暂无已上线新剧", color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(vertical = 8.dp))
+                } else {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(16.dp), modifier = Modifier.padding(top = 10.dp)) {
+                        items(releaseEntries, key = { it.card.hardKey }) { entry ->
+                            TvWorkTile(entry.card, onClick = { playWork(entry.card) })
+                        }
                     }
                 }
                 Spacer(Modifier.height(22.dp))
