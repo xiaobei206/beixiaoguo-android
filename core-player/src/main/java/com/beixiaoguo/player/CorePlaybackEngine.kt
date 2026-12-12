@@ -151,9 +151,9 @@ object PlaybackRecoveryPolicy {
     internal fun isAllowedMediaUrl(raw: String): Boolean {
         val uri = runCatching { java.net.URI(raw) }.getOrNull() ?: return false
         val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return false
+        val host = uri.host?.lowercase(Locale.ROOT)?.trim('[', ']') ?: return false
         if (scheme == "https") return true
         if (scheme != "http") return false
-        val host = uri.host?.lowercase(Locale.ROOT)?.trim('[', ']') ?: return false
         // Core's CENC proxy is loopback-only. External plaintext media remains blocked.
         return host == "127.0.0.1" || host == "localhost" || host == "::1"
     }
@@ -173,8 +173,11 @@ object PlaybackDiagnostics {
     private const val LIMIT = 160
     private val lock = Any()
     private val rows = ArrayDeque<String>()
+    private val secretHeaderRegex = Regex(
+        """(?i)\b(cookie|set-cookie|authorization|proxy-authorization|x-bxg-capability)\s*[:=]\s*(?:(?:bearer|basic)\s+)?[^,\r\n]+"""
+    )
     private val secretParamRegex = Regex(
-        """(?i)\b(cookie|authorization|token|secret|signature|sign|key|x-bxg-capability)\s*[:=]\s*([^&\s]+)"""
+        """(?i)\b(access[_-]?token|refresh[_-]?token|token|secret|signature|sign|api[_-]?key|key)\s*[:=]\s*([^&\s,;]+)"""
     )
     private val urlQueryRegex = Regex("""https?://[^\s?]+\?[^\s]+""")
     private val newlineRegex = Regex("""[\r\n]+""")
@@ -182,6 +185,10 @@ object PlaybackDiagnostics {
     internal fun sanitize(message: String): String {
         var safe = message.take(500)
         safe = safe.replace(urlQueryRegex, "[URL_WITH_QUERY_REDACTED]")
+        safe = safe.replace(secretHeaderRegex) { match ->
+            val header = match.groupValues[1]
+            "$header=[REDACTED]"
+        }
         safe = safe.replace(secretParamRegex, "$1=[REDACTED]")
         return safe.replace(newlineRegex, " ")
     }
