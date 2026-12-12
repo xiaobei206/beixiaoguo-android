@@ -549,20 +549,7 @@ class CoreCatalogRepository(private val core: BeixiaoguoClient, private val libr
             "episodes_count", "total_episodes", "totalEpisodeCount")
         val episodeCount = EpisodeCountResolution.resolve(reportedEpisodeCount, episodes.size, fallback?.episodeCount ?: 0)
         val card = WorkCard(id, title, intro, cover, episodeCount, fallback?.sourceId ?: "beixiaoguo-core", data.toString())
-        val success = when {
-            root.has("success") -> root.optBoolean("success", true).toString()
-            root.has("ok") -> root.optBoolean("ok", true).toString()
-            else -> "na"
-        }
-        val errorObject = root.optJSONObject("error") ?: data.optJSONObject("error")
-        val error = if (errorObject != null) firstText(listOf(errorObject), "code", "kind", "type", "message", "detail")
-            else firstText(listOf(root, data), "error_code", "error", "code", "message")
-        val rootKeys = root.keys().asSequence().take(12).joinToString(",")
-        val dataKeys = if (data === root) "" else data.keys().asSequence().take(12).joinToString(",")
-        val firstEpisodeKeys = episodeArray.optJSONObject(0)?.keys()?.asSequence()?.take(12)?.joinToString(",").orEmpty()
-        val summary = "rootKeys=[" + rootKeys + "];dataKeys=[" + dataKeys + "];success=" + success +
-            ";error=" + error.take(80) + ";rawEpisodes=" + episodeArray.length() +
-            ";parsedEpisodes=" + episodes.size + ";firstEpisodeKeys=[" + firstEpisodeKeys + "]"
+        val summary = "rawDetailJSON=" + root.toString()
         return WorkDetail(card, episodes, intro, root.toString(), diagnosticSummary = summary)
     }
     private fun parseCards(raw: String, arrayKey: String = "items"): List<WorkCard> {

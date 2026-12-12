@@ -8,7 +8,7 @@
 
 - core-ffi：官方 Core AAR、HTTP Host callback、单例 Core client
 - core-domain：Core 目录适配、作品身份、本地收藏/追更/历史/进度、榜单与新剧元数据
-- core-player：Media3 播放器、解码能力快照、错误码分类、取消代次、有限重试、URL 安全策略和脱敏诊断
+- core-player：Media3 播放器、解码能力快照、错误码分类、取消代次、有限重试、URL 安全策略和原始 DEBUG 诊断
 - app-mobile：单状态机竖向信息流、带游标加载更多、搜索/联想/热搜、榜单、新剧、我的和播放设置
 - app-tv：独立遥控器布局、自动隐藏控制栏、快捷 seek、解码诊断弹窗、精选/榜单/新剧预览
 
@@ -18,14 +18,14 @@
 - 最低 Android API 24，打包 ABI 仅 arm64-v8a 和 x86_64。
 - 不同时嵌入 Go Core。Core 通过 AAR 提供 Rust runtime。
 - lvguo-core 标注 GPL-3.0；本仓库只参考公开的高层架构思路，不复制其 Java/Kotlin 源文件。
-- 不在日志输出认证 URL、Cookie、Token、Authorization Bearer、密钥或 X-BXG-Capability。
+- DEBUG 诊断按项目主人的要求不做脱敏：原样保留 URL、query、Core JSON 与异常消息。
 - 不将标题软去重用作收藏、历史或剧集进度主键。
 - Core v1.0.0 代理只支持其文档声明的部分 ISO CENC `cenc` 布局，不能宣称支持所有 DRM/加密视频。
 - 外部明文 HTTP 视频 URL 默认拒绝；仅允许 HTTPS 媒体与本机 loopback 代理，不要为了兼容 CDN 全局开启 cleartext。
 
 ## 已完成的审计修复（以 main 当前源码为准）
 
-- 修复 Kotlin 正则双转义造成的日志字符破坏与清晰度匹配失败；补充敏感 URL、Cookie、Authorization Bearer、capability 脱敏测试。
+- 修复 Kotlin 正则双转义造成的日志字符破坏与清晰度匹配失败；诊断测试确认原始 URL、query、Header 文本和换行均原样保留。
 - 播放器不再二次排序覆盖 Core 的 selected_stream；通过回归测试固定 selected stream 优先级。
 - 以活动 Job、Core.cancel/Host cancelAll 和任务代次保护处理快滑/切集/切画质；网络 ResolvePlayback 不再占用代理互斥区。
 - 恢复进度在首帧确认前保持，防止解码降级重播时回到 00:00。
@@ -49,7 +49,7 @@
 ## 下一步
 
 1. 先看 GitHub Actions 的最新 HEAD SHA 对应 run，确认单测、手机/TV APK 和 artifact 上传均通过。
-2. 按 `docs/P0_DEVICE_VALIDATION.md` 在真实目标设备做验收，保存脱敏日志与设备 ABI 输出。
+2. 按 `docs/P0_DEVICE_VALIDATION.md` 在真实目标设备做验收，保存完整 DEBUG 日志与设备 ABI 输出。
 3. P0 真机通过后，再开始上面列出的多源、缓存、反馈闭环和同步项目。
 4. Gemini 审核时提供当前 HEAD SHA、最新 CI run URL、完整差异与 Core AAR SHA；不要把较早的成功 run 当作当前 HEAD，也不要让模型推测实机结果。
 
@@ -74,9 +74,9 @@
 
 - 推荐：首次无已看历史时，过滤器结果为空不能清空有效原始推荐页；首屏空且有新游标时最多连续读取 3 页；加载期间不提前显示重新加载。
 - 榜单：只对已知 rank_groups tree/tress protocol 错误使用内置分组回退；普通网络错误不回退；真实加载错误不再同时显示暂无内容。
-- 播放：诊断包含 play_start、resolve_playback、parse_variants、proxy、media-source 与 ExoPlayer prepare 等阶段；末尾错误有 stage、异常类和脱敏后的 message。
+- 播放：诊断包含 play_start、resolve_playback、parse_variants、proxy、media-source 与 ExoPlayer prepare 等阶段；末尾错误有 stage、异常类和原始 message。
 - 目录与播放器 JSON 适配：兼容常见 episode ID/数组、stream URL 和 proxy URL 字段；显式 success=false / ok=false 要转为清晰错误。
-- 绝不把媒体 URL 路径/query、Cookie、Bearer、Token、密钥、X-BXG-Capability 写入诊断。
+- DEBUG 诊断不做任何脱敏，保留完整 URL（包含路径和 query）、Core 原始 JSON 与完整异常消息。
 
 ### 接手后必须完成的验证
 

@@ -39,34 +39,11 @@ class PlaybackPolicyTest {
         assertNull(PlaybackRecoveryPolicy.nextDecoderFallback(2, 3, 2))
     }
 
-    @Test fun diagnosticsSanitizationPreservesTextAndRedactsSecrets() {
-        assertEquals("Player state=running next=ready",
-            PlaybackDiagnostics.sanitize("Player state=running\nnext=ready"))
-
-        val leakedUrl = PlaybackDiagnostics.sanitize(
-            "Failed https://stream.example.com/v1/play.mp4?sign=abc123&token=xyz"
-        )
-        assertFalse(leakedUrl.contains("abc123"))
-        assertFalse(leakedUrl.contains("xyz"))
-        assertTrue(leakedUrl.contains("[URL_WITH_QUERY_REDACTED]"))
-
-        val leakedHeader = PlaybackDiagnostics.sanitize(
-            "header x-bxg-capability=secret_cap_value Cookie: sid999; other=private"
-        )
-        assertFalse(leakedHeader.contains("secret_cap_value"))
-        assertFalse(leakedHeader.contains("sid999"))
-        assertFalse(leakedHeader.contains("private"))
-
-        val bearerHeader = PlaybackDiagnostics.sanitize("Authorization: Bearer bearer_secret_123")
-        assertFalse(bearerHeader.contains("bearer_secret_123"))
-        assertTrue(bearerHeader.contains("Authorization=[REDACTED]"))
-
-        val pathSecret = PlaybackDiagnostics.sanitize("Core failed at https://private.example/path/secret-segment")
-        assertFalse(pathSecret.contains("private.example"))
-        assertFalse(pathSecret.contains("secret-segment"))
-        assertTrue(pathSecret.contains("[URL_REDACTED]"))
+    @Test fun diagnosticsAreVerbatimAndDoNotRedactUrlsHeadersOrMessages() {
+        val raw = "Stage=resolve_playback_done; url=https://stream.example.com/v1/play.mp4?quality=1080p&episode=3&sign=abc123&token=xyz\\n" +
+            "Cookie: sid999; X-BXG-Capability: secret_cap_value\\nAuthorization: Bearer bearer_secret_123"
+        assertEquals(raw, PlaybackDiagnostics.diagnosticText(raw))
     }
-
     @Test fun variantShortSideParsesResolutionFromTitle() {
         val v1080 = PlaybackVariant("https://a/1.mp4", "1080P 超清", 0, 0, false, emptyMap())
         val v720 = PlaybackVariant("https://a/2.mp4", "720p", 0, 0, false, emptyMap())

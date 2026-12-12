@@ -169,38 +169,18 @@ object PlaybackRecoveryPolicy {
     }
 }
 
-/** In-memory ring only. Never record credential-bearing URLs, headers, cookies, tokens or keys. */
+/** In-memory bounded ring. DEBUG diagnostic text is retained verbatim, with no redaction. */
 object PlaybackDiagnostics {
     private const val LIMIT = 160
     private val lock = Any()
     private val rows = ArrayDeque<String>()
-    private val secretHeaderRegex = Regex(
-        """(?i)\b(cookie|set-cookie|authorization|proxy-authorization|x-bxg-capability)\s*[:=]\s*(?:(?:bearer|basic)\s+)?[^,\r\n]+"""
-    )
-    private val secretParamRegex = Regex(
-        """(?i)\b(access[_-]?token|refresh[_-]?token|token|secret|signature|sign|api[_-]?key|key)\s*[:=]\s*([^&\s,;]+)"""
-    )
-    private val urlQueryRegex = Regex("""(?i)\bhttps?://[^\s?]+\?[^\s]+""")
-    private val urlRegex = Regex("""(?i)\bhttps?://[^\s,;"<>]+""")
-    private val newlineRegex = Regex("""[\r\n]+""")
 
-    internal fun sanitize(message: String): String {
-        var safe = message.take(500)
-        safe = safe.replace(urlQueryRegex, "[URL_WITH_QUERY_REDACTED]")
-        safe = safe.replace(urlRegex, "[URL_REDACTED]")
-        safe = safe.replace(secretHeaderRegex) { match ->
-            val header = match.groupValues[1]
-            "$header=[REDACTED]"
-        }
-        safe = safe.replace(secretParamRegex, "$1=[REDACTED]")
-        return safe.replace(newlineRegex, " ")
-    }
+    internal fun diagnosticText(message: String): String = message
 
     fun record(message: String) {
         val stamp = SimpleDateFormat("HH:mm:ss.SSS", Locale.ROOT).format(Date())
-        val safe = sanitize(message)
         synchronized(lock) {
-            rows.addLast(stamp + " | " + safe)
+            rows.addLast(stamp + " | " + diagnosticText(message))
             while (rows.size > LIMIT) rows.removeFirst()
         }
     }
@@ -211,7 +191,7 @@ object PlaybackDiagnostics {
             appendLine("Device: " + Build.MANUFACTURER + " " + Build.MODEL)
             appendLine("Android API: " + Build.VERSION.SDK_INT)
             appendLine("Core: beixiaoguo-core-rust v1.0.0 / ABI 1")
-            appendLine("Values are sanitized; this report does not include media URLs or credentials.")
+            appendLine("DEBUG diagnostics are unredacted: raw URLs, query values, Core JSON and error messages are retained.")
             rows.forEach { appendLine(it) }
         }
     }
@@ -567,7 +547,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
         if (resumePosition > 0L) pendingStartPositionMs = resumePosition
 
         update { it.copy(status = "loading", message = "尝试播放 " + variant.title, variantTitle = variant.title, failureLayer = null) }
-        PlaybackDiagnostics.record("Stage=activate_variant; index=" + index + "; protected=" + variant.protected)
+        PlaybackDiagnostics.record("Stage=activate_variant; index=" + index + "; protected=" + variant.protected + "; url=" + variant.url)
         diagnosticStage = "stop_previous_proxy"
         val prepared = proxyMutex.withLock {
             withContext(Dispatchers.IO) {
@@ -578,6 +558,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
                     PlaybackDiagnostics.record("Stage=proxy_start; index=" + index)
                     diagnosticStage = "proxy_start"
                     val rawProxy = core.startMediaProxy(variant.url)
+                    PlaybackDiagnostics.record("Stage=proxy_response_raw; raw=" + rawProxy)
                     diagnosticStage = "proxy_response_parse"
                     val proxy = JSONObject(rawProxy)
                     val proxyData = proxy.optJSONObject("data") ?: proxy
@@ -716,24 +697,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
         return firstString(root, "error", "error_code", "message", "code").ifBlank { "unspecified_core_error" }
     }
 
-    private fun summarizeCoreJson(raw: String): String {
-        val root = runCatching { JSONObject(raw) }.getOrNull() ?: return "json=invalid;length=" + raw.length
-        val outerData = root.optJSONObject("data")
-        val data = outerData?.optJSONObject("data") ?: outerData ?: root
-        val playback = data.optJSONObject("playback") ?: root.optJSONObject("playback")
-        val selected = data.optJSONObject("selected_stream") ?: root.optJSONObject("selected_stream")
-        val streams = playback?.optJSONArray("streams") ?: data.optJSONArray("streams") ?: root.optJSONArray("streams")
-        val rootKeys = root.keys().asSequence().take(12).joinToString(",")
-        val dataKeys = if (data === root) "" else data.keys().asSequence().take(12).joinToString(",")
-        val selectedKeys = selected?.keys()?.asSequence()?.take(12)?.joinToString(",").orEmpty()
-        val stream0Keys = streams?.optJSONObject(0)?.keys()?.asSequence()?.take(12)?.joinToString(",").orEmpty()
-        val success = when { root.has("success") -> root.optBoolean("success", true).toString(); root.has("ok") -> root.optBoolean("ok", true).toString(); else -> "na" }
-        val error = if (success == "false") extractCoreError(root) else ""
-        return "rootKeys=[" + rootKeys + "];dataKeys=[" + dataKeys + "];success=" + success +
-            ";error=" + error.take(100) + ";streams=" + (streams?.length() ?: 0) +
-            ";selectedKeys=[" + selectedKeys + "];stream0Keys=[" + stream0Keys + "]"
-    }
-
+    private fun summarizeCoreJson(raw: String): String = "rawCoreJson=" + raw
     private fun firstString(obj: JSONObject, vararg keys: String): String {
         for (key in keys) {
             val value = obj.opt(key)

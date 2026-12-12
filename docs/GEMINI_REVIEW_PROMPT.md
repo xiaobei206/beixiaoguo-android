@@ -14,12 +14,12 @@
 - Core 只能固定使用 `beixiaoguo-core-rust v1.0.0` AAR；校验 SHA-256：`15deee2ac5867ef2c8094ca83f94c5bc2348e3ddb99a6944055b8609eaad0cc5`。
 - 新 Android 项目不把旧版 Go Core 和 Rust Core 一起打包。
 - lvguo-core 是 GPL-3.0，本项目只引用高层架构想法，不复制其 Java/Kotlin 源码。
-- 不在日志、持久化、诊断导出中泄漏签名 URL、Cookie、Authorization Bearer、Token、密钥或 `X-BXG-Capability`。
+- DEBUG 诊断遵循项目主人要求：不做任何脱敏，原样保留 URL、query 参数、Core 原始 JSON、Header 文本与完整异常消息。
 - 外部 HTTP 明文媒体默认拒绝，仅允许 HTTPS 与 loopback 代理；不要建议全局开放明文流量作为修复。
 
 ## P0 复查
 
-1. `PlaybackDiagnostics`：正则必须正确处理换行、含 query 的 URL、Cookie、多 Cookie 值和 Authorization Bearer；检查实际替换结果是否保留了任何秘密片段。
+1. `PlaybackDiagnostics`：确认诊断输出不做脱敏或截断；URL 路径/query、原始 Core JSON、Header 文本、异常消息与换行必须完整保留，并有单测验证原样输出。
 2. `PlaybackVariant.shortSide`：确认没有双重转义，缺宽高的 1080p/720p title 能正确解析。
 3. `parseVariants` / `PlaybackVariantSelector` / `play()`：Rust Core 选出的 `selected_stream` 必须保持第一优先级，`play()` 不得再次排序覆盖该选择。
 4. 手机 `playWork` 和 `VerticalPager`：从搜索、榜单、新剧、我的点击同名/当前 Feed 项时，不能被推荐流首条劫持；整个应用只有单一选中作品播放入口。

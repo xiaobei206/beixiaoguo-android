@@ -45,16 +45,16 @@ xiaobei206/beixiaoguo-core-rust 的 v1.0.0 中 crates/core-protocol/src/catalog.
 
 - 首次没有已看记录时，推荐过滤器返回空不能抹掉有效原始推荐列表；首屏无条目但有游标时最多尝试 3 页；加载中不提前展示重新加载。
 - 榜单错误与“暂无榜单内容”不可同时展示。fallback 状态须可见，榜单内容仍由 Core 查询。
-- WorkDetail.diagnosticSummary 仅包含字段名、计数、成功标记等结构元数据，不包含原始 JSON/URL。
-- 播放日志需带 Stage=play_start、resolve_playback、parse_variants、proxy、media_source 和 exo_prepare；Terminal failure 要含 stage、异常类和脱敏 message。
-- URL 整体（包括路径及 query）、Cookie、Bearer、Token、密钥、X-BXG-Capability 都不得进入诊断明文。
+- WorkDetail.diagnosticSummary 直接记录完整 Core 详情 JSON；DEBUG 不做脱敏。
+- 播放日志需带 Stage=play_start、resolve_playback、parse_variants、proxy、media_source 和 exo_prepare；Terminal failure 要含 stage、异常类和原始 message。
+- DEBUG 诊断不做任何脱敏，保留完整 URL（路径/query）、Core 原始 JSON 和完整异常文本；不要添加 URL、参数、Header 或错误消息替换规则。
 - 详情数组/分集 ID、stream URL、proxy URL 要兼容 Core 常见字段；明确处理 success=false / ok=false。
 
 ## 新对话的操作步骤
 
 1. 读取当前 main HEAD SHA、最新 Actions run URL、每个关键 step 结论。
 2. 查完上述源码后，安装当前 SHA 对应 run 的 Debug APK 到 Xiaomi 设备复验推荐、榜单、新剧和播放。
-3. 仍失败时使用最新完整脱敏诊断，按最后的 Stage 确定失败点；不要凭一行 IllegalStateException 就判定解码问题。
+3. 仍失败时使用最新完整 DEBUG 诊断（原始 URL、Core JSON、异常消息均未脱敏），按最后的 Stage 确定失败点；不要凭一行 IllegalStateException 就判定解码问题。
 4. 修复期间补回归测试，并确认最新 SHA 的 CI 三个关键步骤全绿；提供准确 run URL 和 APK artifact 入口。
 5. Core 永久修复只能走新的不可变 Core 发行版本；不要覆盖 v1.0.0。
 
