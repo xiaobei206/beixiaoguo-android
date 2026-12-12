@@ -42,7 +42,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -451,7 +450,7 @@ private fun SavedPage(library: LocalLibraryStore, revision: Int, onPlay: (WorkCa
         if (rows.isEmpty()) Text("这里还没有内容", color = MaterialTheme.colorScheme.onSurfaceVariant)
         else LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             items(rows, key = { it.hardKey }) { card ->
-                WorkRow(card, onPlay, onFavorite = { onRefresh() })
+                WorkRow(card, onPlay, onFavorite = { library.toggleFavorite(card); onRefresh() })
                 Divider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
             }
         }
