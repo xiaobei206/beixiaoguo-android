@@ -24,17 +24,22 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Ensure Android SDK packages
+      - name: Verify Android SDK
         shell: bash
         run: |
           echo "ANDROID_HOME=$ANDROID_HOME"
+          if [ -d "$ANDROID_HOME/platforms/android-35" ] && [ -d "$ANDROID_HOME/build-tools/35.0.0" ]; then
+            echo "Android API 35 and build-tools 35.0.0 are already installed."
+            exit 0
+          fi
           SDKMANAGER="$(find "$ANDROID_HOME" -path '*/bin/sdkmanager' -type f -print -quit)"
           if [ -z "$SDKMANAGER" ]; then
             echo "sdkmanager was not found under $ANDROID_HOME" >&2
-            find "$ANDROID_HOME" -maxdepth 4 -type f | head -100
             exit 1
           fi
+          set +o pipefail
           yes | "$SDKMANAGER" --licenses
+          set -o pipefail
           "$SDKMANAGER" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
 
       - name: Set up Gradle 8.9
