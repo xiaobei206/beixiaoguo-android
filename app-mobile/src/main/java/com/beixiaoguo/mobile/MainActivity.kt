@@ -103,6 +103,12 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         PlaybackDiagnostics.initialize(applicationContext)
         CoreClientProvider.setDiagnosticSink(PlaybackDiagnostics::record)
+        val coreBuildProvenance = runCatching {
+            assets.open("CORE_BUILD_PROVENANCE.txt").bufferedReader().use { it.readText().trimEnd() }
+        }.getOrElse { "CORE_BUILD_PROVENANCE_MISSING; " + it.javaClass.simpleName + ": " + (it.message ?: "") }
+        PlaybackDiagnostics.record(
+            "CORE_BUILD_PROVENANCE_BEGIN\n" + coreBuildProvenance + "\nCORE_BUILD_PROVENANCE_END"
+        )
         PlaybackDiagnostics.record("APP_ACTIVITY_CREATE; savedInstanceState=" + (savedInstanceState != null))
         window.statusBarColor = android.graphics.Color.BLACK
         window.navigationBarColor = android.graphics.Color.BLACK

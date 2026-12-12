@@ -39,7 +39,7 @@
 
 ## 榜单根因线索（已检查固定 Core v1.0.0 源码）
 
-xiaobei206/beixiaoguo-core-rust 的 v1.0.0 中 crates/core-protocol/src/catalog.rs 的 preflight_rank_groups_tree 对整个响应 JSON 树设 512 个节点预算，超限映射 catalog.rank_groups.tree protocol error。Android 对该已知错误暂时回退到 Core v1.0.0 接受的数值默认 cell_id 7224069876808155173，并显示“经典榜（临时入口）”。golden fixtures 里的 book_rank_week / 2 是 rank_algo，不是 row 请求需要的数值 cell_id，不能原样复用。不要把临时 fallback 写成永久 Core 修复，也不要把网络失败都回退成静态榜单。若 rank rows 失败，应升级 Core 源码、测试、发行新不可变版本并同步修改 AAR SHA。
+xiaobei206/beixiaoguo-core-rust 的 v1.0.0 中 crates/core-protocol/src/catalog.rs 的 preflight_rank_groups_tree 对整个响应 JSON 树设 512 个节点预算，超限映射 catalog.rank_groups.tree protocol error。Android 对该已知错误暂时回退到 Core v1.0.0 接受的数值默认 cell_id 7224069876808155173，并显示“经典榜（临时入口）”。golden fixtures 里的 book_rank_week / 2 是 rank_algo，不是 row 请求需要的数值 cell_id，不能原样复用。不要把临时 fallback 写成永久 Core 修复，也不要把网络失败都回退成静态榜单。Core PR #17 已针对该限制提高预检节点预算至 16,384、深度至 32，并保持 8 MiB 响应上限和 100 项分类输出上限。当前 Debug 测试分支会直接编译该 PR 的固定 SHA；正式 Release 仍保持 v1.0.0。必须以真实上游榜单响应和设备结果确认是否消除 fallback，不能把 CI 合成测试当作真机通过。
 
 ## 代码修复目标与诊断要求
 
@@ -61,3 +61,13 @@ xiaobei206/beixiaoguo-core-rust 的 v1.0.0 中 crates/core-protocol/src/catalog.
 ## 尚未完成/不得宣称已验收
 
 真实媒体磁盘缓存、自定义 FFI DataSource、实际 1080p 预热下载、多源独立适配器、跨设备观看进度同步、正式签名 Release，以及 Xiaomi/Huawei 真机兼容性仍需另行实现或验收。
+
+## Core PR #17 Android 临时测试接入（2026-12-12）
+
+- Core PR #17：https://github.com/xiaobei206/beixiaoguo-core-rust/pull/17
+- 精确源码 SHA：d620fa71552f673dfcc761b68631672db0c4652f
+- Core 精确源码 Release SDK CI：https://github.com/xiaobei206/beixiaoguo-core-rust/actions/runs/48987795583
+- Debug CI 用 scripts/fetch-core-pr17-aar.sh 从该 SHA 重新编译 AAR，拒绝分支漂移；并生成同 SHA 的 Cargo license/NOTICE 清单。
+- 每次 APK 内嵌 CORE_BUILD_PROVENANCE.txt；Mobile 启动时把它写入完整 DEBUG TXT，包含 Core 源码 SHA、实际 AAR SHA-256、NDK 与工具链信息。
+- Mobile/TV 测试版本均为 0.1.2 / versionCode 3。Android 正式 Release workflow 继续使用原 v1.0.0 下载脚本，不受本次 Debug 测试 pin 影响。
+- 尚未完成：PR17 AAR 在 Android CI 下的实际重编译、APK 安装与真实上游榜单/播放真机验证。
