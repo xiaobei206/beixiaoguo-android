@@ -70,14 +70,17 @@ import androidx.compose.ui.viewinterop.AndroidView
 import coil.compose.AsyncImage
 import com.beixiaoguo.coreadapter.CoreClientProvider
 import com.beixiaoguo.domain.CoreCatalogRepository
+import com.beixiaoguo.domain.DanmakuComment
 import com.beixiaoguo.domain.Episode
 import com.beixiaoguo.domain.LocalLibraryStore
 import com.beixiaoguo.domain.WorkCard
 import com.beixiaoguo.domain.WorkDetail
 import com.beixiaoguo.player.CorePlaybackEngine
+import com.beixiaoguo.player.DanmakuOverlayView
 import com.beixiaoguo.player.DecoderCapabilities
 import com.beixiaoguo.player.PlaybackDiagnostics
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -105,6 +108,8 @@ private fun MobileRoot() {
 
     var feed by remember { mutableStateOf<List<WorkCard>>(emptyList()) }
     var loadError by remember { mutableStateOf("") }
+    var danmakuComments by remember { mutableStateOf<List<DanmakuComment>>(emptyList()) }
+    var danmakuEnabled by rememberSaveable { mutableStateOf(true) }
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var activeDetail by remember { mutableStateOf<WorkDetail?>(null) }
     var pinnedWork by remember { mutableStateOf<WorkCard?>(null) }
@@ -164,7 +169,34 @@ private fun MobileRoot() {
                 engine.player.play()
             }
             delay(5_000)
-            library.markFeedSeen(selectedCard)
+            // A card is "seen" only after real playback, not merely being rendered.
+            if (engine.player.isPlaying && engine.state.value.workId == selectedCard.id) {
+                library.markFeedSeen(selectedCard)
+            }
+        }
+    }
+
+    LaunchedEffect(playback.workId, playback.episodeId) {
+        danmakuComments = emptyList()
+        val detail = activeDetail ?: return@LaunchedEffect
+        val episode = detail.episodes.firstOrNull { it.id == playback.episodeId } ?: return@LaunchedEffect
+        var cursor = ""
+        var pagesLoaded = 0
+        while (pagesLoaded < 50) {
+            val page = runCatching { repository.danmakuPage(detail.card, episode, cursor) }.getOrNull() ?: break
+            danmakuComments = (danmakuComments + page.items)
+                .distinctBy { it.id }
+                .sortedBy { it.offsetMs }
+                .take(2_000)
+            if (!page.hasMore || page.cursor.isBlank() || page.endMs <= 0L) break
+            cursor = page.cursor
+            pagesLoaded++
+            val threshold = (page.endMs - 5_000L).coerceAtLeast(page.startMs)
+            val reached = engine.state.first { state ->
+                state.episodeId != episode.id || state.positionMs >= threshold ||
+                    state.status == "failed" || state.status == "ended"
+            }
+            if (reached.episodeId != episode.id || reached.status == "failed" || reached.status == "ended") break
         }
     }
 
@@ -200,6 +232,14 @@ private fun MobileRoot() {
                 factory = { TextureView(it).also(engine::attach) },
                 modifier = Modifier.fillMaxSize(),
                 onRelease = { engine.detach(it) }
+            )
+            AndroidView(
+                factory = { DanmakuOverlayView(it).apply { setComments(danmakuComments) } },
+                update = {
+                    it.setComments(danmakuComments)
+                    it.updatePlayback(playback.positionMs, playback.isPlaying, danmakuEnabled)
+                },
+                modifier = Modifier.fillMaxSize()
             )
             if (pagerCards.isEmpty()) {
                 Column(Modifier.align(Alignment.Center).padding(28.dp), horizontalAlignment = Alignment.CenterHorizontally) {
@@ -269,6 +309,8 @@ private fun MobileRoot() {
                         OutlinedButton(onClick = { engine.previousEpisode() }) { Text("上一集") }
                         Button(onClick = { engine.pauseOrResume() }) { Text(if (playback.isPlaying) "暂停" else "播放") }
                         OutlinedButton(onClick = { engine.nextEpisode() }) { Text("下一集") }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
                         TextButton(onClick = { showQuality = true }, enabled = playback.availableVariants.isNotEmpty()) {
                             Text("清晰度", color = Color.White)
                         }
@@ -278,10 +320,13 @@ private fun MobileRoot() {
                         TextButton(onClick = { engine.setAutoPlayNext(!playback.autoPlayNext) }) {
                             Text(if (playback.autoPlayNext) "连播✓" else "连播×", color = Color.White)
                         }
+                        TextButton(onClick = { danmakuEnabled = !danmakuEnabled }) {
+                            Text(if (danmakuEnabled) "弹幕✓" else "弹幕×", color = Color.White)
+                        }
                     }
                     if (playback.status == "failed" || loadError.isNotBlank()) {
                         Text(playback.message.ifBlank { loadError }, color = Color(0xFFFFB4AB), style = MaterialTheme.typography.bodySmall)
-                        TextButton(onClick = { activeDetail?.let { engine.play(it, playback.episodeIndex) } }) { Text("重试", color = Color.White) }
+                        TextButton(onClick = { activeDetail?.let { engine.play(it, playback.episodeIndex, playback.positionMs) } }) { Text("重试", color = Color.White) }
                     } else if (playback.status == "loading" || playback.status == "buffering") {
                         Text(playback.message, color = Color.White.copy(alpha = 0.85f), style = MaterialTheme.typography.labelSmall)
                     }
