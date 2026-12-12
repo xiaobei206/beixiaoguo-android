@@ -161,10 +161,10 @@ object PlaybackDiagnostics {
     private val lock = Any()
     private val rows = ArrayDeque<String>()
     private val secretParamRegex = Regex(
-        """(?i)\\b(cookie|authorization|token|secret|signature|sign|key|x-bxg-capability)\\s*[:=]\\s*([^&\\s]+)"""
+        """(?i)\b(cookie|authorization|token|secret|signature|sign|key|x-bxg-capability)\s*[:=]\s*([^&\s]+)"""
     )
-    private val urlQueryRegex = Regex("""https?://[^\\s?]+\\?[^\\s]+""")
-    private val newlineRegex = Regex("""[\\r\\n]+""")
+    private val urlQueryRegex = Regex("""https?://[^\s?]+\?[^\s]+""")
+    private val newlineRegex = Regex("""[\r\n]+""")
 
     internal fun sanitize(message: String): String {
         var safe = message.take(500)
@@ -208,7 +208,7 @@ data class PlaybackVariant(
         ?: 0
 
     private companion object {
-        val resolutionRegex = Regex("""(\\d{3,4})p""", RegexOption.IGNORE_CASE)
+        val resolutionRegex = Regex("""(\d{3,4})p""", RegexOption.IGNORE_CASE)
     }
 }
 
