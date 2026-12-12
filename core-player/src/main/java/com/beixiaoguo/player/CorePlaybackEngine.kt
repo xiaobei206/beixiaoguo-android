@@ -170,7 +170,8 @@ data class PlaybackVariant(
     val width: Int,
     val height: Int,
     val protected: Boolean,
-    val headers: Map<String, String>
+    val headers: Map<String, String>,
+    val alternateUrls: List<String> = emptyList()
 ) {
     val shortSide: Int get() = listOf(width, height).filter { it > 0 }.minOrNull()
         ?: Regex("(\\\\d{3,4})p", RegexOption.IGNORE_CASE).find(title)?.groupValues?.getOrNull(1)?.toIntOrNull()
@@ -474,13 +475,22 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
                     headerObject.optString(key).takeIf { it.isNotBlank() }?.let { headers[key] = it }
                 }
             }
-            val protectedByRoot = payload.optBoolean("protected", payload.optBoolean("is_protected", payloadProtected))
-            val protected = item.optBoolean("protected", item.optBoolean("is_protected", protectedByRoot))
+            // protection.selected_stream_protected only describes the selected stream.
+            // Do not mark every alternate rendition encrypted merely because the selected
+            // one uses the Core proxy.
+            val rootProtected = payload.optBoolean("protected", payload.optBoolean("is_protected", false))
+            val protectedFallback = rootProtected || (item === selected && payloadProtected)
+            val protected = item.optBoolean("protected", item.optBoolean("is_protected", protectedFallback))
             val width = item.optInt("width", item.optInt("video_width", 0))
             val height = item.optInt("height", item.optInt("video_height", 0))
             val title = firstString(item, "definition", "quality", "name", "gear")
                 .ifBlank { if (height > 0) height.toString() + "p" else "默认档位" }
-            PlaybackVariant(url, title, width, height, protected, headers)
+            val backup = firstString(item, "backup_url", "backupUrl", "backup_play_url")
+                .takeIf { it.startsWith("https://", true) || it.startsWith("http://", true) }
+                ?.takeIf { it != url }
+                ?.let(::listOf)
+                .orEmpty()
+            PlaybackVariant(url, title, width, height, protected, headers, backup)
         }.distinctBy { it.url }
         val selectedUrl = selected?.let { firstString(it, "url", "main_url", "play_url") }.orEmpty()
         return if (selectedUrl.isNotBlank()) {
@@ -514,17 +524,39 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
                 } }
                 return
             }
-        } else if (layer == PlaybackFailureLayer.RESOURCE && networkRetries < PlaybackRecoveryPolicy.MAX_NETWORK_RETRIES) {
-            networkRetries++
-            val token = generation.get()
-            scope.launch {
-                delay(PlaybackRecoveryPolicy.networkRetryDelayMs(networkRetries))
-                operationMutex.withLock {
-                    if (token == generation.get()) runCatching { activateVariantLocked(token, activeVariantIndex) }
-                        .onFailure { if (token == generation.get()) fail(it, PlaybackRecoveryPolicy.classify(it)) }
+        } else if (layer == PlaybackFailureLayer.RESOURCE) {
+            val current = variants.getOrNull(activeVariantIndex)
+            val backup = current?.alternateUrls?.firstOrNull()
+            if (current != null && backup != null) {
+                variants = variants.toMutableList().also { rows ->
+                    rows[activeVariantIndex] = current.copy(
+                        url = backup,
+                        alternateUrls = current.alternateUrls.drop(1)
+                    )
                 }
+                networkRetries = 0
+                val token = generation.get()
+                PlaybackDiagnostics.record("Resource failed; switching to a supplied backup URL for the same rendition")
+                scope.launch {
+                    operationMutex.withLock {
+                        if (token == generation.get()) runCatching { activateVariantLocked(token, activeVariantIndex) }
+                            .onFailure { if (token == generation.get()) fail(it, PlaybackRecoveryPolicy.classify(it)) }
+                    }
+                }
+                return
             }
-            return
+            if (networkRetries < PlaybackRecoveryPolicy.MAX_NETWORK_RETRIES) {
+                networkRetries++
+                val token = generation.get()
+                scope.launch {
+                    delay(PlaybackRecoveryPolicy.networkRetryDelayMs(networkRetries))
+                    operationMutex.withLock {
+                        if (token == generation.get()) runCatching { activateVariantLocked(token, activeVariantIndex) }
+                            .onFailure { if (token == generation.get()) fail(it, PlaybackRecoveryPolicy.classify(it)) }
+                    }
+                }
+                return
+            }
         }
         fail(error, layer)
     }
