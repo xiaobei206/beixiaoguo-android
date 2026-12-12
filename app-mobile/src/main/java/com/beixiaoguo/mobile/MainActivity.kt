@@ -74,6 +74,9 @@ import com.beixiaoguo.domain.DanmakuComment
 import com.beixiaoguo.domain.FollowUpNotice
 import com.beixiaoguo.domain.Episode
 import com.beixiaoguo.domain.LocalLibraryStore
+import com.beixiaoguo.domain.RankGroup
+import com.beixiaoguo.domain.RankedWork
+import com.beixiaoguo.domain.ReleaseEntry
 import com.beixiaoguo.domain.WorkCard
 import com.beixiaoguo.domain.WorkDetail
 import com.beixiaoguo.player.CorePlaybackEngine
@@ -95,7 +98,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private enum class MobileTab(val label: String) { FEED("推荐"), SEARCH("搜索"), SAVED("收藏/追更"), SETTINGS("我的") }
+private enum class MobileTab(val label: String) { FEED("推荐"), RANK("榜单"), NEW("新剧"), SAVED("我的"), SEARCH("搜索") }
 
 @Composable
 private fun MobileRoot() {
@@ -149,7 +152,7 @@ private fun MobileRoot() {
         followUpNotices = runCatching { repository.scanFollowUps() }.getOrDefault(emptyList())
     }
     LaunchedEffect(tab) {
-        if (tab == 2) {
+        if (tab == 3) {
             val newNotices = runCatching { repository.scanFollowUps() }.getOrDefault(emptyList())
             if (newNotices.isNotEmpty()) followUpNotices = newNotices
         }
@@ -356,14 +359,18 @@ private fun MobileRoot() {
         } else {
             Column(Modifier.fillMaxSize().padding(bottom = 64.dp).padding(horizontal = 16.dp, vertical = 12.dp)) {
                 when (tab) {
-                    1 -> SearchPage(repository, onPlay = ::playWork, onFavorite = { card -> library.toggleFavorite(card); libraryRevision++ })
-                    2 -> SavedPage(library, libraryRevision, onPlay = ::playWork, onRefresh = { libraryRevision++ })
-                    else -> SettingsPage(onLicense = {
-                        licenseText = runCatching {
-                            context.assets.open("licenses/CORE_THIRD_PARTY_LICENSES_AND_NOTICES.md").bufferedReader().use { it.readText() }
-                        }.getOrElse { "第三方许可清单尚未下载。运行 scripts/fetch-core-aar.sh 后重新构建即可查看完整声明。 " + it.message }
-                        showLicense = true
-                    })
+                    1 -> RankPage(repository, onPlay = ::playWork)
+                    2 -> NewReleasesPage(repository, onPlay = ::playWork, onFavorite = { card -> library.toggleFavorite(card); libraryRevision++ })
+                    3 -> SavedPage(
+                        library, libraryRevision, onPlay = ::playWork, onRefresh = { libraryRevision++ },
+                        onLicense = {
+                            licenseText = runCatching {
+                                context.assets.open("licenses/CORE_THIRD_PARTY_LICENSES_AND_NOTICES.md").bufferedReader().use { it.readText() }
+                            }.getOrElse { "第三方许可清单尚未下载。运行 scripts/fetch-core-aar.sh 后重新构建即可查看完整声明。 " + it.message }
+                            showLicense = true
+                        }
+                    )
+                    else -> SearchPage(repository, onPlay = ::playWork, onFavorite = { card -> library.toggleFavorite(card); libraryRevision++ })
                 }
             }
         }
@@ -562,22 +569,219 @@ private fun SearchPage(
 }
 
 @Composable
-private fun SavedPage(library: LocalLibraryStore, revision: Int, onPlay: (WorkCard) -> Unit, onRefresh: () -> Unit) {
-    var section by rememberSaveable { mutableIntStateOf(0) }
-    val rows = remember(section, revision) { when (section) { 0 -> library.favorites(); 1 -> library.followUps(); else -> library.history() } }
+private fun RankPage(repository: CoreCatalogRepository, onPlay: (WorkCard) -> Unit) {
+    val scope = rememberCoroutineScope()
+    var groups by remember { mutableStateOf<List<RankGroup>>(emptyList()) }
+    var selectedId by rememberSaveable { mutableStateOf("") }
+    var rows by remember { mutableStateOf<List<RankedWork>>(emptyList()) }
+    var nextOffset by remember { mutableIntStateOf(0) }
+    var hasMore by remember { mutableStateOf(false) }
+    var loading by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf("") }
+
+    LaunchedEffect(Unit) {
+        loading = true
+        runCatching { repository.rankGroups() }
+            .onSuccess {
+                groups = it
+                if (selectedId.isBlank() || it.none { group -> group.id == selectedId }) selectedId = it.firstOrNull()?.id.orEmpty()
+            }
+            .onFailure { error = it.message ?: "榜单加载失败" }
+        loading = false
+    }
+    LaunchedEffect(selectedId) {
+        if (selectedId.isBlank()) return@LaunchedEffect
+        loading = true
+        error = ""
+        runCatching { repository.rankRows(selectedId, 0) }
+            .onSuccess { page ->
+                rows = page.items
+                nextOffset = page.nextOffset
+                hasMore = page.hasMore
+            }
+            .onFailure { error = it.message ?: "榜单内容加载失败" }
+        loading = false
+    }
+
     Column(Modifier.fillMaxSize()) {
-        Text("我的片单", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
-        Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.padding(vertical = 8.dp)) {
-            listOf("收藏", "追更", "历史").forEachIndexed { index, label ->
+        Text("短剧榜单", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+        if (groups.isNotEmpty()) {
+            androidx.compose.foundation.lazy.LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.padding(vertical = 8.dp)
+            ) {
+                items(groups, key = { it.id }) { group ->
+                    if (selectedId == group.id) Button(onClick = { selectedId = group.id }) { Text(group.name) }
+                    else OutlinedButton(onClick = { selectedId = group.id }) { Text(group.name) }
+                }
+            }
+        }
+        if (loading && rows.isEmpty()) Text("正在加载榜单…", Modifier.padding(vertical = 12.dp))
+        if (error.isNotBlank()) Text(error, color = Color(0xFFFFB4AB), modifier = Modifier.padding(vertical = 8.dp))
+        if (rows.isEmpty() && !loading) Text("暂无榜单内容", color = MaterialTheme.colorScheme.onSurfaceVariant)
+        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(rows, key = { it.card.hardKey }) { item ->
+                Column {
+                    Text(
+                        "NO. " + item.rank + if (item.score.isBlank()) "" else "  ·  " + item.score,
+                        color = MaterialTheme.colorScheme.primary,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                    WorkRow(item.card, onPlay, onFavorite = {})
+                    if (item.author.isNotBlank()) Text(item.author, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(start = 94.dp, bottom = 5.dp))
+                    Divider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+                }
+            }
+            if (hasMore) item {
+                OutlinedButton(
+                    onClick = {
+                        if (loading || selectedId.isBlank()) return@OutlinedButton
+                        scope.launch {
+                            loading = true
+                            runCatching { repository.rankRows(selectedId, nextOffset) }
+                                .onSuccess { page ->
+                                    rows = (rows + page.items).distinctBy { it.card.hardKey }
+                                    nextOffset = page.nextOffset
+                                    hasMore = page.hasMore
+                                }
+                                .onFailure { error = it.message ?: "加载更多失败" }
+                            loading = false
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = !loading
+                ) { Text(if (loading) "正在加载…" else "加载更多") }
+            }
+        }
+    }
+}
+
+@Composable
+private fun NewReleasesPage(
+    repository: CoreCatalogRepository,
+    onPlay: (WorkCard) -> Unit,
+    onFavorite: (WorkCard) -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    var entries by remember { mutableStateOf<List<ReleaseEntry>>(emptyList()) }
+    var dates by remember { mutableStateOf<List<String>>(emptyList()) }
+    var selectedDate by rememberSaveable { mutableStateOf("") }
+    var cursor by remember { mutableStateOf("") }
+    var hasMore by remember { mutableStateOf(false) }
+    var loading by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf("") }
+
+    fun loadPage(date: String, reset: Boolean) {
+        if (loading) return
+        scope.launch {
+            loading = true
+            error = ""
+            val nextCursor = if (reset) "" else cursor
+            runCatching { repository.newReleasePage(date, nextCursor) }
+                .onSuccess { page ->
+                    if (reset) entries = page.items else entries = (entries + page.items).distinctBy { it.card.hardKey }
+                    if (dates.isEmpty()) dates = page.dates
+                    if (selectedDate.isBlank()) selectedDate = page.date
+                    cursor = page.cursor
+                    hasMore = page.hasMore
+                }
+                .onFailure { error = it.message ?: "新剧日历加载失败" }
+            loading = false
+        }
+    }
+
+    LaunchedEffect(Unit) { loadPage("", true) }
+    Column(Modifier.fillMaxSize()) {
+        Text("新剧日历", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+        if (dates.isNotEmpty()) {
+            androidx.compose.foundation.lazy.LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.padding(vertical = 8.dp)
+            ) {
+                items(dates.take(14), key = { it }) { date ->
+                    if (date == selectedDate) Button(onClick = { selectedDate = date }) { Text(date) }
+                    else OutlinedButton(onClick = { selectedDate = date; cursor = ""; loadPage(date, true) }) { Text(date) }
+                }
+            }
+        }
+        if (error.isNotBlank()) Text(error, color = Color(0xFFFFB4AB))
+        if (entries.isEmpty() && !loading) Text("该日期暂无内容", color = MaterialTheme.colorScheme.onSurfaceVariant)
+        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(entries, key = { it.card.hardKey }) { entry ->
+                ReleaseRow(entry, onPlay, onFavorite)
+                Divider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+            }
+            if (hasMore) item {
+                OutlinedButton(
+                    onClick = { loadPage(selectedDate, false) },
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = !loading
+                ) { Text(if (loading) "正在加载…" else "加载更多") }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReleaseRow(entry: ReleaseEntry, onPlay: (WorkCard) -> Unit, onFavorite: (WorkCard) -> Unit) {
+    Row(Modifier.fillMaxWidth().padding(vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
+        AsyncImage(model = entry.card.coverUrl, contentDescription = entry.card.title,
+            modifier = Modifier.size(width = 82.dp, height = 112.dp), contentScale = ContentScale.Crop)
+        Column(Modifier.weight(1f).padding(start = 12.dp)) {
+            Text(entry.card.title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            Text(
+                when {
+                    entry.online -> entry.note.ifBlank { "已上线" }
+                    entry.publishAt.isNotBlank() -> "预计 " + entry.publishAt
+                    else -> entry.note.ifBlank { "待上线" }
+                },
+                color = if (entry.online) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MaterialTheme.typography.bodySmall
+            )
+            if (entry.heat.isNotBlank()) Text("热度 " + entry.heat, style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (entry.categories.isNotEmpty()) Text(entry.categories.take(3).joinToString(" · "),
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = { onPlay(entry.card) }, enabled = entry.online) { Text(if (entry.online) "播放" else "未上线") }
+                TextButton(onClick = { onFavorite(entry.card) }) { Text("收藏") }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SavedPage(
+    library: LocalLibraryStore,
+    revision: Int,
+    onPlay: (WorkCard) -> Unit,
+    onRefresh: () -> Unit,
+    onLicense: () -> Unit
+) {
+    var section by rememberSaveable { mutableIntStateOf(0) }
+    val rows = remember(section, revision) {
+        when (section) { 0 -> library.favorites(); 1 -> library.followUps(); 2 -> library.history(); else -> emptyList() }
+    }
+    Column(Modifier.fillMaxSize()) {
+        Text("我的", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+        Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.padding(vertical = 8.dp)) {
+            listOf("收藏", "追更", "历史", "设置").forEachIndexed { index, label ->
                 if (section == index) Button(onClick = { section = index }) { Text(label) }
                 else OutlinedButton(onClick = { section = index }) { Text(label) }
             }
         }
-        if (rows.isEmpty()) Text("这里还没有内容", color = MaterialTheme.colorScheme.onSurfaceVariant)
-        else LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(rows, key = { it.hardKey }) { card ->
-                WorkRow(card, onPlay, onFavorite = { library.toggleFavorite(card); onRefresh() })
-                Divider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+        if (section == 3) {
+            SettingsPage(onLicense = onLicense)
+        } else if (rows.isEmpty()) {
+            Text("这里还没有内容", color = MaterialTheme.colorScheme.onSurfaceVariant)
+        } else {
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(rows, key = { it.hardKey }) { card ->
+                    WorkRow(card, onPlay, onFavorite = { library.toggleFavorite(card); onRefresh() })
+                    Divider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+                }
             }
         }
     }
