@@ -54,7 +54,7 @@ jobs:
         run: ./gradlew --no-daemon testDebugUnitTest
 
       - name: Assemble APKs
-        run: gradle --no-daemon :app-mobile:assembleRelease :app-tv:assembleRelease
+        run: ./gradlew --no-daemon :app-mobile:assembleRelease :app-tv:assembleRelease
 
       - name: Generate checksums
         run: |

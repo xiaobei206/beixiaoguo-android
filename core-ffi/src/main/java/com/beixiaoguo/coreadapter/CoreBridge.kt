@@ -132,6 +132,7 @@ object CoreClientProvider {
             .put("resolution", metrics.widthPixels.toString() + "*" + metrics.heightPixels)
             .put("dpi", metrics.densityDpi)
             .put("channel", "beixiaoguo-android")
+        // The second argument is initial profile JSON (not a filesystem path); blank selects Core defaults.
         return BeixiaoguoClient.newClient(device.toString(), "", AndroidHttpHostCallbacks())
     }
 

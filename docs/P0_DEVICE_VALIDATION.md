@@ -12,6 +12,19 @@
 - 诊断文件位置：
 - 故障步骤与复现次数：
 
+## P0 - 安装前 ABI 核对
+
+- [ ] 运行 `adb shell getprop ro.product.cpu.abilist`。
+- [ ] 目标设备必须包含 `arm64-v8a` 或 `x86_64`；当前官方 Core v1.0.0 AAR 没有 `armeabi-v7a`。
+- [ ] 若设备只有 32 位 `armeabi-v7a` 用户态，当前 APK 无法安装；先为 Rust Core 增加该 ABI，不能靠修改 Android `abiFilters` 解决。
+- [ ] 保存 ABI 查询输出与设备型号，不能仅根据 SoC 宣称支持 64 位来判断。
+
+## P0 - HTTP 明文策略核对
+
+- [ ] 当前网络安全配置默认拒绝外部 HTTP 明文流量，仅允许本地 loopback 代理使用 HTTP。
+- [ ] 如果 Core 返回外部 `http://` 视频地址，应确认是否存在对应 HTTPS 清晰度；不得为了“能播”直接全局开放明文流量并发送鉴权头。
+- [ ] 记录被系统拒绝的协议/错误码，不记录播放 URL 或查询参数。
+
 ## P0 - 解码能力快照
 
 - [ ] 导出 MediaCodecList.REGULAR_CODECS 里的 AVC/HEVC/AV1/VP9 解码器。

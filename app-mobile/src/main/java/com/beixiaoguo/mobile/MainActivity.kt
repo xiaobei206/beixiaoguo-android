@@ -203,7 +203,7 @@ private fun MobileRoot() {
     }
     val selectedCard = pagerCards.getOrNull(pagerState.currentPage)
 
-    LaunchedEffect(tab, pagerState.currentPage, pagerCards.size, feedHasMore, feedLoadingMore) {
+    LaunchedEffect(tab, pagerState.currentPage, pagerCards.size, feedHasMore) {
         if (tab == 0 && pagerCards.isNotEmpty() &&
             pagerState.currentPage >= (pagerCards.size - 4).coerceAtLeast(0) &&
             feedHasMore && !feedLoadingMore

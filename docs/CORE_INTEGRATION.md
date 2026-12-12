@@ -43,3 +43,8 @@ JNI/Core 的阻塞调用必须放在 IO dispatcher，不能在 Compose 主线程
 - startMediaProxy() 返回的 capability 只留在内存中的 request header，不写日志，不写偏好设置，也不经分析事件上报。
 - 切集、换来源或结束会话时执行 stopMediaProxy()。
 - 代理不支持的加密布局应由 Core 显式失败；应用不得把失败误报为普通明文流已成功处理。
+
+
+## Client constructor profile argument
+
+`BeixiaoguoClient.newClient(deviceJSON, profileJSON, hostCallbacks)` 的第二个参数是可选的初始 **profile JSON 字符串**，不是本地文件路径。传空字符串代表使用 Core 的默认初始 profile；不要传入 `context.filesDir`。Core 的持久化能力必须按 Rust Core v1.0.0 的实际存储契约单独设计，不能把路径猜测写进构造参数。
