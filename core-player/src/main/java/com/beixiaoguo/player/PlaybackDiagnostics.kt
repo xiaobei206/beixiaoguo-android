@@ -37,13 +37,16 @@ import java.util.concurrent.atomic.AtomicLong
 object PlaybackDiagnostics {
     private const val SEGMENT_LIMIT_BYTES = 8L * 1024L * 1024L
     private const val MAX_SEGMENTS = 24
-    private const val MEMORY_ROWS = 2_000
+    private const val MEMORY_ROWS = 200
+    private const val MEMORY_ROW_MAX_CHARS = 4_096
+    private const val MEMORY_TOTAL_MAX_CHARS = 262_144
     private val lock = Any()
     private val sequence = AtomicLong(0L)
     private val writer = Executors.newSingleThreadExecutor { task ->
         Thread(task, "bxg-diagnostics-writer").apply { isDaemon = true }
     }
     private val recentRows = ArrayDeque<String>()
+    private var recentRowsCharCount = 0
     @Volatile private var appContext: Context? = null
     @Volatile private var sessionPrefix = "session-uninitialized"
     @Volatile private var activeSegment = 0
@@ -70,6 +73,7 @@ object PlaybackDiagnostics {
                 "-pid" + Process.myPid()
             activeSegment = 0
             activeFile = segmentFile(0)
+            pruneSegments(dir)
         }
         record("=== SESSION_START === pid=" + Process.myPid() +
             "; app=" + app.packageName +
@@ -100,9 +104,19 @@ object PlaybackDiagnostics {
             " | seq=" + sequence.incrementAndGet() +
             " | thread=" + Thread.currentThread().name +
             " | " + message
+        // The persistent journal receives the full record. The on-screen compatibility
+        // buffer only keeps small previews so a very large JSON response cannot pin
+        // hundreds of megabytes in the app heap.
+        val preview = if (row.length > MEMORY_ROW_MAX_CHARS) {
+            row.take(MEMORY_ROW_MAX_CHARS) + " … [preview only; complete record is in the TXT journal]"
+        } else row
         synchronized(lock) {
-            recentRows.addLast(row)
-            while (recentRows.size > MEMORY_ROWS) recentRows.removeFirst()
+            recentRows.addLast(preview)
+            recentRowsCharCount += preview.length
+            while (recentRows.isNotEmpty() &&
+                (recentRows.size > MEMORY_ROWS || recentRowsCharCount > MEMORY_TOTAL_MAX_CHARS)) {
+                recentRowsCharCount -= recentRows.removeFirst().length
+            }
             runCatching { writer.execute { appendRecord(row) } }
                 .onFailure { Log.e("BeixiaoguoDiag", "Cannot queue diagnostic event", it) }
         }
@@ -177,18 +191,20 @@ object PlaybackDiagnostics {
             if (!dir.exists()) dir.mkdirs()
             var target = activeFile ?: segmentFile(activeSegment).also { activeFile = it }
             val bytes = (row + "\n").toByteArray(Charsets.UTF_8)
+            var rotated = false
             if (target.exists() && target.length() > 0L &&
                 target.length() + bytes.size.toLong() > SEGMENT_LIMIT_BYTES) {
                 activeSegment += 1
                 target = segmentFile(activeSegment)
                 activeFile = target
+                rotated = true
             }
             // One complete record is always written as one record, even if it is >8 MiB.
             FileOutputStream(target, true).use { stream ->
                 stream.write(bytes)
                 stream.flush()
             }
-            pruneSegments(dir)
+            if (rotated) pruneSegments(dir)
         }.onFailure { Log.e("BeixiaoguoDiag", "Failed writing diagnostic record", it) }
     }
 
