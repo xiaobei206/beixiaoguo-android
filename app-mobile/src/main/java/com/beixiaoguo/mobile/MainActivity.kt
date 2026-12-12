@@ -1,0 +1,506 @@
+package com.beixiaoguo.mobile
+
+import android.os.Bundle
+import android.view.TextureView
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.pager.VerticalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Divider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import coil.compose.AsyncImage
+import com.beixiaoguo.coreadapter.CoreClientProvider
+import com.beixiaoguo.domain.CoreCatalogRepository
+import com.beixiaoguo.domain.Episode
+import com.beixiaoguo.domain.LocalLibraryStore
+import com.beixiaoguo.domain.WorkCard
+import com.beixiaoguo.domain.WorkDetail
+import com.beixiaoguo.player.CorePlaybackEngine
+import com.beixiaoguo.player.DecoderCapabilities
+import com.beixiaoguo.player.PlaybackDiagnostics
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import java.util.Locale
+import kotlin.math.roundToInt
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.statusBarColor = android.graphics.Color.BLACK
+        window.navigationBarColor = android.graphics.Color.BLACK
+        setContent { MaterialTheme(colorScheme = darkColorScheme()) { MobileRoot() } }
+    }
+}
+
+private enum class MobileTab(val label: String) { FEED("推荐"), SEARCH("搜索"), SAVED("收藏/追更"), SETTINGS("我的") }
+
+@Composable
+private fun MobileRoot() {
+    val context = LocalContext.current
+    val client = remember { CoreClientProvider.get(context) }
+    val library = remember { LocalLibraryStore(context) }
+    val repository = remember { CoreCatalogRepository(client, library) }
+    val engine = remember { CorePlaybackEngine(context, client) }
+    val playback by engine.state.collectAsState()
+    val scope = rememberCoroutineScope()
+
+    var feed by remember { mutableStateOf<List<WorkCard>>(emptyList()) }
+    var loadError by remember { mutableStateOf("") }
+    var tab by rememberSaveable { mutableIntStateOf(0) }
+    var activeDetail by remember { mutableStateOf<WorkDetail?>(null) }
+    var pinnedWork by remember { mutableStateOf<WorkCard?>(null) }
+    var libraryRevision by remember { mutableIntStateOf(0) }
+    var showEpisodes by rememberSaveable { mutableStateOf(false) }
+    var showSpeed by rememberSaveable { mutableStateOf(false) }
+    var showLicense by rememberSaveable { mutableStateOf(false) }
+    var licenseText by remember { mutableStateOf("") }
+    var speedValue by remember { mutableFloatStateOf(1f) }
+
+    suspend fun refreshFeed() {
+        loadError = ""
+        runCatching { repository.discover("推荐") }
+            .onSuccess { feed = it }
+            .onFailure { loadError = it.message ?: "目录请求失败" }
+    }
+
+    fun playWork(card: WorkCard) {
+        scope.launch {
+            runCatching { repository.detail(card) }
+                .onSuccess { detail ->
+                    activeDetail = detail
+                    pinnedWork = card
+                    tab = 0
+                    val resumeIndex = library.progress(card.id)?.episodeIndex ?: 0
+                    engine.play(detail, resumeIndex)
+                }
+                .onFailure { loadError = it.message ?: "作品详情读取失败" }
+        }
+    }
+
+    LaunchedEffect(Unit) { refreshFeed() }
+    val pagerCards = remember(feed, pinnedWork) {
+        if (pinnedWork != null && feed.none { it.hardKey == pinnedWork!!.hardKey }) listOf(pinnedWork!!) + feed else feed
+    }
+    val pagerState = rememberPagerState(pageCount = { pagerCards.size })
+    LaunchedEffect(pinnedWork?.hardKey) {
+        if (pinnedWork != null && pagerCards.isNotEmpty()) pagerState.scrollToPage(0)
+    }
+    val selectedCard = pagerCards.getOrNull(pagerState.currentPage)
+
+    LaunchedEffect(tab, selectedCard?.hardKey) {
+        if (tab != 0) {
+            engine.pause()
+        } else if (selectedCard != null) {
+            if (playback.workId != selectedCard.id || playback.status == "idle") {
+                runCatching { repository.detail(selectedCard) }
+                    .onSuccess { detail ->
+                        activeDetail = detail
+                        val resume = library.progress(selectedCard.id)
+                        engine.play(detail, resume?.episodeIndex ?: 0)
+                        if (resume != null && resume.positionMs > 8_000L) {
+                            // Resume seeking is deferred until a duration is known; the history stays intact.
+                            PlaybackDiagnostics.record("Resume candidate available for source-scoped work id")
+                        }
+                    }
+                    .onFailure { loadError = it.message ?: "播放详情读取失败" }
+            } else if (playback.status == "paused") {
+                engine.player.play()
+            }
+            delay(5_000)
+            library.markFeedSeen(selectedCard)
+        }
+    }
+
+    LaunchedEffect(playback.workId, playback.episodeId, playback.positionMs / 10_000L) {
+        val detail = activeDetail
+        if (detail != null && playback.episodeId.isNotBlank() && playback.positionMs > 0) {
+            library.recordProgress(detail.card, playback.episodeId, playback.episodeIndex, playback.positionMs)
+        }
+    }
+
+    DisposableEffect(engine) { onDispose { engine.release() } }
+
+    BackHandler(enabled = showEpisodes || showSpeed || showLicense) {
+        when {
+            showEpisodes -> showEpisodes = false
+            showSpeed -> showSpeed = false
+            showLicense -> showLicense = false
+        }
+    }
+
+    Box(Modifier.fillMaxSize().background(Color(0xFF08090C))) {
+        if (tab == 0) {
+            if (selectedCard != null && !playback.isPlaying) {
+                AsyncImage(
+                    model = selectedCard.coverUrl,
+                    contentDescription = null,
+                    modifier = Modifier.fillMaxSize().alpha(0.44f),
+                    contentScale = ContentScale.Crop
+                )
+            }
+            AndroidView(
+                factory = { TextureView(it).also(engine::attach) },
+                modifier = Modifier.fillMaxSize(),
+                onRelease = { engine.detach(it) }
+            )
+            if (pagerCards.isEmpty()) {
+                Column(Modifier.align(Alignment.Center).padding(28.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text("贝小果", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.height(12.dp))
+                    Text(if (loadError.isBlank()) "正在寻找适合你的短剧…" else loadError)
+                    Button(onClick = { scope.launch { refreshFeed() } }) { Text("重新加载") }
+                }
+            } else {
+                VerticalPager(
+                    state = pagerState,
+                    modifier = Modifier.fillMaxSize(),
+                    key = { page -> pagerCards[page].hardKey }
+                ) { page ->
+                    Box(
+                        Modifier.fillMaxSize().background(
+                            Brush.verticalGradient(listOf(Color(0x33000000), Color.Transparent, Color(0xCC000000)))
+                        )
+                    ) {
+                        Column(Modifier.align(Alignment.TopStart).padding(start = 20.dp, top = 22.dp)) {
+                            Text("BEIXIAOGUO", color = Color.White.copy(alpha = 0.72f), style = MaterialTheme.typography.labelMedium)
+                            Text("贝小果", color = Color.White, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                        }
+                        Text("上下滑动 · 发现下一部", Modifier.align(Alignment.CenterEnd).padding(end = 6.dp).alpha(0.78f),
+                            color = Color.White.copy(alpha = 0.9f), style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+                Column(
+                    Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(start = 18.dp, end = 18.dp, bottom = 84.dp)
+                ) {
+                    Text(selectedCard?.title.orEmpty(), color = Color.White, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                    if (!selectedCard?.description.isNullOrBlank()) {
+                        Text(selectedCard?.description.orEmpty(), color = Color.White.copy(alpha = 0.8f),
+                            style = MaterialTheme.typography.bodySmall, maxLines = 2)
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(onClick = { showEpisodes = true }, enabled = activeDetail?.episodes?.isNotEmpty() == true) { Text("选集", color = Color.White) }
+                        TextButton(onClick = {
+                            selectedCard?.let { library.toggleFavorite(it); libraryRevision++ }
+                        }, enabled = selectedCard != null) {
+                            Text(if (selectedCard != null && library.isFavorite(selectedCard)) "已收藏" else "收藏", color = Color.White)
+                        }
+                        TextButton(onClick = {
+                            selectedCard?.let { library.toggleFollowUp(it); libraryRevision++ }
+                        }, enabled = selectedCard != null) {
+                            Text(if (selectedCard != null && library.isFollowing(selectedCard)) "已追更" else "追更", color = Color.White)
+                        }
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(formatTime(if (playback.durationMs > 0) playback.positionMs else 0L), color = Color.White, style = MaterialTheme.typography.labelSmall)
+                        var seekFraction by remember(playback.episodeId) { mutableFloatStateOf(0f) }
+                        var dragging by remember(playback.episodeId) { mutableStateOf(false) }
+                        Slider(
+                            value = if (dragging) seekFraction else if (playback.durationMs > 0) (playback.positionMs.toFloat() / playback.durationMs).coerceIn(0f, 1f) else 0f,
+                            onValueChange = { seekFraction = it; dragging = true },
+                            onValueChangeFinished = {
+                                engine.seekTo((playback.durationMs * seekFraction).toLong())
+                                dragging = false
+                            },
+                            enabled = playback.durationMs > 0,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(formatTime(playback.durationMs), color = Color.White, style = MaterialTheme.typography.labelSmall)
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedButton(onClick = { engine.previousEpisode() }) { Text("上一集") }
+                        Button(onClick = { engine.pauseOrResume() }) { Text(if (playback.isPlaying) "暂停" else "播放") }
+                        OutlinedButton(onClick = { engine.nextEpisode() }) { Text("下一集") }
+                        TextButton(onClick = { speedValue = playback.speed; showSpeed = true }) {
+                            Text(String.format(Locale.US, "%.1fx", playback.speed), color = Color.White)
+                        }
+                    }
+                    if (playback.status == "failed" || loadError.isNotBlank()) {
+                        Text(playback.message.ifBlank { loadError }, color = Color(0xFFFFB4AB), style = MaterialTheme.typography.bodySmall)
+                        TextButton(onClick = { activeDetail?.let { engine.play(it, playback.episodeIndex) } }) { Text("重试", color = Color.White) }
+                    } else if (playback.status == "loading" || playback.status == "buffering") {
+                        Text(playback.message, color = Color.White.copy(alpha = 0.85f), style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+            }
+        } else {
+            Column(Modifier.fillMaxSize().padding(bottom = 64.dp).padding(horizontal = 16.dp, vertical = 12.dp)) {
+                when (tab) {
+                    1 -> SearchPage(repository, onPlay = ::playWork, onFavorite = { card -> library.toggleFavorite(card); libraryRevision++ })
+                    2 -> SavedPage(library, libraryRevision, onPlay = ::playWork, onRefresh = { libraryRevision++ })
+                    else -> SettingsPage(onLicense = {
+                        licenseText = runCatching {
+                            context.assets.open("licenses/CORE_THIRD_PARTY_LICENSES_AND_NOTICES.md").bufferedReader().use { it.readText() }
+                        }.getOrElse { "第三方许可清单尚未下载。运行 scripts/fetch-core-aar.sh 后重新构建即可查看完整声明。 " + it.message }
+                        showLicense = true
+                    })
+                }
+            }
+        }
+
+        Row(
+            Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+                .background(Color(0xDD08090C)).padding(horizontal = 6.dp, vertical = 5.dp),
+            horizontalArrangement = Arrangement.SpaceEvenly,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            MobileTab.entries.forEachIndexed { index, item ->
+                TextButton(onClick = { tab = index }) {
+                    Text(item.label, color = if (tab == index) Color(0xFFB6D4FF) else Color.White.copy(alpha = 0.72f),
+                        fontWeight = if (tab == index) FontWeight.Bold else FontWeight.Normal)
+                }
+            }
+        }
+    }
+
+    if (showEpisodes && activeDetail != null) {
+        AlertDialog(
+            onDismissRequest = { showEpisodes = false },
+            title = { Text(activeDetail!!.card.title + " · 选集") },
+            text = {
+                LazyColumn(Modifier.heightIn(max = 420.dp)) {
+                    items(activeDetail!!.episodes.take(200), key = { it.id }) { episode ->
+                        TextButton(onClick = {
+                            engine.chooseEpisode(episode.index)
+                            showEpisodes = false
+                        }, modifier = Modifier.fillMaxWidth()) {
+                            Text(episode.title + if (episode.index == playback.episodeIndex) "  · 正在播放" else "")
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showEpisodes = false }) { Text("关闭") } }
+        )
+    }
+
+    if (showSpeed) {
+        AlertDialog(
+            onDismissRequest = { showSpeed = false },
+            title = { Text("播放速度 · " + String.format(Locale.US, "%.1fx", speedValue)) },
+            text = {
+                Column {
+                    Slider(value = speedValue, onValueChange = { speedValue = (it * 10).roundToInt() / 10f },
+                        valueRange = 0.5f..5f, steps = 44)
+                    Row(horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+                        Text("0.5×"); Text("1×"); Text("2.5×"); Text("5×")
+                    }
+                }
+            },
+            confirmButton = { Button(onClick = { engine.setSpeed(speedValue); showSpeed = false }) { Text("应用") } },
+            dismissButton = { TextButton(onClick = { showSpeed = false }) { Text("取消") } }
+        )
+    }
+
+    if (showLicense) {
+        AlertDialog(
+            onDismissRequest = { showLicense = false },
+            title = { Text("第三方许可证与声明") },
+            text = { Text(licenseText, Modifier.heightIn(max = 480.dp).verticalScroll(rememberScrollState())) },
+            confirmButton = { TextButton(onClick = { showLicense = false }) { Text("关闭") } }
+        )
+    }
+}
+
+@Composable
+private fun SearchPage(
+    repository: CoreCatalogRepository,
+    onPlay: (WorkCard) -> Unit,
+    onFavorite: (WorkCard) -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    var query by rememberSaveable { mutableStateOf("") }
+    var suggestions by remember { mutableStateOf<List<String>>(emptyList()) }
+    var hot by remember { mutableStateOf<List<String>>(emptyList()) }
+    var results by remember { mutableStateOf<List<WorkCard>>(emptyList()) }
+    var message by remember { mutableStateOf("搜索短剧名称、题材或关键词") }
+    var searching by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) { hot = repository.hotSearch() }
+    LaunchedEffect(query) {
+        if (query.isBlank()) { suggestions = emptyList(); return@LaunchedEffect }
+        delay(280)
+        suggestions = runCatching { repository.suggestions(query) }.getOrDefault(emptyList())
+    }
+    Column(Modifier.fillMaxSize()) {
+        Text("搜索", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.height(10.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(
+                value = query, onValueChange = { query = it }, modifier = Modifier.weight(1f),
+                singleLine = true, label = { Text("剧名或关键词") },
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = {
+                    scope.launch {
+                        searching = true
+                        runCatching { repository.search(query) }
+                            .onSuccess { results = it; message = if (it.isEmpty()) "没有找到结果，试试其他关键词" else "" }
+                            .onFailure { message = it.message ?: "搜索失败" }
+                        searching = false
+                    }
+                })
+            )
+            Spacer(Modifier.width(8.dp))
+            Button(onClick = {
+                scope.launch {
+                    searching = true
+                    runCatching { repository.search(query) }
+                        .onSuccess { results = it; message = if (it.isEmpty()) "没有找到结果，试试其他关键词" else "" }
+                        .onFailure { message = it.message ?: "搜索失败" }
+                    searching = false
+                }
+            }, enabled = query.isNotBlank() && !searching) { Text(if (searching) "…" else "搜索") }
+        }
+        if (suggestions.isNotEmpty()) {
+            Row(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                suggestions.take(4).forEach { item ->
+                    TextButton(onClick = { query = item }) { Text(item, maxLines = 1) }
+                }
+            }
+        }
+        if (results.isEmpty()) {
+            Text(message, Modifier.padding(vertical = 12.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (hot.isNotEmpty()) {
+                Text("大家在搜", style = MaterialTheme.typography.titleMedium)
+                hot.take(16).forEach { item ->
+                    TextButton(onClick = { query = item }) { Text(item) }
+                }
+            }
+        } else {
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(results, key = { it.hardKey }) { card ->
+                    WorkRow(card, onPlay, onFavorite)
+                    Divider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SavedPage(library: LocalLibraryStore, revision: Int, onPlay: (WorkCard) -> Unit, onRefresh: () -> Unit) {
+    var section by rememberSaveable { mutableIntStateOf(0) }
+    val rows = when (section) { 0 -> library.favorites(); 1 -> library.followUps(); else -> library.history() }
+    Column(Modifier.fillMaxSize()) {
+        Text("我的片单", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+        Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.padding(vertical = 8.dp)) {
+            listOf("收藏", "追更", "历史").forEachIndexed { index, label ->
+                if (section == index) Button(onClick = { section = index }) { Text(label) }
+                else OutlinedButton(onClick = { section = index }) { Text(label) }
+            }
+        }
+        if (rows.isEmpty()) Text("这里还没有内容", color = MaterialTheme.colorScheme.onSurfaceVariant)
+        else LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(rows, key = { it.hardKey }) { card ->
+                WorkRow(card, onPlay, onFavorite = { onRefresh() })
+                Divider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+            }
+        }
+    }
+}
+
+@Composable
+private fun WorkRow(card: WorkCard, onPlay: (WorkCard) -> Unit, onFavorite: (WorkCard) -> Unit) {
+    Row(Modifier.fillMaxWidth().padding(vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
+        AsyncImage(model = card.coverUrl, contentDescription = null, modifier = Modifier.size(width = 82.dp, height = 112.dp),
+            contentScale = ContentScale.Crop)
+        Column(Modifier.weight(1f).padding(start = 12.dp)) {
+            Text(card.title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            if (card.episodeCount > 0) Text(card.episodeCount.toString() + " 集", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (card.description.isNotBlank()) Text(card.description, maxLines = 2, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MaterialTheme.typography.bodySmall)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = { onPlay(card) }) { Text("播放") }
+                TextButton(onClick = { onFavorite(card) }) { Text("收藏") }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsPage(onLicense: () -> Unit) {
+    val clipboard = LocalClipboardManager.current
+    var decoderReport by remember { mutableStateOf("") }
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+        Text("我的 · 诊断", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.height(8.dp))
+        Text("Core: beixiaoguo-core-rust v1.0.0 · ABI 1")
+        Text("新贝小果采用 Rust Core 单一运行时，媒体播放由 Media3 负责解码与渲染。")
+        Spacer(Modifier.height(12.dp))
+        Button(onClick = { decoderReport = DecoderCapabilities.report() }, modifier = Modifier.fillMaxWidth()) { Text("检测本机视频解码器") }
+        OutlinedButton(onClick = { clipboard.setText(AnnotatedString(PlaybackDiagnostics.report())) }, modifier = Modifier.fillMaxWidth()) {
+            Text("复制脱敏播放诊断")
+        }
+        OutlinedButton(onClick = onLicense, modifier = Modifier.fillMaxWidth()) { Text("第三方许可证与声明") }
+        if (decoderReport.isNotBlank()) {
+            Text(decoderReport, Modifier.padding(top = 12.dp).heightIn(max = 400.dp).verticalScroll(rememberScrollState()),
+                style = MaterialTheme.typography.bodySmall)
+        }
+        Spacer(Modifier.height(12.dp))
+        Text("诊断不会记录完整播放 URL、Cookie、Token 或密钥。能力枚举不是实机播放保证。")
+    }
+}
+
+private fun formatTime(value: Long): String {
+    val seconds = (value.coerceAtLeast(0L) / 1000L)
+    return "%02d:%02d".format(seconds / 60, seconds % 60)
+}
