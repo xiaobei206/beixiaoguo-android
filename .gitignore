@@ -1,0 +1,8 @@
+.gradle/
+**/build/
+local.properties
+.idea/
+*.iml
+.DS_Store
+core-ffi/libs/*.aar
+core-ffi/src/main/assets/licenses/CORE_THIRD_PARTY_LICENSES_AND_NOTICES.md
