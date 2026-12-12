@@ -53,6 +53,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -116,6 +118,7 @@ private fun TvRoot() {
     var danmakuEnabled by rememberSaveable { mutableStateOf(true) }
     var followUpNotices by remember { mutableStateOf<List<FollowUpNotice>>(emptyList()) }
     var selectedDetail by remember { mutableStateOf<WorkDetail?>(null) }
+    val playerFocusRequester = remember { FocusRequester() }
     var showPlayer by rememberSaveable { mutableStateOf(false) }
     var showPlayerControls by remember { mutableStateOf(true) }
     var lastControlsInteractionMs by remember { mutableLongStateOf(0L) }
@@ -200,10 +203,16 @@ private fun TvRoot() {
         if (detail != null && playback.episodeId.isNotBlank() && playback.positionMs > 0L)
             library.recordProgress(detail.card, playback.episodeId, playback.episodeIndex, playback.positionMs)
     }
+    LaunchedEffect(showPlayer) {
+        if (showPlayer) {
+            touchControls()
+            runCatching { playerFocusRequester.requestFocus() }
+        }
+    }
+
     LaunchedEffect(showPlayer, showPlayerControls, lastControlsInteractionMs, showEpisodes, showQuality, showSpeed, playback.status) {
-        if (showPlayer && showPlayerControls && !showEpisodes && !showQuality && !showSpeed &&
-            playback.status == "playing"
-        ) {
+        val stablePlaybackState = playback.status == "playing" || playback.status == "paused" || playback.status == "ready"
+        if (showPlayer && showPlayerControls && !showEpisodes && !showQuality && !showSpeed && stablePlaybackState) {
             delay(5_000)
             showPlayerControls = false
         }
@@ -246,6 +255,7 @@ private fun TvRoot() {
             Box(
                 Modifier
                     .fillMaxSize()
+                    .focusRequester(playerFocusRequester)
                     .onPreviewKeyEvent { keyEvent ->
                         if (keyEvent.type == KeyEventType.KeyDown) {
                             if (!showPlayerControls) {
