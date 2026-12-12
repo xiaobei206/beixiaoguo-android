@@ -53,6 +53,7 @@ data class Episode(
 data class WorkDetail(val card: WorkCard, val episodes: List<Episode>, val synopsis: String = "", val rawJson: String = "{}")
 data class PlaybackProgress(val workId: String, val episodeId: String, val episodeIndex: Int, val positionMs: Long, val updatedAtMs: Long)
 data class FollowUpNotice(val card: WorkCard, val previousEpisodeCount: Int, val currentEpisodeCount: Int)
+data class CatalogPage(val items: List<WorkCard>, val cursor: String, val hasMore: Boolean)
 data class RankGroup(val id: String, val name: String)
 data class RankedWork(val card: WorkCard, val rank: Int, val score: String = "", val author: String = "")
 data class RankPage(val items: List<RankedWork>, val hasMore: Boolean, val nextOffset: Int)
@@ -100,9 +101,15 @@ object ContentIdentity {
     }
 }
 
-/** Local-first library; only user actions/meaningful dwell mark content seen. */
+/** Local-first library with synchronized in-memory snapshots to keep Compose reads cheap. */
 class LocalLibraryStore(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences("beixiaoguo-library-v1", Context.MODE_PRIVATE)
+    private var favoritesCache: List<WorkCard>? = null
+    private var followUpsCache: List<WorkCard>? = null
+    private var historyCache: List<WorkCard>? = null
+    private var ignoredCache: Set<String>? = null
+    private var seenCache: Set<String>? = null
+    private var searchHistoryCache: List<String>? = null
 
     @Synchronized fun isFavorite(card: WorkCard) = favorites().any { it.hardKey == card.hardKey }
     @Synchronized fun isFollowing(card: WorkCard) = followUps().any { it.hardKey == card.hardKey }
@@ -123,17 +130,22 @@ class LocalLibraryStore(context: Context) {
         return !removed
     }
 
-    @Synchronized fun favorites() = readCards("favorites")
-    @Synchronized fun followUps() = readCards("followups")
-    @Synchronized fun history() = readCards("history")
+    @Synchronized fun favorites(): List<WorkCard> =
+        favoritesCache ?: readCards("favorites").also { favoritesCache = it }
+
+    @Synchronized fun followUps(): List<WorkCard> =
+        followUpsCache ?: readCards("followups").also { followUpsCache = it }
+
+    @Synchronized fun history(): List<WorkCard> =
+        historyCache ?: readCards("history").also { historyCache = it }
 
     @Synchronized fun isIgnored(card: WorkCard): Boolean = ignoredWorkKeys().contains(card.hardKey)
 
     @Synchronized fun markNotInterested(card: WorkCard) {
         val keys = ignoredWorkKeys().toMutableSet()
         keys.add(card.hardKey)
-        // Keep this local feedback set bounded on long-lived installations.
         while (keys.size > 2_000) keys.remove(keys.first())
+        ignoredCache = keys.toSet()
         prefs.edit().putStringSet("feed_ignored_work_keys", keys).apply()
     }
 
@@ -144,7 +156,6 @@ class LocalLibraryStore(context: Context) {
         nowMs: Long = System.currentTimeMillis(),
         succeeded: Boolean = true
     ) {
-        // A transient source error should retry in about 30 minutes, not wait a full day.
         val nextDueBase = if (succeeded) nowMs else nowMs - FOLLOWUP_SCAN_INTERVAL_MS + 30L * 60L * 1000L
         prefs.edit().putLong("last_followup_scan_ms", nextDueBase).apply()
     }
@@ -158,59 +169,76 @@ class LocalLibraryStore(context: Context) {
         }
     }
 
-    private fun ignoredWorkKeys(): Set<String> =
-        prefs.getStringSet("feed_ignored_work_keys", emptySet())?.toSet() ?: emptySet()
+    private fun ignoredWorkKeys(): Set<String> = ignoredCache
+        ?: (prefs.getStringSet("feed_ignored_work_keys", emptySet())?.toSet() ?: emptySet()).also { ignoredCache = it }
 
     @Synchronized fun progress(card: WorkCard): PlaybackProgress? {
         val raw = prefs.getString("progress:" + card.hardKey, null) ?: return null
         return runCatching {
             val value = JSONObject(raw)
-            PlaybackProgress(card.id, value.optString("episode_id"), value.optInt("episode_index"),
-                value.optLong("position_ms").coerceAtLeast(0L), value.optLong("updated_at_ms"))
+            PlaybackProgress(
+                card.id, value.optString("episode_id"), value.optInt("episode_index"),
+                value.optLong("position_ms").coerceAtLeast(0L), value.optLong("updated_at_ms")
+            )
         }.getOrNull()
     }
 
     @Synchronized fun recordProgress(card: WorkCard, episodeId: String, episodeIndex: Int, positionMs: Long) {
         prefs.edit().putString("progress:" + card.hardKey, JSONObject()
-            .put("episode_id", episodeId).put("episode_index", episodeIndex.coerceAtLeast(0))
-            .put("position_ms", positionMs.coerceAtLeast(0L)).put("updated_at_ms", System.currentTimeMillis()).toString()).apply()
+            .put("episode_id", episodeId)
+            .put("episode_index", episodeIndex.coerceAtLeast(0))
+            .put("position_ms", positionMs.coerceAtLeast(0L))
+            .put("updated_at_ms", System.currentTimeMillis()).toString()).apply()
         val rows = history().toMutableList()
         rows.removeAll { it.hardKey == card.hardKey }
         rows.add(0, card)
         saveCards("history", rows.take(100))
     }
 
-    @Synchronized fun seenIds(): Set<String> = prefs.getStringSet("feed_seen_ids", emptySet())?.toSet() ?: emptySet()
+    @Synchronized fun seenIds(): Set<String> = seenCache
+        ?: (prefs.getStringSet("feed_seen_ids", emptySet())?.toSet() ?: emptySet()).also { seenCache = it }
+
     @Synchronized fun markFeedSeen(card: WorkCard) {
         val ids = seenIds().toMutableSet()
         ids.add(card.id)
         if (ids.size > 5_000) {
             val keep = ids.toList().takeLast(4_000).toSet()
-            ids.clear(); ids.addAll(keep)
+            ids.clear()
+            ids.addAll(keep)
         }
+        seenCache = ids.toSet()
         prefs.edit().putStringSet("feed_seen_ids", ids).apply()
     }
 
-    @Synchronized fun searchHistory(): List<String> = runCatching {
+    @Synchronized fun searchHistory(): List<String> = searchHistoryCache ?: runCatching {
         val array = JSONArray(prefs.getString("search_history", "[]"))
         (0 until array.length()).mapNotNull { array.optString(it).takeIf(String::isNotBlank) }
-    }.getOrDefault(emptyList())
+    }.getOrDefault(emptyList()).also { searchHistoryCache = it }
 
     @Synchronized fun recordSearch(query: String) {
         val value = query.trim().take(128)
         if (value.isEmpty()) return
         val rows = (listOf(value) + searchHistory().filterNot { it.equals(value, true) }).take(30)
+        searchHistoryCache = rows
         prefs.edit().putString("search_history", JSONArray(rows).toString()).apply()
     }
 
     private fun readCards(key: String): List<WorkCard> = runCatching {
         val array = JSONArray(prefs.getString(key, "[]"))
-        (0 until array.length()).mapNotNull { i -> runCatching { WorkCard.fromStoredJson(array.getJSONObject(i)) }.getOrNull() }
+        (0 until array.length()).mapNotNull { i ->
+            runCatching { WorkCard.fromStoredJson(array.getJSONObject(i)) }.getOrNull()
+        }
     }.getOrDefault(emptyList())
 
     private fun saveCards(key: String, rows: List<WorkCard>) {
+        val snapshot = rows.toList()
+        when (key) {
+            "favorites" -> favoritesCache = snapshot
+            "followups" -> followUpsCache = snapshot
+            "history" -> historyCache = snapshot
+        }
         val array = JSONArray()
-        rows.forEach { array.put(JSONObject(it.storedJson())) }
+        snapshot.forEach { array.put(JSONObject(it.storedJson())) }
         prefs.edit().putString(key, array.toString()).apply()
     }
 
@@ -225,9 +253,23 @@ class CoreCatalogRepository(private val core: BeixiaoguoClient, private val libr
     private val readinessLock = Any()
     private val followUpScanMutex = Mutex()
 
-    suspend fun discover(channel: String = "推荐"): List<WorkCard> = withContext(Dispatchers.IO) {
+    suspend fun discover(channel: String = "推荐"): List<WorkCard> = discoverPage(channel, "").items
+
+    suspend fun discoverPage(channel: String = "推荐", cursor: String = ""): CatalogPage = withContext(Dispatchers.IO) {
         ensureReady()
-        applyFeedPolicy(parseCards(core.discoverCatalog(channel, "")))
+        val raw = core.discoverCatalog(channel, cursor)
+        val root = safeObject(raw)
+        val data = root.optJSONObject("data") ?: root
+        val next = firstText(listOf(data, root), "cursor", "next_cursor", "nextCursor", "next")
+        val hasMore = data.optBoolean(
+            "has_more",
+            data.optBoolean("hasMore", root.optBoolean("has_more", next.isNotBlank()))
+        )
+        CatalogPage(
+            items = applyFeedPolicy(parseCards(raw)),
+            cursor = next,
+            hasMore = hasMore && next.isNotBlank() && next != cursor
+        )
     }
 
     suspend fun search(query: String): List<WorkCard> = withContext(Dispatchers.IO) {
