@@ -135,13 +135,13 @@ object PlaybackDiagnostics {
      */
     internal fun sanitizeDiagnosticMessage(message: String): String {
         val jsonSecret = Regex(
-            """(?i)("(?:authorization|proxy-authorization|cookie|set-cookie|access_token|refresh_token|token|secret|password|api[_-]?key|aes[_-]?key|content[_-]?key|key_material|x-ss-stub|passport)"\\s*:\\s*")((?:\\\\.|[^"\\\\])*)(")"""
+            """(?i)("(?:authorization|proxy-authorization|cookie|set-cookie|access_token|refresh_token|token|secret|password|api[_-]?key|aes[_-]?key|content[_-]?key|key_material|x-ss-stub|passport)"\s*:\s*")((?:\\.|[^"\\])*)(")"""
         )
         val headerSecret = Regex(
-            """(?im)(^|[;\\n]\\s*)(authorization|proxy-authorization|cookie|set-cookie|x-bxg-capability)\\s*:\\s*([^\\r\\n;]+)"""
+            """(?im)(^|[;\n]\s*)(authorization|proxy-authorization|cookie|set-cookie|x-bxg-capability)\s*:\s*([^\r\n;]+)"""
         )
         val querySecret = Regex(
-            """(?i)([?&](?:access_token|refresh_token|token|password|secret|api_key)=)[^&#\\s,;]+"""
+            """(?i)([?&](?:access_token|refresh_token|token|password|secret|api_key)=)[^&#\s,;]+"""
         )
         return querySecret.replace(
             headerSecret.replace(
