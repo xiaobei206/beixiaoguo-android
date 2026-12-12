@@ -242,69 +242,159 @@ private fun TvRoot() {
 
     Box(Modifier.fillMaxSize().background(Color(0xFF08090C))) {
         if (showPlayer) {
-            AndroidView(
-                factory = { ctx -> PlayerView(ctx).apply {
-                    player = engine.player
-                    useController = false
-                    resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
-                    setKeepContentOnPlayerReset(true)
-                } },
-                modifier = Modifier.fillMaxSize(),
-                update = { if (it.player !== engine.player) it.player = engine.player },
-                onRelease = { it.player = null }
-            )
-            Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color(0x88000000), Color.Transparent, Color(0xCC000000)))))
-            AndroidView(
-                factory = { DanmakuOverlayView(it).apply { setComments(danmakuComments) } },
-                update = {
-                    it.setComments(danmakuComments)
-                    it.updatePlayback(playback.positionMs, playback.isPlaying, danmakuEnabled)
-                },
-                modifier = Modifier.fillMaxSize()
-            )
-            Column(Modifier.align(Alignment.TopStart).fillMaxWidth().padding(horizontal = 42.dp, vertical = 26.dp)) {
-                Text(selectedDetail?.card?.title ?: playback.workTitle, color = Color.White,
-                    style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
-                Text((playback.episodeTitle.ifBlank { "正在准备播放" }) + "  ·  " + playback.status,
-                    color = Color.White.copy(alpha = 0.8f), style = MaterialTheme.typography.titleMedium)
-            }
-            Column(Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(horizontal = 42.dp, vertical = 26.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(time(playback.positionMs), color = Color.White)
-                    Slider(
-                        value = if (playback.durationMs > 0) (playback.positionMs.toFloat() / playback.durationMs).coerceIn(0f, 1f) else 0f,
-                        onValueChange = { fraction -> if (playback.durationMs > 0) engine.seekTo((playback.durationMs * fraction).toLong()) },
-                        enabled = playback.durationMs > 0,
-                        modifier = Modifier.weight(1f).padding(horizontal = 12.dp)
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .onPreviewKeyEvent { keyEvent ->
+                        if (keyEvent.type == KeyEventType.KeyDown) {
+                            if (!showPlayerControls) {
+                                touchControls()
+                                true
+                            } else {
+                                lastControlsInteractionMs = SystemClock.elapsedRealtime()
+                                false
+                            }
+                        } else false
+                    }
+                    .focusable()
+            ) {
+                AndroidView(
+                    factory = { ctx -> PlayerView(ctx).apply {
+                        player = engine.player
+                        useController = false
+                        resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                        setKeepContentOnPlayerReset(true)
+                    } },
+                    modifier = Modifier.fillMaxSize(),
+                    update = { if (it.player !== engine.player) it.player = engine.player },
+                    onRelease = { it.player = null }
+                )
+                AndroidView(
+                    factory = { DanmakuOverlayView(it).apply { setComments(danmakuComments) } },
+                    update = {
+                        it.setComments(danmakuComments)
+                        it.updatePlayback(playback.positionMs, playback.isPlaying, danmakuEnabled, playback.speed)
+                    },
+                    modifier = Modifier.fillMaxSize()
+                )
+                if (showPlayerControls || playback.status == "failed" ||
+                    playback.status == "loading" || playback.status == "buffering"
+                ) {
+                    Box(
+                        Modifier.fillMaxSize().background(
+                            Brush.verticalGradient(listOf(Color(0x88000000), Color.Transparent, Color(0xCC000000)))
+                        )
                     )
-                    Text(time(playback.durationMs), color = Color.White)
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                    OutlinedButton(onClick = { engine.previousEpisode() }) { Text("上一集") }
-                    Button(onClick = { engine.pauseOrResume() }) { Text(if (playback.isPlaying) "暂停" else "继续播放") }
-                    OutlinedButton(onClick = { engine.nextEpisode() }) { Text("下一集") }
-                    OutlinedButton(onClick = { showEpisodes = true }, enabled = selectedDetail?.episodes?.isNotEmpty() == true) { Text("选集") }
-                    OutlinedButton(onClick = { showQuality = true }, enabled = playback.availableVariants.isNotEmpty()) { Text("清晰度") }
-                    OutlinedButton(onClick = { speedValue = playback.speed; showSpeed = true }) { Text(String.format(Locale.US, "%.1fx", playback.speed)) }
-                    OutlinedButton(onClick = { engine.setAutoPlayNext(!playback.autoPlayNext) }) { Text(if (playback.autoPlayNext) "连播：开" else "连播：关") }
-                    OutlinedButton(onClick = { danmakuEnabled = !danmakuEnabled }) { Text(if (danmakuEnabled) "弹幕：开" else "弹幕：关") }
-                    OutlinedButton(onClick = {
-                        selectedDetail?.card?.let { card ->
-                            library.markNotInterested(card)
-                            works = works.filterNot { it.hardKey == card.hardKey }
-                            engine.cancelCurrent()
-                            showPlayer = false
+                    Column(Modifier.align(Alignment.TopStart).fillMaxWidth().padding(horizontal = 42.dp, vertical = 26.dp)) {
+                        Text(
+                            selectedDetail?.card?.title ?: playback.workTitle,
+                            color = Color.White,
+                            style = MaterialTheme.typography.headlineMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            playback.episodeTitle.ifBlank { "正在准备播放" } + "  ·  " + playback.status,
+                            color = Color.White.copy(alpha = 0.8f),
+                            style = MaterialTheme.typography.titleMedium
+                        )
+                    }
+                    Column(
+                        Modifier.align(Alignment.BottomStart).fillMaxWidth()
+                            .padding(horizontal = 42.dp, vertical = 26.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(time(playback.positionMs), color = Color.White)
+                            var seekFraction by remember(playback.episodeId) { mutableFloatStateOf(0f) }
+                            var dragging by remember(playback.episodeId) { mutableStateOf(false) }
+                            Slider(
+                                value = if (dragging) seekFraction else if (playback.durationMs > 0L)
+                                    (playback.positionMs.toFloat() / playback.durationMs).coerceIn(0f, 1f) else 0f,
+                                onValueChange = { fraction ->
+                                    seekFraction = fraction
+                                    dragging = true
+                                    touchControls()
+                                },
+                                onValueChangeFinished = {
+                                    if (playback.durationMs > 0L) engine.seekTo((playback.durationMs * seekFraction).toLong())
+                                    dragging = false
+                                },
+                                enabled = playback.durationMs > 0L,
+                                modifier = Modifier.weight(1f).padding(horizontal = 12.dp)
+                            )
+                            Text(time(playback.durationMs), color = Color.White)
                         }
-                    }) { Text("不感兴趣") }
-                    OutlinedButton(onClick = { showPlayer = false; engine.pause() }) { Text("返回首页") }
+                        LazyRow(
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            item { OutlinedButton(onClick = { touchControls(); engine.previousEpisode() }) { Text("上一集") } }
+                            item { OutlinedButton(onClick = { touchControls(); engine.seekTo((playback.positionMs - 15_000L).coerceAtLeast(0L)) }) { Text("-15s") } }
+                            item { Button(onClick = { touchControls(); engine.pauseOrResume() }) { Text(if (playback.isPlaying) "暂停" else "继续播放") } }
+                            item { OutlinedButton(onClick = { touchControls(); engine.seekTo((playback.positionMs + 15_000L).coerceAtMost(playback.durationMs.coerceAtLeast(playback.positionMs))) }) { Text("+15s") } }
+                            item { OutlinedButton(onClick = { touchControls(); engine.nextEpisode() }) { Text("下一集") } }
+                            item {
+                                OutlinedButton(
+                                    onClick = { touchControls(); showEpisodes = true },
+                                    enabled = selectedDetail?.episodes?.isNotEmpty() == true
+                                ) { Text("选集") }
+                            }
+                            item {
+                                OutlinedButton(
+                                    onClick = { touchControls(); showQuality = true },
+                                    enabled = playback.availableVariants.isNotEmpty()
+                                ) { Text("清晰度") }
+                            }
+                            item {
+                                OutlinedButton(onClick = { touchControls(); speedValue = playback.speed; showSpeed = true }) {
+                                    Text(String.format(Locale.US, "%.1fx", playback.speed))
+                                }
+                            }
+                            item {
+                                OutlinedButton(onClick = { touchControls(); engine.setAutoPlayNext(!playback.autoPlayNext) }) {
+                                    Text(if (playback.autoPlayNext) "连播：开" else "连播：关")
+                                }
+                            }
+                            item {
+                                OutlinedButton(onClick = { touchControls(); danmakuEnabled = !danmakuEnabled }) {
+                                    Text(if (danmakuEnabled) "弹幕：开" else "弹幕：关")
+                                }
+                            }
+                            item {
+                                OutlinedButton(onClick = {
+                                    selectedDetail?.card?.let { card ->
+                                        library.markNotInterested(card)
+                                        works = works.filterNot { it.hardKey == card.hardKey }
+                                        engine.cancelCurrent()
+                                        showPlayer = false
+                                        revision++
+                                    }
+                                }) { Text("不感兴趣") }
+                            }
+                            item {
+                                OutlinedButton(onClick = {
+                                    showPlayer = false
+                                    engine.pause()
+                                    revision++
+                                }) { Text("返回首页") }
+                            }
+                        }
+                        if (playback.status == "failed") {
+                            Text(playback.message, color = Color(0xFFFFB4AB))
+                            TextButton(onClick = {
+                                touchControls()
+                                selectedDetail?.let { engine.play(it, playback.episodeIndex, playback.positionMs) }
+                            }) { Text("重试") }
+                        }
+                        if (playback.firstFrameMs > 0L) {
+                            Text(
+                                "首帧 " + playback.firstFrameMs + " ms · " + playback.videoWidth + "×" +
+                                    playback.videoHeight + " · " + playback.decoderName,
+                                color = Color.White.copy(alpha = 0.7f),
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                    }
                 }
-                if (playback.status == "failed") {
-                    Text(playback.message, color = Color(0xFFFFB4AB))
-                    TextButton(onClick = { selectedDetail?.let { engine.play(it, playback.episodeIndex, playback.positionMs) } }) { Text("重试") }
-                }
-                if (playback.firstFrameMs > 0L) Text("首帧 " + playback.firstFrameMs + " ms · " +
-                    playback.videoWidth + "×" + playback.videoHeight + " · " + playback.decoderName,
-                    color = Color.White.copy(alpha = 0.7f), style = MaterialTheme.typography.bodySmall)
             }
         } else if (showSearch) {
             Column(Modifier.fillMaxSize().padding(38.dp)) {
