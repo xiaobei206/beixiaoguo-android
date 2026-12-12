@@ -16,7 +16,7 @@
 
 - 正式 Android Release pin：v1.0.0，AAR SHA-256 `15deee2ac5867ef2c8094ca83f94c5bc2348e3ddb99a6944055b8609eaad0cc5`；
 - Debug 测试 pin：Core PR #17，源码 SHA `d620fa71552f673dfcc761b68631672db0c4652f`；Android CI 从该固定源码编译 AAR，脚本为 `scripts/fetch-core-pr17-aar.sh`；
-- Mobile/TV 当前测试版本为 0.1.3 / versionCode 4；正式 Release workflow 仍调用原 v1.0.0 下载脚本。
+- Mobile/TV 当前测试版本为 0.1.4 / versionCode 5（Build 5）；正式 Release workflow 仍调用原 v1.0.0 下载脚本。
 - 最低 Android API 24，打包 ABI 仅 arm64-v8a 和 x86_64。
 - 不同时嵌入 Go Core。Core 通过 AAR 提供 Rust runtime。
 - lvguo-core 标注 GPL-3.0；本仓库只参考公开的高层架构思路，不复制其 Java/Kotlin 源文件。
