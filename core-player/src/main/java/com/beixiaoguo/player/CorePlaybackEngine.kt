@@ -279,6 +279,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
     private val generation = AtomicLong(0L)
     private var activeJob: Job? = null
     private var cancellationJob: Job? = null
+    private val activeJobGeneration = AtomicLong(0L)
     private val mutableState = MutableStateFlow(PlaybackSnapshot())
     val state: StateFlow<PlaybackSnapshot> = mutableState.asStateFlow()
     private var activeDetail: WorkDetail? = null
@@ -361,7 +362,9 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
         val previousJob = activeJob
         val needsCoreCancellation = previousJob?.isActive == true
         val token = generation.incrementAndGet()
+        activeJobGeneration.incrementAndGet()
         previousJob?.cancel()
+        activeJob = null
         val cancellation = if (needsCoreCancellation) scheduleCoreCancellation() else cancellationJob
 
         activeDetail = detail
@@ -390,6 +393,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
             return
         }
 
+        val taskEpoch = activeJobGeneration.incrementAndGet()
         activeJob = scope.launch {
             try {
                 cancellation?.join()
@@ -412,7 +416,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
             } catch (error: Throwable) {
                 if (token == generation.get()) fail(error, PlaybackRecoveryPolicy.classify(error))
             } finally {
-                if (token == generation.get()) activeJob = null
+                if (token == generation.get() && taskEpoch == activeJobGeneration.get()) activeJob = null
             }
         }
     }
@@ -435,6 +439,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
     /** Cancel the resolver/native HTTP callbacks without waiting behind their playback lock. */
     fun cancelCurrent() {
         generation.incrementAndGet()
+        activeJobGeneration.incrementAndGet()
         activeJob?.cancel()
         activeJob = null
         player.playWhenReady = false
@@ -486,8 +491,10 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
         networkRetries = 0
         val token = generation.get()
         val previous = activeJob
+        val needsCoreCancellation = previous?.isActive == true
         previous?.cancel()
-        val cancellation = if (previous?.isActive == true) scheduleCoreCancellation() else cancellationJob
+        val cancellation = if (needsCoreCancellation) scheduleCoreCancellation() else cancellationJob
+        val taskEpoch = activeJobGeneration.incrementAndGet()
         activeJob = scope.launch {
             try {
                 cancellation?.join()
@@ -497,7 +504,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
             } catch (error: Throwable) {
                 if (token == generation.get()) fail(error, PlaybackRecoveryPolicy.classify(error))
             } finally {
-                if (token == generation.get()) activeJob = null
+                if (token == generation.get() && taskEpoch == activeJobGeneration.get()) activeJob = null
             }
         }
     }
@@ -509,6 +516,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
 
     fun release() {
         generation.incrementAndGet()
+        activeJobGeneration.incrementAndGet()
         activeJob?.cancel()
         runCatching { player.stop() }
         player.release()
