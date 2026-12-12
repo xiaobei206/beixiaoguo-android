@@ -68,9 +68,12 @@ done
 grep -Fxq "classes.jar" <<< "$AAR_ENTRIES"
 
 echo "Generating Core license/NOTICE inventory from the same exact source commit..."
-BXG_PACKAGE_OUTPUT_ROOT="$BUILD_ROOT" \
-  bash "$CORE_SOURCE_DIR/bindings/scripts/package-headers-docs.sh" \
-    "candidate-$CORE_SHA" "$CORE_PACKAGE_DIR"
+(
+  cd "$CORE_SOURCE_DIR"
+  BXG_PACKAGE_OUTPUT_ROOT="$BUILD_ROOT" \
+    bash bindings/scripts/package-headers-docs.sh \
+      "candidate-$CORE_SHA" "$CORE_PACKAGE_DIR"
+)
 
 python3 - "$CORE_PACKAGE_DIR/release-package-metadata.json" "$CORE_SHA" <<'PY'
 import json
