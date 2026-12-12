@@ -489,7 +489,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
         if (index !in variants.indices) return
         decoderFallbacks = 0
         networkRetries = 0
-        val token = generation.get()
+        val token = generation.incrementAndGet()
         val previous = activeJob
         val needsCoreCancellation = previous?.isActive == true
         previous?.cancel()
@@ -659,6 +659,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
             if (next != null) {
                 decoderFallbacks++
                 activeJob?.cancel()
+                val taskEpoch = activeJobGeneration.incrementAndGet()
                 activeJob = scope.launch {
                     try {
                         if (token == generation.get()) activateVariantLocked(token, next)
@@ -667,7 +668,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
                     } catch (fallbackError: Throwable) {
                         if (token == generation.get()) fail(fallbackError, PlaybackRecoveryPolicy.classify(fallbackError))
                     } finally {
-                        if (token == generation.get()) activeJob = null
+                        if (token == generation.get() && taskEpoch == activeJobGeneration.get()) activeJob = null
                     }
                 }
                 return
@@ -682,6 +683,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
                 networkRetries = 0
                 PlaybackDiagnostics.record("Resource failed; switching to a supplied backup URL for the same rendition")
                 activeJob?.cancel()
+                val taskEpoch = activeJobGeneration.incrementAndGet()
                 activeJob = scope.launch {
                     try {
                         if (token == generation.get()) activateVariantLocked(token, activeVariantIndex)
@@ -690,7 +692,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
                     } catch (fallbackError: Throwable) {
                         if (token == generation.get()) fail(fallbackError, PlaybackRecoveryPolicy.classify(fallbackError))
                     } finally {
-                        if (token == generation.get()) activeJob = null
+                        if (token == generation.get() && taskEpoch == activeJobGeneration.get()) activeJob = null
                     }
                 }
                 return
@@ -698,6 +700,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
             if (networkRetries < PlaybackRecoveryPolicy.MAX_NETWORK_RETRIES) {
                 networkRetries++
                 activeJob?.cancel()
+                val taskEpoch = activeJobGeneration.incrementAndGet()
                 activeJob = scope.launch {
                     try {
                         delay(PlaybackRecoveryPolicy.networkRetryDelayMs(networkRetries))
@@ -707,7 +710,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
                     } catch (retryError: Throwable) {
                         if (token == generation.get()) fail(retryError, PlaybackRecoveryPolicy.classify(retryError))
                     } finally {
-                        if (token == generation.get()) activeJob = null
+                        if (token == generation.get() && taskEpoch == activeJobGeneration.get()) activeJob = null
                     }
                 }
                 return
