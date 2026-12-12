@@ -10,9 +10,12 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -67,6 +70,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import coil.compose.AsyncImage
 import com.beixiaoguo.coreadapter.CoreClientProvider
 import com.beixiaoguo.domain.CoreCatalogRepository
@@ -83,7 +89,10 @@ import com.beixiaoguo.player.CorePlaybackEngine
 import com.beixiaoguo.player.DanmakuOverlayView
 import com.beixiaoguo.player.DecoderCapabilities
 import com.beixiaoguo.player.PlaybackDiagnostics
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -118,6 +127,7 @@ private fun MobileRoot() {
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var activeDetail by remember { mutableStateOf<WorkDetail?>(null) }
     var pinnedWork by remember { mutableStateOf<WorkCard?>(null) }
+    var pendingPinKey by remember { mutableStateOf<String?>(null) }
     var libraryRevision by remember { mutableIntStateOf(0) }
     var showEpisodes by rememberSaveable { mutableStateOf(false) }
     var showSpeed by rememberSaveable { mutableStateOf(false) }
@@ -133,18 +143,12 @@ private fun MobileRoot() {
             .onFailure { loadError = it.message ?: "目录请求失败" }
     }
 
+    // Clicked cards are pinned into the single feed state machine; no parallel play path.
     fun playWork(card: WorkCard) {
-        scope.launch {
-            runCatching { repository.detail(card) }
-                .onSuccess { detail ->
-                    activeDetail = detail
-                    pinnedWork = card
-                    tab = 0
-                    val progress = library.progress(card)
-                    engine.play(detail, progress?.episodeIndex ?: 0, progress?.positionMs ?: 0L)
-                }
-                .onFailure { loadError = it.message ?: "作品详情读取失败" }
-        }
+        loadError = ""
+        pinnedWork = card
+        pendingPinKey = card.hardKey
+        tab = 0
     }
 
     LaunchedEffect(Unit) {
@@ -158,35 +162,47 @@ private fun MobileRoot() {
         }
     }
     val pagerCards = remember(feed, pinnedWork) {
-        if (pinnedWork != null && feed.none { it.hardKey == pinnedWork!!.hardKey }) listOf(pinnedWork!!) + feed else feed
+        val pin = pinnedWork
+        if (pin != null) listOf(pin) + feed.filterNot { it.hardKey == pin.hardKey } else feed
     }
     val pagerState = rememberPagerState(pageCount = { pagerCards.size })
-    LaunchedEffect(pinnedWork?.hardKey) {
-        if (pinnedWork != null && pagerCards.isNotEmpty()) pagerState.scrollToPage(0)
+    LaunchedEffect(pendingPinKey, pagerCards.firstOrNull()?.hardKey) {
+        val pinKey = pendingPinKey
+        if (pinKey != null && pagerCards.isNotEmpty() && pagerCards.firstOrNull()?.hardKey == pinKey) {
+            pagerState.scrollToPage(0)
+            pendingPinKey = null
+        }
     }
     val selectedCard = pagerCards.getOrNull(pagerState.currentPage)
 
-    LaunchedEffect(tab, selectedCard?.hardKey) {
+    LaunchedEffect(tab, selectedCard?.hardKey, pendingPinKey) {
         if (tab != 0) {
             engine.pause()
-        } else if (selectedCard != null) {
-            if (playback.workId != selectedCard.id || playback.status == "idle") {
-                if (playback.workId != selectedCard.id) engine.cancelCurrent()
-                runCatching { repository.detail(selectedCard) }
-                    .onSuccess { detail ->
-                        activeDetail = detail
-                        val resume = library.progress(selectedCard)
-                        engine.play(detail, resume?.episodeIndex ?: 0, resume?.positionMs ?: 0L)
-                    }
-                    .onFailure { loadError = it.message ?: "播放详情读取失败" }
-            } else if (playback.status == "paused") {
-                engine.player.play()
+            return@LaunchedEffect
+        }
+        if (pendingPinKey != null) return@LaunchedEffect
+        val card = selectedCard ?: return@LaunchedEffect
+        if (playback.workId != card.id || playback.status == "idle") {
+            if (playback.workId != card.id) engine.cancelCurrentAndAwait()
+            loadError = ""
+            try {
+                val detail = repository.detail(card)
+                currentCoroutineContext().ensureActive()
+                if (tab != 0 || pagerCards.getOrNull(pagerState.currentPage)?.hardKey != card.hardKey) return@LaunchedEffect
+                activeDetail = detail
+                val resume = library.progress(card)
+                engine.play(detail, resume?.episodeIndex ?: 0, resume?.positionMs ?: 0L)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                loadError = error.message ?: "播放详情读取失败"
             }
-            delay(5_000)
-            // A card is "seen" only after real playback, not merely being rendered.
-            if (engine.player.isPlaying && engine.state.value.workId == selectedCard.id) {
-                library.markFeedSeen(selectedCard)
-            }
+        } else if (playback.status == "paused") {
+            engine.player.play()
+        }
+        delay(5_000)
+        if (engine.player.isPlaying && engine.state.value.workId == card.id) {
+            library.markFeedSeen(card)
         }
     }
 
@@ -221,7 +237,24 @@ private fun MobileRoot() {
         }
     }
 
-    DisposableEffect(engine) { onDispose { engine.release() } }
+    DisposableEffect(context, engine) {
+        val lifecycleOwner = context as? LifecycleOwner
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                engine.pause()
+                val detail = activeDetail
+                val snapshot = engine.state.value
+                if (detail != null && snapshot.episodeId.isNotBlank() && snapshot.positionMs > 0L) {
+                    library.recordProgress(detail.card, snapshot.episodeId, snapshot.episodeIndex, snapshot.positionMs)
+                }
+            }
+        }
+        lifecycleOwner?.lifecycle?.addObserver(observer)
+        onDispose {
+            lifecycleOwner?.lifecycle?.removeObserver(observer)
+            engine.release()
+        }
+    }
 
     BackHandler(enabled = showEpisodes || showSpeed || showQuality || showLicense) {
         when {
@@ -242,16 +275,27 @@ private fun MobileRoot() {
                     contentScale = ContentScale.Crop
                 )
             }
-            AndroidView(
-                factory = { TextureView(it).also(engine::attach) },
-                modifier = Modifier.fillMaxSize(),
-                onRelease = { engine.detach(it) }
-            )
+            BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                val videoAspect = if (playback.videoWidth > 0 && playback.videoHeight > 0) {
+                    playback.videoWidth.toFloat() / playback.videoHeight.toFloat()
+                } else 0f
+                val containerAspect = if (maxHeight.value > 0f) maxWidth.value / maxHeight.value else 0f
+                val videoModifier = when {
+                    videoAspect <= 0f || containerAspect <= 0f -> Modifier.fillMaxSize()
+                    videoAspect > containerAspect -> Modifier.fillMaxWidth().aspectRatio(videoAspect)
+                    else -> Modifier.fillMaxHeight().aspectRatio(videoAspect)
+                }
+                AndroidView(
+                    factory = { TextureView(it).also(engine::attach) },
+                    modifier = videoModifier,
+                    onRelease = { engine.detach(it) }
+                )
+            }
             AndroidView(
                 factory = { DanmakuOverlayView(it).apply { setComments(danmakuComments) } },
                 update = {
                     it.setComments(danmakuComments)
-                    it.updatePlayback(playback.positionMs, playback.isPlaying, danmakuEnabled)
+                    it.updatePlayback(playback.positionMs, playback.isPlaying, danmakuEnabled, playback.speed)
                 },
                 modifier = Modifier.fillMaxSize()
             )
