@@ -15,7 +15,7 @@ android {
 dependencies {
     api(project(":core-domain"))
     compileOnly(files("../core-ffi/libs/beixiaoguo-core-android.aar"))
-    implementation("androidx.media3:media3-exoplayer:1.5.1")
+    api("androidx.media3:media3-exoplayer:1.5.1")
     implementation("androidx.media3:media3-datasource:1.5.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     testImplementation("junit:junit:4.13.2")
