@@ -51,6 +51,23 @@ data class Episode(
 data class WorkDetail(val card: WorkCard, val episodes: List<Episode>, val synopsis: String = "", val rawJson: String = "{}")
 data class PlaybackProgress(val workId: String, val episodeId: String, val episodeIndex: Int, val positionMs: Long, val updatedAtMs: Long)
 
+data class DanmakuComment(
+    val id: String,
+    val text: String,
+    val offsetMs: Long,
+    val likes: Long = 0L,
+    val plusOnes: Long = 0L
+)
+
+data class DanmakuPage(
+    val items: List<DanmakuComment>,
+    val cursor: String,
+    val hasMore: Boolean,
+    val startMs: Long,
+    val endMs: Long,
+    val total: Long
+)
+
 /** Do not use soft keys for persisted progress, bookmarks, or episode identity. */
 object ContentIdentity {
     fun hardWorkKey(sourceId: String, sourceWorkId: String) = sourceId.trim() + ":" + sourceWorkId.trim()
@@ -186,6 +203,36 @@ class CoreCatalogRepository(private val core: BeixiaoguoClient, private val libr
         ensureReady()
         parseCards(core.newReleases("", ""))
     }
+
+    /** Loads one bounded time-window of comments; Core binds continuation cursors to this work/episode. */
+    suspend fun danmakuPage(card: WorkCard, episode: Episode, cursor: String = ""): DanmakuPage =
+        withContext(Dispatchers.IO) {
+            ensureReady()
+            val raw = core.listDanmaku(card.id, episode.id, cursor, 0L, 200)
+            val root = safeObject(raw)
+            val array = root.optJSONArray("items") ?: root.optJSONObject("data")?.optJSONArray("items") ?: JSONArray()
+            val items = (0 until array.length()).mapNotNull { index ->
+                val value = array.optJSONObject(index) ?: return@mapNotNull null
+                val text = value.optString("text").trim()
+                val offset = value.optLong("offset_ms", -1L)
+                if (text.isBlank() || offset < 0L) return@mapNotNull null
+                DanmakuComment(
+                    id = value.optString("id").ifBlank { "$offset:$text" },
+                    text = text.take(180),
+                    offsetMs = offset,
+                    likes = value.optLong("likes").coerceAtLeast(0L),
+                    plusOnes = value.optLong("plus_ones").coerceAtLeast(0L)
+                )
+            }
+            DanmakuPage(
+                items = items,
+                cursor = root.optString("cursor"),
+                hasMore = root.optBoolean("has_more"),
+                startMs = root.optLong("start_ms").coerceAtLeast(0L),
+                endMs = root.optLong("end_ms").coerceAtLeast(0L),
+                total = root.optLong("total").coerceAtLeast(0L)
+            )
+        }
 
     private fun ensureReady() {
         if (deviceReady.get()) return
