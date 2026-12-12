@@ -15,12 +15,22 @@ class PlaybackPolicyTest {
 
     @Test fun errorCodeClassificationMatchesMedia3Ranges() {
         assertEquals(PlaybackFailureLayer.RESOURCE, PlaybackRecoveryPolicy.classifyErrorCode(2004))
+        assertEquals(PlaybackFailureLayer.SECURITY_POLICY, PlaybackRecoveryPolicy.classifyErrorCode(2007))
         assertEquals(PlaybackFailureLayer.CONTAINER_OR_DECRYPTION, PlaybackRecoveryPolicy.classifyErrorCode(3001))
         assertEquals(PlaybackFailureLayer.DECODER, PlaybackRecoveryPolicy.classifyErrorCode(4001))
         assertEquals(PlaybackFailureLayer.OUTPUT, PlaybackRecoveryPolicy.classifyErrorCode(5002))
         assertEquals(PlaybackFailureLayer.CONTAINER_OR_DECRYPTION, PlaybackRecoveryPolicy.classifyErrorCode(6002))
         assertEquals(PlaybackFailureLayer.OUTPUT, PlaybackRecoveryPolicy.classifyErrorCode(7001))
         assertEquals(null, PlaybackRecoveryPolicy.classifyErrorCode(9999))
+    }
+
+    @Test fun mediaUrlPolicyAllowsHttpsAndLoopbackOnly() {
+        assertTrue(PlaybackRecoveryPolicy.isAllowedMediaUrl("https://cdn.example.com/video.mp4"))
+        assertTrue(PlaybackRecoveryPolicy.isAllowedMediaUrl("http://127.0.0.1:18080/stream"))
+        assertTrue(PlaybackRecoveryPolicy.isAllowedMediaUrl("http://localhost:18080/stream"))
+        assertFalse(PlaybackRecoveryPolicy.isAllowedMediaUrl("http://cdn.example.com/video.mp4"))
+        assertFalse(PlaybackRecoveryPolicy.isAllowedMediaUrl("file:///sdcard/video.mp4"))
+        assertFalse(PlaybackRecoveryPolicy.isAllowedMediaUrl("not a URL"))
     }
 
     @Test fun decoderFallbackIsBounded() {
