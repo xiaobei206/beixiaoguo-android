@@ -107,7 +107,7 @@ object DecoderCapabilities {
     }
 }
 
-enum class PlaybackFailureLayer { RESOURCE, CONTAINER_OR_DECRYPTION, DECODER, OUTPUT, UNKNOWN }
+enum class PlaybackFailureLayer { RESOURCE, SECURITY_POLICY, CONTAINER_OR_DECRYPTION, DECODER, OUTPUT, UNKNOWN }
 
 object PlaybackRecoveryPolicy {
     const val MAX_NETWORK_RETRIES = 1
@@ -116,6 +116,7 @@ object PlaybackRecoveryPolicy {
     fun networkRetryDelayMs(attempt: Int) = if (attempt <= 1) 750L else 1500L
 
     internal fun classifyErrorCode(errorCode: Int): PlaybackFailureLayer? = when (errorCode) {
+        2007 -> PlaybackFailureLayer.SECURITY_POLICY // Media3: cleartext HTTP is not permitted.
         in 2000..2999 -> PlaybackFailureLayer.RESOURCE
         in 3000..3999 -> PlaybackFailureLayer.CONTAINER_OR_DECRYPTION
         in 4000..4999 -> PlaybackFailureLayer.DECODER
@@ -129,6 +130,7 @@ object PlaybackRecoveryPolicy {
         if (error is PlaybackException) classifyErrorCode(error.errorCode)?.let { return it }
         val chain = generateSequence(error) { it.cause }.take(12).toList()
         val names = chain.joinToString(" ") { it.javaClass.name + " " + it.message.orEmpty() }.lowercase(Locale.ROOT)
+        if (names.contains("cleartext") && names.contains("http")) return PlaybackFailureLayer.SECURITY_POLICY
         if (names.contains("decoderinitializationexception") || names.contains("mediacodec") ||
             names.contains("decoder failed") || names.contains("codec error")) return PlaybackFailureLayer.DECODER
         if (names.contains("parserexception") || names.contains("cenc") || names.contains("decrypt") ||
@@ -146,8 +148,19 @@ object PlaybackRecoveryPolicy {
         return (currentIndex + 1).takeIf { it < variantCount }
     }
 
+    internal fun isAllowedMediaUrl(raw: String): Boolean {
+        val uri = runCatching { java.net.URI(raw) }.getOrNull() ?: return false
+        val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return false
+        if (scheme == "https") return true
+        if (scheme != "http") return false
+        val host = uri.host?.lowercase(Locale.ROOT)?.trim('[', ']') ?: return false
+        // Core's CENC proxy is loopback-only. External plaintext media remains blocked.
+        return host == "127.0.0.1" || host == "localhost" || host == "::1"
+    }
+
     fun userMessage(layer: PlaybackFailureLayer): String = when (layer) {
         PlaybackFailureLayer.RESOURCE -> "资源请求失败，请检查网络或重试"
+        PlaybackFailureLayer.SECURITY_POLICY -> "外部 HTTP 明文媒体已被系统安全策略拦截，请选择 HTTPS 清晰度"
         PlaybackFailureLayer.CONTAINER_OR_DECRYPTION -> "媒体容器或解密处理失败"
         PlaybackFailureLayer.DECODER -> "当前设备无法解码此档位"
         PlaybackFailureLayer.OUTPUT -> "视频画面输出异常，请重试播放"
@@ -465,10 +478,13 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
         decoderFallbacks = 0
         networkRetries = 0
         val token = generation.get()
-        activeJob?.cancel()
+        val previous = activeJob
+        previous?.cancel()
+        val cancellation = if (previous?.isActive == true) scheduleCoreCancellation() else cancellationJob
         activeJob = scope.launch {
             try {
-                activateVariantLocked(token, index)
+                cancellation?.join()
+                if (token == generation.get()) activateVariantLocked(token, index)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Throwable) {
@@ -536,6 +552,9 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
         if (token != generation.get()) {
             if (variant.protected) stopProxySafely()
             return
+        }
+        if (!PlaybackRecoveryPolicy.isAllowedMediaUrl(prepared.url)) {
+            throw IllegalArgumentException("External cleartext HTTP media is blocked by the Android security policy")
         }
         val httpFactory = DefaultHttpDataSource.Factory().setConnectTimeoutMs(12_000).setReadTimeoutMs(20_000)
             .setAllowCrossProtocolRedirects(false).setDefaultRequestProperties(prepared.headers)
