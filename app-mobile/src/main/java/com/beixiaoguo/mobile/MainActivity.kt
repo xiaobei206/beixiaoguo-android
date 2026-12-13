@@ -1128,9 +1128,13 @@ private fun SearchPage(
                 Text(message, Modifier.padding(vertical = 10.dp),
                     color = if (message.startsWith("搜索失败")) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                     fontSize = 14.sp)
-                if (submittedQuery.isNotBlank() && searchHasMore) {
+                if (submittedQuery.isNotBlank() && (searchHasMore || message.startsWith("搜索失败"))) {
                     OutlinedButton(
-                        onClick = { scope.launch { executeSearch(submittedQuery, append = true) } },
+                        onClick = {
+                            scope.launch {
+                                executeSearch(submittedQuery, append = searchHasMore)
+                            }
+                        },
                         enabled = !loadingMore && !searching,
                         modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)
                     ) {
