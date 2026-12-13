@@ -12,12 +12,10 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -26,9 +24,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.pager.VerticalPager
-import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyGridState
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -46,7 +49,6 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -59,6 +61,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -69,6 +72,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -113,13 +118,31 @@ class MainActivity : ComponentActivity() {
             "CORE_BUILD_PROVENANCE_BEGIN\n" + coreBuildProvenance + "\nCORE_BUILD_PROVENANCE_END"
         )
         PlaybackDiagnostics.record("APP_ACTIVITY_CREATE; savedInstanceState=" + (savedInstanceState != null))
-        window.statusBarColor = android.graphics.Color.BLACK
-        window.navigationBarColor = android.graphics.Color.BLACK
-        setContent { MaterialTheme(colorScheme = darkColorScheme()) { MobileRoot(lifecycleOwner = this@MainActivity) } }
+        window.statusBarColor = android.graphics.Color.rgb(246, 247, 251)
+        window.navigationBarColor = android.graphics.Color.rgb(246, 247, 251)
+        @Suppress("DEPRECATION")
+        window.decorView.systemUiVisibility =
+            android.view.View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or android.view.View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+        setContent {
+            MaterialTheme(
+                colorScheme = lightColorScheme(
+                    primary = Color(0xFF5266D5),
+                    onPrimary = Color.White,
+                    secondary = Color(0xFF168E9B),
+                    background = Color(0xFFF4F6FB),
+                    surface = Color.White,
+                    onSurface = Color(0xFF192235),
+                    surfaceVariant = Color(0xFFE8ECF4),
+                    onSurfaceVariant = Color(0xFF596579),
+                    error = Color(0xFFB3261E)
+                )
+            ) { MobileRoot(lifecycleOwner = this@MainActivity) }
+        }
     }
 }
 
 private enum class MobileTab(val label: String) { FEED("推荐"), RANK("榜单"), NEW("新剧"), SAVED("我的"), SEARCH("搜索") }
+
 
 @Composable
 private fun MobileRoot(lifecycleOwner: LifecycleOwner) {
@@ -141,45 +164,33 @@ private fun MobileRoot(lifecycleOwner: LifecycleOwner) {
     var danmakuEnabled by rememberSaveable { mutableStateOf(library.booleanSetting("danmaku_enabled", true)) }
     var followUpNotices by remember { mutableStateOf<List<FollowUpNotice>>(emptyList()) }
     var tab by rememberSaveable { mutableIntStateOf(0) }
-    var activeDetail by remember { mutableStateOf<WorkDetail?>(null) }
-    var pinnedWork by remember { mutableStateOf<WorkCard?>(null) }
-    var pendingPinKey by remember { mutableStateOf<String?>(null) }
     var libraryRevision by remember { mutableIntStateOf(0) }
+    var playerOpen by rememberSaveable { mutableStateOf(false) }
+    var playerCard by remember { mutableStateOf<WorkCard?>(null) }
+    var activeDetail by remember { mutableStateOf<WorkDetail?>(null) }
     var showEpisodes by rememberSaveable { mutableStateOf(false) }
     var showSpeed by rememberSaveable { mutableStateOf(false) }
     var showQuality by rememberSaveable { mutableStateOf(false) }
     var showLicense by rememberSaveable { mutableStateOf(false) }
     var licenseText by remember { mutableStateOf("") }
     var speedValue by remember { mutableFloatStateOf(1f) }
+    val feedGridState = rememberLazyGridState()
 
     suspend fun refreshFeed() {
         PlaybackDiagnostics.record("HOME_REFRESH_START")
         feedLoading = true
+        feedLoadingMore = false
         loadError = ""
         feed = emptyList()
         feedCursor = ""
         feedHasMore = false
         try {
-            var cursor = ""
-            var hasMore = false
-            var attempts = 0
-            do {
-                val previousCursor = cursor
-                val page = repository.discoverPage("推荐", cursor)
-                PlaybackDiagnostics.record("HOME_PAGE_PARSED page=" + attempts +
-                    "; items=" + page.items.size + "; hasMore=" + page.hasMore +
-                    "; cursorLength=" + page.cursor.length +
-                    "; ids=" + page.items.take(20).joinToString(",") { it.id })
-                feed = (feed + page.items).distinctBy { it.hardKey }
-                cursor = page.cursor
-                hasMore = page.hasMore && cursor.isNotBlank() && cursor != previousCursor
-                attempts++
-            } while (feed.isEmpty() && hasMore && attempts < 3)
-            feedCursor = cursor
-            feedHasMore = hasMore
-            if (feed.isEmpty()) loadError = "推荐接口已响应，但暂未解析出可展示作品（已检查 " + attempts + " 页）"
-            PlaybackDiagnostics.record("HOME_REFRESH_DONE pages=" + attempts + "; cards=" + feed.size +
-                "; hasMore=" + feedHasMore + "; error=" + loadError)
+            val page = repository.discoverPage("推荐", "")
+            feed = page.items.distinctBy { it.hardKey }
+            feedCursor = page.cursor
+            feedHasMore = page.hasMore && page.cursor.isNotBlank()
+            PlaybackDiagnostics.record("HOME_REFRESH_DONE pages=1; cards=" + feed.size +
+                "; hasMore=" + feedHasMore + "; cursorLength=" + feedCursor.length)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Throwable) {
@@ -198,97 +209,85 @@ private fun MobileRoot(lifecycleOwner: LifecycleOwner) {
         feedLoadingMore = true
         try {
             val page = repository.discoverPage("推荐", previousCursor)
-            PlaybackDiagnostics.record("HOME_LOAD_MORE_PAGE; items=" + page.items.size +
-                "; hasMore=" + page.hasMore + "; cursorLength=" + page.cursor.length)
-            feed = (feed + page.items).distinctBy { it.hardKey }
-            feedCursor = page.cursor
-            feedHasMore = page.hasMore && page.cursor.isNotBlank() && page.cursor != previousCursor
+            if (page.cursor == previousCursor && page.items.isEmpty()) {
+                feedHasMore = false
+            } else {
+                feed = (feed + page.items).distinctBy { it.hardKey }
+                feedCursor = page.cursor
+                feedHasMore = page.hasMore && page.cursor.isNotBlank() && page.cursor != previousCursor
+            }
+            PlaybackDiagnostics.record("HOME_LOAD_MORE_DONE; totalCards=" + feed.size +
+                "; pageItems=" + page.items.size + "; hasMore=" + feedHasMore)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Throwable) {
             PlaybackDiagnostics.recordThrowable("HOME_LOAD_MORE_FAILED", error)
             loadError = error.message ?: "推荐流加载更多失败"
-            feedHasMore = false
         } finally {
             feedLoadingMore = false
         }
     }
 
-    // Clicked cards are pinned into the single feed state machine; no parallel play path.
     fun playWork(card: WorkCard) {
         PlaybackDiagnostics.record("UI_PLAY_WORK; id=" + card.id + "; title=" + card.title +
             "; source=" + card.sourceId + "; episodeCount=" + card.episodeCount)
         loadError = ""
-        pinnedWork = card
-        pendingPinKey = card.hardKey
-        tab = 0
+        playerCard = card
+        playerOpen = true
     }
 
     LaunchedEffect(Unit) {
         refreshFeed()
         followUpNotices = runCatching { repository.scanFollowUps() }.getOrDefault(emptyList())
     }
+
     LaunchedEffect(tab) {
         if (tab == 3) {
             val newNotices = runCatching { repository.scanFollowUps() }.getOrDefault(emptyList())
             if (newNotices.isNotEmpty()) followUpNotices = newNotices
         }
     }
-    val pagerCards = remember(feed, pinnedWork) {
-        val pin = pinnedWork
-        if (pin != null) listOf(pin) + feed.filterNot { it.hardKey == pin.hardKey } else feed
-    }
-    val pagerState = rememberPagerState(pageCount = { pagerCards.size })
-    LaunchedEffect(pendingPinKey, pagerCards.firstOrNull()?.hardKey) {
-        val pinKey = pendingPinKey
-        if (pinKey != null && pagerCards.isNotEmpty() && pagerCards.firstOrNull()?.hardKey == pinKey) {
-            pagerState.scrollToPage(0)
-            pendingPinKey = null
-        }
-    }
-    val selectedCard = pagerCards.getOrNull(pagerState.currentPage)
 
-    LaunchedEffect(tab, pagerState.currentPage, pagerCards.size, feedHasMore) {
-        if (tab == 0 && pagerCards.isNotEmpty() &&
-            pagerState.currentPage >= (pagerCards.size - 4).coerceAtLeast(0) &&
-            feedHasMore && !feedLoadingMore
-        ) {
-            loadMoreFeed()
-        }
+    LaunchedEffect(tab, feedGridState, feed.size, feedHasMore, feedLoadingMore) {
+        if (tab != 0 || feed.isEmpty() || !feedHasMore || feedLoadingMore) return@LaunchedEffect
+        snapshotFlow { feedGridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1 }
+            .collect { lastVisible ->
+                if (lastVisible >= feed.size - 5 && !feedLoadingMore && feedHasMore) loadMoreFeed()
+            }
     }
 
-    LaunchedEffect(tab, selectedCard?.hardKey, pendingPinKey) {
-        if (tab != 0) {
+    LaunchedEffect(playerOpen, playerCard?.hardKey) {
+        if (!playerOpen) {
             engine.pause()
             return@LaunchedEffect
         }
-        if (pendingPinKey != null) return@LaunchedEffect
-        val card = selectedCard ?: return@LaunchedEffect
-        if (playback.workId != card.id || playback.status == "idle") {
-            if (playback.workId != card.id) engine.cancelCurrentAndAwait()
-            loadError = ""
+        val card = playerCard ?: return@LaunchedEffect
+        if (engine.state.value.workId != card.id ||
+            engine.state.value.status == "idle" ||
+            engine.state.value.status == "failed" ||
+            engine.state.value.status == "ended"
+        ) {
             try {
+                engine.cancelCurrentAndAwait()
                 val detail = repository.detail(card)
                 currentCoroutineContext().ensureActive()
-                if (tab != 0 || pagerCards.getOrNull(pagerState.currentPage)?.hardKey != card.hardKey) return@LaunchedEffect
+                if (!playerOpen || playerCard?.hardKey != card.hardKey) return@LaunchedEffect
                 activeDetail = detail
                 val resume = library.progress(card)
                 engine.play(detail, resume?.episodeIndex ?: 0, resume?.positionMs ?: 0L)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Throwable) {
-                loadError = error.message ?: "播放详情读取失败"
+                if (playerOpen && playerCard?.hardKey == card.hardKey) {
+                    loadError = error.message ?: "播放详情读取失败"
+                }
             }
-        } else if (playback.status == "paused") {
+        } else if (engine.state.value.status == "paused") {
             engine.player.play()
-        }
-        delay(5_000)
-        if (engine.player.isPlaying && engine.state.value.workId == card.id) {
-            library.markFeedSeen(card)
         }
     }
 
-    LaunchedEffect(playback.workId, playback.episodeId) {
+    LaunchedEffect(playback.workId, playback.episodeId, activeDetail?.card?.hardKey) {
         danmakuComments = emptyList()
         val detail = activeDetail ?: return@LaunchedEffect
         val episode = detail.episodes.firstOrNull { it.id == playback.episodeId } ?: return@LaunchedEffect
@@ -314,7 +313,7 @@ private fun MobileRoot(lifecycleOwner: LifecycleOwner) {
 
     LaunchedEffect(playback.workId, playback.episodeId, playback.positionMs / 10_000L) {
         val detail = activeDetail
-        if (detail != null && playback.episodeId.isNotBlank() && playback.positionMs > 0) {
+        if (detail != null && playback.episodeId.isNotBlank() && playback.positionMs > 0L) {
             library.recordProgress(detail.card, playback.episodeId, playback.episodeIndex, playback.positionMs)
         }
     }
@@ -337,164 +336,36 @@ private fun MobileRoot(lifecycleOwner: LifecycleOwner) {
         }
     }
 
-    BackHandler(enabled = showEpisodes || showSpeed || showQuality || showLicense) {
+    BackHandler(enabled = showEpisodes || showSpeed || showQuality || showLicense || playerOpen) {
         when {
             showEpisodes -> showEpisodes = false
             showSpeed -> showSpeed = false
             showQuality -> showQuality = false
             showLicense -> showLicense = false
+            playerOpen -> {
+                playerOpen = false
+                engine.pause()
+            }
         }
     }
 
-    Box(Modifier.fillMaxSize().background(Color(0xFF08090C))) {
-        if (tab == 0) {
-            if (selectedCard != null && !playback.isPlaying) {
-                AsyncImage(
-                    model = selectedCard.coverUrl,
-                    contentDescription = null,
-                    modifier = Modifier.fillMaxSize().alpha(0.44f),
-                    contentScale = ContentScale.Crop
-                )
-            }
-            BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                val videoAspect = if (playback.videoWidth > 0 && playback.videoHeight > 0) {
-                    playback.videoWidth.toFloat() / playback.videoHeight.toFloat()
-                } else 0f
-                val containerAspect = if (maxHeight.value > 0f) maxWidth.value / maxHeight.value else 0f
-                val videoModifier = when {
-                    videoAspect <= 0f || containerAspect <= 0f -> Modifier.fillMaxSize()
-                    videoAspect > containerAspect -> Modifier.fillMaxWidth().aspectRatio(videoAspect)
-                    else -> Modifier.fillMaxHeight().aspectRatio(videoAspect)
-                }
-                AndroidView(
-                    factory = { TextureView(it).also(engine::attach) },
-                    modifier = videoModifier,
-                    onRelease = { engine.detach(it) }
-                )
-            }
-            AndroidView(
-                factory = { DanmakuOverlayView(it).apply { setComments(danmakuComments) } },
-                update = {
-                    it.setComments(danmakuComments)
-                    it.updatePlayback(playback.positionMs, playback.isPlaying, danmakuEnabled, playback.speed)
-                },
-                modifier = Modifier.fillMaxSize()
-            )
-            if (pagerCards.isEmpty()) {
-                Column(Modifier.align(Alignment.Center).padding(28.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text("贝小果", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
-                    Spacer(Modifier.height(12.dp))
-                    Text(
-                        when {
-                            feedLoading -> "正在连接贝小果核心并加载推荐…"
-                            loadError.isNotBlank() -> loadError
-                            else -> "暂时没有可展示的短剧"
-                        }
-                    )
-                    if (!feedLoading) {
-                        Button(onClick = { scope.launch { refreshFeed() } }) { Text("重新加载") }
-                    }
-                }
-            } else {
-                VerticalPager(
-                    state = pagerState,
-                    modifier = Modifier.fillMaxSize(),
-                    key = { page -> pagerCards[page].hardKey }
-                ) { page ->
-                    Box(
-                        Modifier.fillMaxSize().background(
-                            Brush.verticalGradient(listOf(Color(0x33000000), Color.Transparent, Color(0xCC000000)))
-                        )
-                    ) {
-                        Column(Modifier.align(Alignment.TopStart).padding(start = 20.dp, top = 22.dp)) {
-                            Text("BEIXIAOGUO", color = Color.White.copy(alpha = 0.72f), style = MaterialTheme.typography.labelMedium)
-                            Text("贝小果", color = Color.White, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-                        }
-                        Text("上下滑动 · 发现下一部", Modifier.align(Alignment.CenterEnd).padding(end = 6.dp).alpha(0.78f),
-                            color = Color.White.copy(alpha = 0.9f), style = MaterialTheme.typography.labelSmall)
-                    }
-                }
-                Column(
-                    Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(start = 18.dp, end = 18.dp, bottom = 84.dp)
-                ) {
-                    Text(selectedCard?.title.orEmpty(), color = Color.White, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-                    if (!selectedCard?.description.isNullOrBlank()) {
-                        Text(selectedCard?.description.orEmpty(), color = Color.White.copy(alpha = 0.8f),
-                            style = MaterialTheme.typography.bodySmall, maxLines = 2)
-                    }
-                    Spacer(Modifier.height(8.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {
-                        TextButton(onClick = { showEpisodes = true }, enabled = activeDetail?.episodes?.isNotEmpty() == true) { Text("选集", color = Color.White) }
-                        TextButton(onClick = {
-                            selectedCard?.let { library.toggleFavorite(it); libraryRevision++ }
-                        }, enabled = selectedCard != null) {
-                            Text(if (selectedCard != null && library.isFavorite(selectedCard)) "已收藏" else "收藏", color = Color.White)
-                        }
-                        TextButton(onClick = {
-                            selectedCard?.let { library.toggleFollowUp(it); libraryRevision++ }
-                        }, enabled = selectedCard != null) {
-                            Text(if (selectedCard != null && library.isFollowing(selectedCard)) "已追更" else "追更", color = Color.White)
-                        }
-                        TextButton(onClick = {
-                            selectedCard?.let { card ->
-                                library.markNotInterested(card)
-                                feed = feed.filterNot { it.hardKey == card.hardKey }
-                                if (pinnedWork?.hardKey == card.hardKey) pinnedWork = null
-                                libraryRevision++
-                            }
-                        }, enabled = selectedCard != null) {
-                            Text("不感兴趣", color = Color.White)
-                        }
-                    }
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(formatTime(if (playback.durationMs > 0) playback.positionMs else 0L), color = Color.White, style = MaterialTheme.typography.labelSmall)
-                        var seekFraction by remember(playback.episodeId) { mutableFloatStateOf(0f) }
-                        var dragging by remember(playback.episodeId) { mutableStateOf(false) }
-                        Slider(
-                            value = if (dragging) seekFraction else if (playback.durationMs > 0) (playback.positionMs.toFloat() / playback.durationMs).coerceIn(0f, 1f) else 0f,
-                            onValueChange = { seekFraction = it; dragging = true },
-                            onValueChangeFinished = {
-                                engine.seekTo((playback.durationMs * seekFraction).toLong())
-                                dragging = false
-                            },
-                            enabled = playback.durationMs > 0,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Text(formatTime(playback.durationMs), color = Color.White, style = MaterialTheme.typography.labelSmall)
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                        OutlinedButton(onClick = { engine.previousEpisode() }) { Text("上一集") }
-                        Button(onClick = { engine.pauseOrResume() }) { Text(if (playback.isPlaying) "暂停" else "播放") }
-                        OutlinedButton(onClick = { engine.nextEpisode() }) { Text("下一集") }
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
-                        TextButton(onClick = { showQuality = true }, enabled = playback.availableVariants.isNotEmpty()) {
-                            Text("清晰度", color = Color.White)
-                        }
-                        TextButton(onClick = { speedValue = playback.speed; showSpeed = true }) {
-                            Text(String.format(Locale.US, "%.1fx", playback.speed), color = Color.White)
-                        }
-                        TextButton(onClick = { engine.setAutoPlayNext(!playback.autoPlayNext) }) {
-                            Text(if (playback.autoPlayNext) "连播✓" else "连播×", color = Color.White)
-                        }
-                        TextButton(onClick = {
-                            danmakuEnabled = !danmakuEnabled
-                            library.setBooleanSetting("danmaku_enabled", danmakuEnabled)
-                        }) {
-                            Text(if (danmakuEnabled) "弹幕✓" else "弹幕×", color = Color.White)
-                        }
-                    }
-                    if (playback.status == "failed" || loadError.isNotBlank()) {
-                        Text(playback.message.ifBlank { loadError }, color = Color(0xFFFFB4AB), style = MaterialTheme.typography.bodySmall)
-                        TextButton(onClick = { activeDetail?.let { engine.play(it, playback.episodeIndex, playback.positionMs) } }) { Text("重试", color = Color.White) }
-                    } else if (playback.status == "loading" || playback.status == "buffering") {
-                        Text(playback.message, color = Color.White.copy(alpha = 0.85f), style = MaterialTheme.typography.labelSmall)
-                    }
-                }
-            }
-        } else {
-            Column(Modifier.fillMaxSize().padding(bottom = 64.dp).padding(horizontal = 16.dp, vertical = 12.dp)) {
+    Box(Modifier.fillMaxSize().background(Color(0xFFF4F6FB))) {
+        Column(Modifier.fillMaxSize()) {
+            Box(Modifier.weight(1f).fillMaxWidth()) {
                 when (tab) {
+                    0 -> FeedPage(
+                        feed = feed,
+                        loading = feedLoading,
+                        loadingMore = feedLoadingMore,
+                        hasMore = feedHasMore,
+                        error = loadError,
+                        gridState = feedGridState,
+                        onRefresh = { scope.launch { refreshFeed() } },
+                        onLoadMore = { scope.launch { loadMoreFeed() } },
+                        onPlay = ::playWork,
+                        onFavorite = { card -> library.toggleFavorite(card); libraryRevision++ },
+                        isFavorite = library::isFavorite
+                    )
                     1 -> RankPage(
                         repository = repository,
                         library = library,
@@ -502,9 +373,19 @@ private fun MobileRoot(lifecycleOwner: LifecycleOwner) {
                         onPlay = ::playWork,
                         onFavorite = { card -> library.toggleFavorite(card); libraryRevision++ }
                     )
-                    2 -> NewReleasesPage(repository, onPlay = ::playWork, onFavorite = { card -> library.toggleFavorite(card); libraryRevision++ })
+                    2 -> NewReleasesPage(
+                        repository = repository,
+                        library = library,
+                        libraryRevision = libraryRevision,
+                        onPlay = ::playWork,
+                        onFavorite = { card -> library.toggleFavorite(card); libraryRevision++ }
+                    )
                     3 -> SavedPage(
-                        library, libraryRevision, engine = engine, onPlay = ::playWork, onRefresh = { libraryRevision++ },
+                        library = library,
+                        revision = libraryRevision,
+                        engine = engine,
+                        onPlay = ::playWork,
+                        onRefresh = { libraryRevision++ },
                         onLicense = {
                             licenseText = runCatching {
                                 context.assets.open("licenses/CORE_THIRD_PARTY_LICENSES_AND_NOTICES.md").bufferedReader().use { it.readText() }
@@ -512,23 +393,60 @@ private fun MobileRoot(lifecycleOwner: LifecycleOwner) {
                             showLicense = true
                         }
                     )
-                    else -> SearchPage(repository, library, onPlay = ::playWork, onFavorite = { card -> library.toggleFavorite(card); libraryRevision++ })
+                    else -> SearchPage(
+                        repository = repository,
+                        library = library,
+                        libraryRevision = libraryRevision,
+                        onPlay = ::playWork,
+                        onFavorite = { card -> library.toggleFavorite(card); libraryRevision++ }
+                    )
+                }
+            }
+
+            if (!playerOpen) {
+                Row(
+                    Modifier.fillMaxWidth().background(Color.White).padding(horizontal = 8.dp, vertical = 7.dp),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    MobileTab.entries.forEachIndexed { index, item ->
+                        TextButton(onClick = { tab = index }) {
+                            Text(
+                                item.label,
+                                color = if (tab == index) MaterialTheme.colorScheme.primary else Color(0xFF65718A),
+                                fontWeight = if (tab == index) FontWeight.Bold else FontWeight.Medium,
+                                fontSize = 14.sp
+                            )
+                        }
+                    }
                 }
             }
         }
 
-        Row(
-            Modifier.align(Alignment.BottomCenter).fillMaxWidth()
-                .background(Color(0xDD08090C)).padding(horizontal = 6.dp, vertical = 5.dp),
-            horizontalArrangement = Arrangement.SpaceEvenly,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            MobileTab.entries.forEachIndexed { index, item ->
-                TextButton(onClick = { tab = index }) {
-                    Text(item.label, color = if (tab == index) Color(0xFFB6D4FF) else Color.White.copy(alpha = 0.72f),
-                        fontWeight = if (tab == index) FontWeight.Bold else FontWeight.Normal)
-                }
-            }
+        if (playerOpen && playerCard != null) {
+            PlayerScreen(
+                card = playerCard!!,
+                playback = playback,
+                comments = danmakuComments,
+                danmakuEnabled = danmakuEnabled,
+                engine = engine,
+                onClose = {
+                    playerOpen = false
+                    engine.pause()
+                },
+                onToggleDanmaku = {
+                    danmakuEnabled = !danmakuEnabled
+                    library.setBooleanSetting("danmaku_enabled", danmakuEnabled)
+                },
+                onShowEpisodes = { showEpisodes = true },
+                onShowQuality = { showQuality = true },
+                onShowSpeed = {
+                    speedValue = playback.speed
+                    showSpeed = true
+                },
+                onToggleAutoPlay = { engine.setAutoPlayNext(!playback.autoPlayNext) },
+                onRetry = { activeDetail?.let { engine.play(it, playback.episodeIndex, playback.positionMs) } }
+            )
         }
     }
 
@@ -538,7 +456,7 @@ private fun MobileRoot(lifecycleOwner: LifecycleOwner) {
             title = { Text(activeDetail!!.card.title + " · 选集") },
             text = {
                 LazyColumn(Modifier.heightIn(max = 420.dp)) {
-                    items(activeDetail!!.episodes.take(200), key = { it.id }) { episode ->
+                    items(activeDetail!!.episodes.take(300), key = { it.id }) { episode ->
                         TextButton(
                             onClick = {
                                 engine.chooseEpisode(episode.index)
@@ -548,11 +466,11 @@ private fun MobileRoot(lifecycleOwner: LifecycleOwner) {
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             val suffix = when {
-                                episode.playabilityKnown && !episode.playable -> "  · 暂不可播"
-                                episode.index == playback.episodeIndex -> "  · 正在播放"
+                                episode.playabilityKnown && !episode.playable -> " · 暂不可播"
+                                episode.index == playback.episodeIndex -> " · 正在播放"
                                 else -> ""
                             }
-                            Text(episode.title + suffix)
+                            Text(episode.title + suffix, fontSize = 15.sp)
                         }
                     }
                 }
@@ -571,9 +489,7 @@ private fun MobileRoot(lifecycleOwner: LifecycleOwner) {
                         TextButton(
                             onClick = { engine.selectVariant(item.first); showQuality = false },
                             modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text(item.second + if (item.second == playback.variantTitle) "  · 当前" else "")
-                        }
+                        ) { Text(item.second + if (item.second == playback.variantTitle) " · 当前" else "") }
                     }
                 }
             },
@@ -636,13 +552,278 @@ private fun MobileRoot(lifecycleOwner: LifecycleOwner) {
 }
 
 @Composable
+private fun FeedPage(
+    feed: List<WorkCard>,
+    loading: Boolean,
+    loadingMore: Boolean,
+    hasMore: Boolean,
+    error: String,
+    gridState: LazyGridState,
+    onRefresh: () -> Unit,
+    onLoadMore: () -> Unit,
+    onPlay: (WorkCard) -> Unit,
+    onFavorite: (WorkCard) -> Unit,
+    isFavorite: (WorkCard) -> Boolean
+) {
+    Column(Modifier.fillMaxSize().background(Color(0xFFF4F6FB)).padding(horizontal = 14.dp)) {
+        Row(
+            Modifier.fillMaxWidth().padding(top = 16.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text("为你推荐", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+                Text("精选短剧 · 持续更新", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
+            }
+            OutlinedButton(onClick = onRefresh, enabled = !loading) {
+                Text(if (loading) "刷新中" else "刷新", fontSize = 13.sp)
+            }
+        }
+        if (error.isNotBlank()) {
+            Text(error, color = MaterialTheme.colorScheme.error, fontSize = 13.sp, modifier = Modifier.padding(vertical = 6.dp))
+        }
+        if (feed.isEmpty() && loading) {
+            Column(Modifier.fillMaxSize().padding(top = 50.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                Text("正在为你挑选短剧…", fontSize = 16.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        } else if (feed.isEmpty()) {
+            Column(Modifier.fillMaxSize().padding(top = 40.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                Text("暂时没有可展示的短剧", fontSize = 16.sp)
+                Spacer(Modifier.height(12.dp))
+                Button(onClick = onRefresh) { Text("重新加载") }
+            }
+        } else {
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(3),
+                state = gridState,
+                modifier = Modifier.fillMaxWidth().weight(1f),
+                contentPadding = PaddingValues(top = 8.dp, bottom = 18.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                items(feed, key = { it.hardKey }) { card ->
+                    PosterCard(
+                        card = card,
+                        onPlay = onPlay,
+                        onFavorite = onFavorite,
+                        isFavorite = isFavorite(card)
+                    )
+                }
+                if (loadingMore || hasMore) {
+                    item(span = { GridItemSpan(3) }) {
+                        OutlinedButton(
+                            onClick = onLoadMore,
+                            enabled = !loadingMore && hasMore,
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)
+                        ) { Text(if (loadingMore) "正在加载更多…" else "继续加载") }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PosterCard(
+    card: WorkCard,
+    onPlay: (WorkCard) -> Unit,
+    onFavorite: ((WorkCard) -> Unit)? = null,
+    isFavorite: Boolean = false,
+    badge: String = "",
+    subtitle: String = "",
+    playable: Boolean = true
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth().clickable(enabled = playable) { onPlay(card) },
+        shape = RoundedCornerShape(12.dp),
+        colors = androidx.compose.material3.CardDefaults.cardColors(containerColor = Color.White),
+        elevation = androidx.compose.material3.CardDefaults.cardElevation(defaultElevation = 2.dp)
+    ) {
+        Column {
+            Box(Modifier.fillMaxWidth().aspectRatio(0.72f)) {
+                AsyncImage(
+                    model = card.coverUrl,
+                    contentDescription = card.title,
+                    modifier = Modifier.fillMaxSize().clip(RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp)),
+                    contentScale = ContentScale.Crop
+                )
+                if (badge.isNotBlank()) {
+                    Text(
+                        badge,
+                        modifier = Modifier.align(Alignment.BottomStart).padding(6.dp)
+                            .background(Color(0xDD26334F), RoundedCornerShape(5.dp)).padding(horizontal = 6.dp, vertical = 3.dp),
+                        color = Color.White,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1
+                    )
+                }
+            }
+            Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 7.dp)) {
+                Text(
+                    card.title,
+                    color = Color(0xFF172238),
+                    fontSize = 14.sp,
+                    lineHeight = 18.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2,
+                    minLines = 2
+                )
+                val meta = subtitle.ifBlank { if (card.episodeCount > 0) "全" + card.episodeCount + "集" else "短剧" }
+                Text(meta, color = Color(0xFF6A758A), fontSize = 12.sp, maxLines = 1)
+                if (onFavorite != null) {
+                    TextButton(
+                        onClick = { onFavorite(card) },
+                        modifier = Modifier.fillMaxWidth().height(34.dp),
+                        contentPadding = PaddingValues(0.dp)
+                    ) {
+                        Text(if (isFavorite) "已收藏" else "＋ 收藏", fontSize = 12.sp)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PlayerScreen(
+    card: WorkCard,
+    playback: com.beixiaoguo.player.PlaybackSnapshot,
+    comments: List<DanmakuComment>,
+    danmakuEnabled: Boolean,
+    engine: CorePlaybackEngine,
+    onClose: () -> Unit,
+    onToggleDanmaku: () -> Unit,
+    onShowEpisodes: () -> Unit,
+    onShowQuality: () -> Unit,
+    onShowSpeed: () -> Unit,
+    onToggleAutoPlay: () -> Unit,
+    onRetry: () -> Unit
+) {
+    Column(Modifier.fillMaxSize().background(Color(0xFF101521))) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            TextButton(onClick = onClose) { Text("‹ 返回片库", color = Color.White, fontSize = 15.sp) }
+            Column(Modifier.weight(1f).padding(start = 6.dp)) {
+                Text(card.title, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                Text("贝小果播放器", color = Color(0xFFABB7CB), fontSize = 12.sp)
+            }
+        }
+        Box(
+            Modifier.fillMaxWidth().aspectRatio(16f / 9f).background(Color.Black),
+            contentAlignment = Alignment.Center
+        ) {
+            AndroidView(
+                factory = { TextureView(it).also(engine::attach) },
+                modifier = Modifier.fillMaxSize(),
+                onRelease = { engine.detach(it) }
+            )
+            AndroidView(
+                factory = { DanmakuOverlayView(it).apply { setComments(comments) } },
+                update = {
+                    it.setComments(comments)
+                    it.updatePlayback(playback.positionMs, playback.isPlaying, danmakuEnabled, playback.speed)
+                },
+                modifier = Modifier.fillMaxSize()
+            )
+            if (playback.status == "loading" || playback.status == "buffering") {
+                Text(playback.message.ifBlank { "正在加载视频…" }, color = Color.White, fontSize = 14.sp)
+            } else if (!playback.isPlaying && playback.status != "failed") {
+                TextButton(onClick = { engine.pauseOrResume() }) {
+                    Text("▶ 继续播放", color = Color.White, fontSize = 16.sp)
+                }
+            }
+        }
+        Column(
+            Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 14.dp)
+        ) {
+            Text(card.title, color = Color.White, fontSize = 20.sp, lineHeight = 26.sp, fontWeight = FontWeight.Bold)
+            Text(
+                playback.episodeTitle.ifBlank { "第" + (playback.episodeIndex + 1) + "集" } +
+                    if (playback.durationMs > 0L) "  ·  " + formatTime(playback.durationMs) else "",
+                color = Color(0xFFB9C4D6),
+                fontSize = 14.sp,
+                modifier = Modifier.padding(top = 4.dp)
+            )
+            Spacer(Modifier.height(14.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(formatTime(playback.positionMs), color = Color.White, fontSize = 13.sp)
+                var seekFraction by remember(playback.episodeId) { mutableFloatStateOf(0f) }
+                var dragging by remember(playback.episodeId) { mutableStateOf(false) }
+                Slider(
+                    value = if (dragging) seekFraction else if (playback.durationMs > 0L)
+                        (playback.positionMs.toFloat() / playback.durationMs).coerceIn(0f, 1f) else 0f,
+                    onValueChange = { seekFraction = it; dragging = true },
+                    onValueChangeFinished = {
+                        engine.seekTo((playback.durationMs * seekFraction).toLong())
+                        dragging = false
+                    },
+                    enabled = playback.durationMs > 0L,
+                    modifier = Modifier.weight(1f).padding(horizontal = 8.dp)
+                )
+                Text(formatTime(playback.durationMs), color = Color.White, fontSize = 13.sp)
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedButton(onClick = { engine.previousEpisode() }, modifier = Modifier.weight(1f)) { Text("上一集") }
+                Button(onClick = { engine.pauseOrResume() }, modifier = Modifier.weight(1.2f)) {
+                    Text(if (playback.isPlaying) "暂停" else "播放")
+                }
+                OutlinedButton(onClick = { engine.nextEpisode() }, modifier = Modifier.weight(1f)) { Text("下一集") }
+            }
+            Spacer(Modifier.height(10.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = onShowEpisodes, modifier = Modifier.weight(1f)) { Text("选集") }
+                OutlinedButton(
+                    onClick = onShowQuality,
+                    enabled = playback.availableVariants.isNotEmpty(),
+                    modifier = Modifier.weight(1f)
+                ) { Text(playback.variantTitle.ifBlank { "清晰度" }) }
+                OutlinedButton(onClick = onShowSpeed, modifier = Modifier.weight(1f)) {
+                    Text(String.format(Locale.US, "%.1fx", playback.speed))
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(onClick = onToggleAutoPlay, modifier = Modifier.weight(1f)) {
+                    Text(if (playback.autoPlayNext) "连播：开" else "连播：关", color = Color.White, fontSize = 14.sp)
+                }
+                TextButton(onClick = onToggleDanmaku, modifier = Modifier.weight(1f)) {
+                    Text(if (danmakuEnabled) "弹幕：开" else "弹幕：关", color = Color.White, fontSize = 14.sp)
+                }
+            }
+            if (playback.status == "failed" || playback.message.isNotBlank()) {
+                Text(
+                    playback.message,
+                    color = if (playback.status == "failed") Color(0xFFFFA8A8) else Color(0xFFB9C4D6),
+                    fontSize = 13.sp,
+                    modifier = Modifier.padding(top = 8.dp)
+                )
+                if (playback.status == "failed") {
+                    TextButton(onClick = onRetry) { Text("重试", color = Color.White) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun SearchPage(
     repository: CoreCatalogRepository,
     library: LocalLibraryStore,
+    libraryRevision: Int,
     onPlay: (WorkCard) -> Unit,
     onFavorite: (WorkCard) -> Unit
 ) {
     val scope = rememberCoroutineScope()
+    val gridState = rememberLazyGridState()
+    val favoriteKeys = remember(libraryRevision) { library.favorites().map { it.hardKey }.toSet() }
     var query by rememberSaveable { mutableStateOf("") }
     var submittedQuery by rememberSaveable { mutableStateOf("") }
     var suggestions by remember { mutableStateOf<List<String>>(emptyList()) }
@@ -664,8 +845,7 @@ private fun SearchPage(
             message = "请先输入剧名或关键词"
             return
         }
-        if (append && (loadingMore || !searchHasMore || searchCursor.isBlank())) return
-
+        if (append && (loadingMore || searching || !searchHasMore || searchCursor.isBlank())) return
         if (!append) {
             searchGeneration++
             submittedQuery = q
@@ -675,38 +855,34 @@ private fun SearchPage(
             loadingMore = false
             searching = true
             message = "正在搜索短剧…"
+            gridState.scrollToItem(0)
         } else {
             loadingMore = true
         }
+
         val generation = searchGeneration
-        val initialCursor = if (append) searchCursor else ""
+        var cursor = if (append) searchCursor else ""
         try {
-            var page = repository.searchPage(q, initialCursor, 30)
-            var merged = if (append) results + page.items else page.items
-            var cursor = page.cursor
-            var hasMore = page.hasMore
-            var pageCount = 1
-            // Empty pages can occur when an upstream page contains only unrelated tabs.
-            // Advance a small bounded number of pages so the first visible result is useful.
-            while (!append && merged.isEmpty() && hasMore && cursor.isNotBlank() && pageCount < 3) {
-                val next = repository.searchPage(q, cursor, 30)
-                if (next.cursor == cursor) {
-                    hasMore = false
-                    cursor = ""
-                    break
-                }
-                merged = merged + next.items
-                cursor = next.cursor
-                hasMore = next.hasMore
-                pageCount++
-            }
+            var merged = if (append) results else emptyList()
+            var hasMore = true
+            var pagesLoaded = 0
+            val maxPages = if (append) 1 else 4
+            do {
+                val page = repository.searchPage(q, cursor, 30)
+                if (page.items.isNotEmpty()) merged = (merged + page.items).distinctBy { it.hardKey }
+                val previousCursor = cursor
+                cursor = page.cursor
+                hasMore = page.hasMore && cursor.isNotBlank() && cursor != previousCursor
+                pagesLoaded++
+            } while (!append && merged.size < 30 && hasMore && pagesLoaded < maxPages)
+
             if (generation == searchGeneration) {
-                results = merged.distinctBy { it.hardKey }
+                results = merged
                 searchCursor = cursor
-                searchHasMore = hasMore && cursor.isNotBlank()
+                searchHasMore = hasMore
                 message = when {
                     results.isNotEmpty() -> ""
-                    searchHasMore -> "这一页没有新增结果，可以继续加载下一页"
+                    searchHasMore -> "正在继续获取搜索结果…"
                     else -> "没有找到短剧，换个关键词，或点选下方热搜试试"
                 }
                 history = library.searchHistory()
@@ -726,11 +902,6 @@ private fun SearchPage(
         }
     }
 
-    fun submitSearch(term: String = query) {
-        query = term
-        scope.launch { executeSearch(term) }
-    }
-
     LaunchedEffect(Unit) {
         hotLoading = true
         hot = repository.hotSearch()
@@ -742,99 +913,116 @@ private fun SearchPage(
         suggestions = emptyList()
         suggestionMessage = ""
         if (prefix.isBlank()) return@LaunchedEffect
-        delay(280)
+        delay(300)
         try {
-            val values = repository.suggestions(prefix)
+            val values = repository.suggestions(prefix.take(128))
             if (query.trim() == prefix) suggestions = values
         } catch (error: Throwable) {
             if (query.trim() == prefix) suggestionMessage = "联想暂时不可用，仍可直接搜索"
         }
     }
+    LaunchedEffect(gridState, results.size, searchHasMore, loadingMore, searching, submittedQuery) {
+        if (results.isEmpty() || !searchHasMore || loadingMore || searching) return@LaunchedEffect
+        snapshotFlow { gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1 }
+            .collect { lastVisible ->
+                if (lastVisible >= results.size - 4 && !loadingMore && !searching && searchHasMore) {
+                    executeSearch(submittedQuery, append = true)
+                }
+            }
+    }
 
-    Column(Modifier.fillMaxSize()) {
-        Text("搜索", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
-        Spacer(Modifier.height(10.dp))
+    Column(Modifier.fillMaxSize().background(Color(0xFFF4F6FB)).padding(horizontal = 14.dp)) {
+        Text("搜索短剧", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold,
+            modifier = Modifier.padding(top = 16.dp, bottom = 8.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             OutlinedTextField(
                 value = query,
                 onValueChange = { query = it },
                 modifier = Modifier.weight(1f),
                 singleLine = true,
-                label = { Text("剧名或关键词") },
+                label = { Text("剧名或关键词", fontSize = 14.sp) },
+                textStyle = MaterialTheme.typography.bodyLarge.copy(fontSize = 16.sp),
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                keyboardActions = KeyboardActions(onSearch = { submitSearch() })
+                keyboardActions = KeyboardActions(onSearch = { scope.launch { executeSearch() } })
             )
             Spacer(Modifier.width(8.dp))
-            Button(onClick = { submitSearch() }, enabled = query.isNotBlank() && !searching) {
-                Text(if (searching) "搜索中…" else "搜索")
+            Button(onClick = { scope.launch { executeSearch() } }, enabled = query.isNotBlank() && !searching) {
+                Text(if (searching) "搜索中" else "搜索", fontSize = 14.sp)
             }
         }
         if (suggestions.isNotEmpty()) {
-            Row(
-                Modifier.fillMaxWidth().padding(top = 4.dp),
+            LazyRow(
+                modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                suggestions.take(5).forEach { item ->
-                    TextButton(onClick = { submitSearch(item) }) { Text(item, maxLines = 1) }
+                items(suggestions.take(8)) { term ->
+                    TextButton(onClick = { query = term; scope.launch { executeSearch(term) } }) {
+                        Text(term, maxLines = 1, fontSize = 13.sp)
+                    }
                 }
             }
         } else if (suggestionMessage.isNotBlank()) {
-            Text(suggestionMessage, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+            Text(suggestionMessage, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
         }
 
         if (results.isNotEmpty()) {
-            LazyColumn(
+            Row(Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Text("搜索结果 · " + results.size, fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.weight(1f))
+                if (searchHasMore) Text("继续上滑加载", fontSize = 12.sp, color = MaterialTheme.colorScheme.primary)
+            }
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(3),
+                state = gridState,
                 modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                contentPadding = PaddingValues(top = 6.dp, bottom = 14.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
                 items(results, key = { it.hardKey }) { card ->
-                    WorkRow(card, onPlay, onFavorite)
-                    Divider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+                    PosterCard(card, onPlay, onFavorite, card.hardKey in favoriteKeys)
                 }
-                if (loadingMore) item { Text("正在加载下一页…", modifier = Modifier.padding(12.dp)) }
-                if (searchHasMore) item {
-                    OutlinedButton(
-                        onClick = { scope.launch { executeSearch(submittedQuery, append = true) } },
-                        enabled = !loadingMore && !searching,
-                        modifier = Modifier.fillMaxWidth()
-                    ) { Text(if (loadingMore) "加载中…" else "加载更多结果") }
+                if (searchHasMore || loadingMore) {
+                    item(span = { GridItemSpan(3) }) {
+                        OutlinedButton(
+                            onClick = { scope.launch { executeSearch(submittedQuery, append = true) } },
+                            enabled = searchHasMore && !loadingMore && !searching,
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)
+                        ) { Text(if (loadingMore) "正在加载更多…" else "加载更多结果") }
+                    }
                 }
             }
-            if (message.isNotBlank()) Text(message, color = MaterialTheme.colorScheme.onSurfaceVariant)
         } else {
-            Column(
-                Modifier.weight(1f).verticalScroll(rememberScrollState())
-            ) {
-                Text(message, Modifier.padding(vertical = 12.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
-                if (searchHasMore && submittedQuery.isNotBlank()) {
-                    OutlinedButton(
-                        onClick = { scope.launch { executeSearch(submittedQuery, append = true) } },
-                        enabled = !loadingMore && !searching
-                    ) { Text(if (loadingMore) "加载中…" else "继续加载") }
-                }
+            Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(top = 8.dp)) {
+                Text(message, Modifier.padding(vertical = 10.dp),
+                    color = if (message.startsWith("搜索失败")) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontSize = 14.sp)
                 if (query.isBlank()) {
                     if (history.isNotEmpty()) {
-                        Text("最近搜索", style = MaterialTheme.typography.titleMedium)
-                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            history.take(6).forEach { item ->
-                                TextButton(onClick = { submitSearch(item) }) { Text(item, maxLines = 1) }
+                        Text("最近搜索", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            items(history.take(8)) { term ->
+                                TextButton(onClick = { query = term; scope.launch { executeSearch(term) } }) {
+                                    Text(term, fontSize = 13.sp)
+                                }
                             }
                         }
                     }
-                    Text("大家在搜", style = MaterialTheme.typography.titleMedium)
+                    Text("大家在搜", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                     when {
-                        hot.isNotEmpty() -> hot.take(18).forEach { item ->
-                            TextButton(onClick = { submitSearch(item) }) { Text(item) }
+                        hot.isNotEmpty() -> hot.take(20).forEach { term ->
+                            TextButton(onClick = { query = term; scope.launch { executeSearch(term) } },
+                                modifier = Modifier.fillMaxWidth()) { Text(term, fontSize = 14.sp) }
                         }
-                        hotLoading -> Text("正在加载热搜…")
-                        else -> Text("暂时没有热搜词，直接输入剧名也可以搜索")
+                        hotLoading -> Text("正在加载热搜…", fontSize = 14.sp)
+                        else -> Text("暂时没有热搜词，直接输入剧名也可以搜索", fontSize = 14.sp)
                     }
                 }
             }
         }
     }
 }
-
 
 @Composable
 private fun RankPage(
@@ -845,6 +1033,7 @@ private fun RankPage(
     onFavorite: (WorkCard) -> Unit
 ) {
     val scope = rememberCoroutineScope()
+    val gridState = rememberLazyGridState()
     val favoriteKeys = remember(libraryRevision) { library.favorites().map { it.hardKey }.toSet() }
     var groups by remember { mutableStateOf<List<RankGroup>>(emptyList()) }
     var selectedId by rememberSaveable { mutableStateOf("") }
@@ -873,70 +1062,74 @@ private fun RankPage(
                 rows = page.items
                 nextOffset = page.nextOffset
                 hasMore = page.hasMore
+                gridState.scrollToItem(0)
             }
             .onFailure { error = it.message ?: "榜单内容加载失败" }
         loading = false
     }
 
-    Column(Modifier.fillMaxSize()) {
-        Text("短剧榜单", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+    fun loadMore() {
+        if (loading || !hasMore || selectedId.isBlank()) return
+        scope.launch {
+            loading = true
+            runCatching { repository.rankRows(selectedId, nextOffset) }
+                .onSuccess { page ->
+                    rows = (rows + page.items).distinctBy { it.card.hardKey }
+                    nextOffset = page.nextOffset
+                    hasMore = page.hasMore
+                }
+                .onFailure { error = it.message ?: "加载更多失败" }
+            loading = false
+        }
+    }
+    LaunchedEffect(gridState, rows.size, hasMore, loading) {
+        if (rows.isEmpty() || !hasMore || loading) return@LaunchedEffect
+        snapshotFlow { gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1 }
+            .collect { lastVisible -> if (lastVisible >= rows.size - 5) loadMore() }
+    }
+
+    Column(Modifier.fillMaxSize().background(Color(0xFFF4F6FB)).padding(horizontal = 14.dp)) {
+        Text("短剧榜单", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold,
+            modifier = Modifier.padding(top = 16.dp))
         if (groups.any { it.isFallback }) {
-            Text(
-                "Core 榜单分组响应触发了解析上限，当前使用内置常见榜单入口；内容仍由 Core 请求。",
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                style = MaterialTheme.typography.bodySmall
-            )
+            Text("使用 Core 提供的常见榜单入口", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
         }
         if (groups.isNotEmpty()) {
-            androidx.compose.foundation.lazy.LazyRow(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier.padding(vertical = 8.dp)
-            ) {
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(vertical = 8.dp)) {
                 items(groups, key = { it.id }) { group ->
-                    if (selectedId == group.id) Button(onClick = { selectedId = group.id }) { Text(group.name) }
-                    else OutlinedButton(onClick = { selectedId = group.id }) { Text(group.name) }
+                    if (selectedId == group.id) Button(onClick = { selectedId = group.id }) { Text(group.name, fontSize = 12.sp) }
+                    else OutlinedButton(onClick = { selectedId = group.id }) { Text(group.name, fontSize = 12.sp) }
                 }
             }
         }
-        if (loading && rows.isEmpty()) Text("正在加载榜单…", Modifier.padding(vertical = 12.dp))
-        if (error.isNotBlank()) Text(error, color = Color(0xFFFFB4AB), modifier = Modifier.padding(vertical = 8.dp))
-        if (rows.isEmpty() && !loading && error.isBlank()) {
-            Text("暂无榜单内容", color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(rows, key = { it.card.hardKey }) { item ->
-                Column {
-                    Text(
-                        "NO. " + item.rank + if (item.score.isBlank()) "" else "  ·  " + item.score,
-                        color = MaterialTheme.colorScheme.primary,
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.Bold
+        if (error.isNotBlank()) Text(error, color = MaterialTheme.colorScheme.error, fontSize = 13.sp)
+        if (rows.isEmpty() && loading) {
+            Text("正在加载榜单…", fontSize = 15.sp, modifier = Modifier.padding(12.dp))
+        } else if (rows.isEmpty()) {
+            Text("暂无榜单内容", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 15.sp)
+        } else {
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(3),
+                state = gridState,
+                modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(top = 8.dp, bottom = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                items(rows, key = { it.card.hardKey }) { item ->
+                    PosterCard(
+                        card = item.card,
+                        onPlay = onPlay,
+                        onFavorite = onFavorite,
+                        isFavorite = item.card.hardKey in favoriteKeys,
+                        badge = "NO." + item.rank,
+                        subtitle = item.score.ifBlank { if (item.card.episodeCount > 0) "全" + item.card.episodeCount + "集" else "榜单短剧" }
                     )
-                    WorkRow(item.card, onPlay, onFavorite, isFavorite = item.card.hardKey in favoriteKeys)
-                    if (item.author.isNotBlank()) Text(item.author, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(start = 94.dp, bottom = 5.dp))
-                    Divider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
                 }
-            }
-            if (hasMore) item {
-                OutlinedButton(
-                    onClick = {
-                        if (loading || selectedId.isBlank()) return@OutlinedButton
-                        scope.launch {
-                            loading = true
-                            runCatching { repository.rankRows(selectedId, nextOffset) }
-                                .onSuccess { page ->
-                                    rows = (rows + page.items).distinctBy { it.card.hardKey }
-                                    nextOffset = page.nextOffset
-                                    hasMore = page.hasMore
-                                }
-                                .onFailure { error = it.message ?: "加载更多失败" }
-                            loading = false
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                    enabled = !loading
-                ) { Text(if (loading) "正在加载…" else "加载更多") }
+                if (hasMore || loading) item(span = { GridItemSpan(3) }) {
+                    OutlinedButton(onClick = ::loadMore, enabled = !loading && hasMore,
+                        modifier = Modifier.fillMaxWidth()) { Text(if (loading) "加载中…" else "加载更多") }
+                }
             }
         }
     }
@@ -945,10 +1138,14 @@ private fun RankPage(
 @Composable
 private fun NewReleasesPage(
     repository: CoreCatalogRepository,
+    library: LocalLibraryStore,
+    libraryRevision: Int,
     onPlay: (WorkCard) -> Unit,
     onFavorite: (WorkCard) -> Unit
 ) {
     val scope = rememberCoroutineScope()
+    val gridState = rememberLazyGridState()
+    val favoriteKeys = remember(libraryRevision) { library.favorites().map { it.hardKey }.toSet() }
     var entries by remember { mutableStateOf<List<ReleaseEntry>>(emptyList()) }
     var dates by remember { mutableStateOf<List<String>>(emptyList()) }
     var selectedDate by rememberSaveable { mutableStateOf("") }
@@ -965,72 +1162,67 @@ private fun NewReleasesPage(
             val nextCursor = if (reset) "" else cursor
             runCatching { repository.newReleasePage(date, nextCursor) }
                 .onSuccess { page ->
-                    if (reset) entries = page.items else entries = (entries + page.items).distinctBy { it.card.hardKey }
+                    entries = if (reset) page.items else (entries + page.items).distinctBy { it.card.hardKey }
                     if (dates.isEmpty()) dates = page.dates
-                    if (selectedDate.isBlank()) selectedDate = page.date
+                    selectedDate = page.date.ifBlank { selectedDate }
                     cursor = page.cursor
                     hasMore = page.hasMore
+                    if (reset) gridState.scrollToItem(0)
                 }
                 .onFailure { error = it.message ?: "新剧日历加载失败" }
             loading = false
         }
     }
-
     LaunchedEffect(Unit) { loadPage("", true) }
-    Column(Modifier.fillMaxSize()) {
-        Text("新剧日历", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+    LaunchedEffect(gridState, entries.size, hasMore, loading) {
+        if (entries.isEmpty() || !hasMore || loading) return@LaunchedEffect
+        snapshotFlow { gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1 }
+            .collect { lastVisible -> if (lastVisible >= entries.size - 5) loadPage(selectedDate, false) }
+    }
+
+    Column(Modifier.fillMaxSize().background(Color(0xFFF4F6FB)).padding(horizontal = 14.dp)) {
+        Text("新剧日历", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold,
+            modifier = Modifier.padding(top = 16.dp))
         if (dates.isNotEmpty()) {
-            androidx.compose.foundation.lazy.LazyRow(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier.padding(vertical = 8.dp)
-            ) {
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(vertical = 8.dp)) {
                 items(dates.take(14), key = { it }) { date ->
-                    if (date == selectedDate) Button(onClick = { selectedDate = date }) { Text(date) }
-                    else OutlinedButton(onClick = { selectedDate = date; cursor = ""; loadPage(date, true) }) { Text(date) }
+                    if (date == selectedDate) Button(onClick = { selectedDate = date; loadPage(date, true) }) { Text(date, fontSize = 12.sp) }
+                    else OutlinedButton(onClick = { selectedDate = date; loadPage(date, true) }) { Text(date, fontSize = 12.sp) }
                 }
             }
         }
-        if (error.isNotBlank()) Text(error, color = Color(0xFFFFB4AB))
-        if (entries.isEmpty() && !loading) Text("该日期暂无内容", color = MaterialTheme.colorScheme.onSurfaceVariant)
-        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(entries, key = { it.card.hardKey }) { entry ->
-                ReleaseRow(entry, onPlay, onFavorite)
-                Divider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
-            }
-            if (hasMore) item {
-                OutlinedButton(
-                    onClick = { loadPage(selectedDate, false) },
-                    modifier = Modifier.fillMaxWidth(),
-                    enabled = !loading
-                ) { Text(if (loading) "正在加载…" else "加载更多") }
-            }
-        }
-    }
-}
-
-@Composable
-private fun ReleaseRow(entry: ReleaseEntry, onPlay: (WorkCard) -> Unit, onFavorite: (WorkCard) -> Unit) {
-    Row(Modifier.fillMaxWidth().padding(vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
-        AsyncImage(model = entry.card.coverUrl, contentDescription = entry.card.title,
-            modifier = Modifier.size(width = 82.dp, height = 112.dp), contentScale = ContentScale.Crop)
-        Column(Modifier.weight(1f).padding(start = 12.dp)) {
-            Text(entry.card.title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-            Text(
-                when {
-                    entry.online -> entry.note.ifBlank { "已上线" }
-                    entry.publishAt.isNotBlank() -> "预计 " + entry.publishAt
-                    else -> entry.note.ifBlank { "待上线" }
-                },
-                color = if (entry.online) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                style = MaterialTheme.typography.bodySmall
-            )
-            if (entry.heat.isNotBlank()) Text("热度 " + entry.heat, style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant)
-            if (entry.categories.isNotEmpty()) Text(entry.categories.take(3).joinToString(" · "),
-                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = { onPlay(entry.card) }, enabled = entry.online) { Text(if (entry.online) "播放" else "未上线") }
-                TextButton(onClick = { onFavorite(entry.card) }) { Text("收藏") }
+        if (error.isNotBlank()) Text(error, color = MaterialTheme.colorScheme.error, fontSize = 13.sp)
+        if (entries.isEmpty() && loading) Text("正在加载新剧…", fontSize = 15.sp)
+        else if (entries.isEmpty()) Text("该日期暂无内容", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 15.sp)
+        if (entries.isNotEmpty()) {
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(3),
+                state = gridState,
+                modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(top = 8.dp, bottom = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                items(entries, key = { it.card.hardKey }) { entry ->
+                    val status = when {
+                        entry.online -> entry.note.ifBlank { "已上线" }
+                        entry.publishAt.isNotBlank() -> "预计 " + entry.publishAt
+                        else -> entry.note.ifBlank { "待上线" }
+                    }
+                    PosterCard(
+                        card = entry.card,
+                        onPlay = onPlay,
+                        onFavorite = onFavorite,
+                        isFavorite = entry.card.hardKey in favoriteKeys,
+                        badge = if (entry.online) "已上线" else "待上线",
+                        subtitle = status.ifBlank { entry.heat },
+                        playable = entry.online
+                    )
+                }
+                if (hasMore || loading) item(span = { GridItemSpan(3) }) {
+                    OutlinedButton(onClick = { loadPage(selectedDate, false) }, enabled = !loading && hasMore,
+                        modifier = Modifier.fillMaxWidth()) { Text(if (loading) "加载中…" else "加载更多") }
+                }
             }
         }
     }
@@ -1049,51 +1241,39 @@ private fun SavedPage(
     val rows = remember(section, revision) {
         when (section) { 0 -> library.favorites(); 1 -> library.followUps(); 2 -> library.history(); else -> emptyList() }
     }
-    Column(Modifier.fillMaxSize()) {
-        Text("我的", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
-        Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.padding(vertical = 8.dp)) {
+    val gridState = rememberLazyGridState()
+    Column(Modifier.fillMaxSize().background(Color(0xFFF4F6FB)).padding(horizontal = 14.dp)) {
+        Text("我的片库", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold,
+            modifier = Modifier.padding(top = 16.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(vertical = 8.dp)) {
             listOf("收藏", "追更", "历史", "设置").forEachIndexed { index, label ->
-                if (section == index) Button(onClick = { section = index }) { Text(label) }
-                else OutlinedButton(onClick = { section = index }) { Text(label) }
+                if (section == index) Button(onClick = { section = index }) { Text(label, fontSize = 13.sp) }
+                else OutlinedButton(onClick = { section = index }) { Text(label, fontSize = 13.sp) }
             }
         }
         if (section == 3) {
             SettingsPage(engine = engine, library = library, onRefresh = onRefresh, onLicense = onLicense)
         } else if (rows.isEmpty()) {
-            Text("这里还没有内容", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Column(Modifier.fillMaxSize().padding(top = 42.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                Text("这里还没有内容", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 15.sp)
+            }
         } else {
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(3),
+                state = gridState,
+                modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(top = 8.dp, bottom = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
                 items(rows, key = { it.hardKey }) { card ->
-                    WorkRow(card, onPlay, onFavorite = { library.toggleFavorite(card); onRefresh() })
-                    Divider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+                    PosterCard(card, onPlay, onFavorite = { library.toggleFavorite(card); onRefresh() }, isFavorite = true)
                 }
             }
         }
     }
 }
 
-@Composable
-private fun WorkRow(
-    card: WorkCard,
-    onPlay: (WorkCard) -> Unit,
-    onFavorite: (WorkCard) -> Unit,
-    isFavorite: Boolean = false
-) {
-    Row(Modifier.fillMaxWidth().padding(vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
-        AsyncImage(model = card.coverUrl, contentDescription = null, modifier = Modifier.size(width = 82.dp, height = 112.dp),
-            contentScale = ContentScale.Crop)
-        Column(Modifier.weight(1f).padding(start = 12.dp)) {
-            Text(card.title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-            if (card.episodeCount > 0) Text(card.episodeCount.toString() + " 集", color = MaterialTheme.colorScheme.onSurfaceVariant)
-            if (card.description.isNotBlank()) Text(card.description, maxLines = 2, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                style = MaterialTheme.typography.bodySmall)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = { onPlay(card) }) { Text("播放") }
-                TextButton(onClick = { onFavorite(card) }) { Text(if (isFavorite) "已收藏" else "收藏") }
-            }
-        }
-    }
-}
 
 @Composable
 private fun SettingsPage(
