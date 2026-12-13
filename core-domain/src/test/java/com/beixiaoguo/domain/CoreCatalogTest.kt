@@ -168,4 +168,36 @@ class CoreCatalogTest {
         assertEquals(listOf("Alpha", "测试剧"), terms)
     }
 
+
+    @Test fun rankContentTabParserKeepsTheTwoLevelShortDramaHierarchy() {
+        val tabs = CatalogSearchPayloadParser.parseRankContentTabs(
+            """{"data":{"data":{"contents":[{"id":"short","name":"短剧","selected":true,"boards":[{"id":"hot","name":"热度榜","selected":true},{"id":"new","name":"新剧榜"}]}]}}}"""
+        )
+        assertEquals(1, tabs.size)
+        assertEquals("短剧", tabs.single().name)
+        assertTrue(tabs.single().selected)
+        assertEquals(listOf("热度榜", "新剧榜"), tabs.single().boards.map { it.name })
+        assertEquals(ShortRankGroupId.encode("short", "hot"), tabs.single().boards.first().groupId)
+        assertTrue(tabs.single().boards.first().selected)
+    }
+
+    @Test fun rankContentTabParserReturnsAValidSelectorFallback() {
+        val tabs = CatalogSearchPayloadParser.parseRankContentTabs("""{"data":{"contents":[]}}""")
+        assertEquals(1, tabs.size)
+        assertEquals("短剧", tabs.single().name)
+        assertEquals(ShortRankGroupId.encode("all", "all_hot"), tabs.single().boards.single().groupId)
+    }
+
+    @Test fun hotSearchBoardParserPreservesRankedWorksAndHeat() {
+        val boards = CatalogSearchPayloadParser.parseHotBoards(
+            """{"data":{"boards":[{"name":"热度榜","items":[{"series_id":"42","series_title":"热搜短剧","position":3,"heat":"12.3万","cover_url":"https://img.invalid/42.jpg","episode_count":24}]}]}}"""
+        )
+        assertEquals(1, boards.size)
+        assertEquals("热度榜", boards.single().name)
+        assertEquals(1, boards.single().items.size)
+        assertEquals("42", boards.single().items.single().card.id)
+        assertEquals(3, boards.single().items.single().rank)
+        assertEquals("12.3万", boards.single().items.single().score)
+    }
+
 }
