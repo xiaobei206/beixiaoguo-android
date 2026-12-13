@@ -642,7 +642,7 @@ private fun FeedPage(
                         Text("BEIXIAOGUO", color = Color.White.copy(alpha = 0.72f), style = MaterialTheme.typography.labelMedium)
                         Text("贝小果", color = Color.White, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
                     }
-                    Text("上下滑动自动播放 · 点按进入剧集",
+                    Text("上下滑动自动播放 · 点按进入完整播放器",
                         Modifier.align(Alignment.CenterEnd).padding(end = 8.dp).alpha(0.82f),
                         color = Color.White.copy(alpha = 0.92f), style = MaterialTheme.typography.labelSmall)
                 }
