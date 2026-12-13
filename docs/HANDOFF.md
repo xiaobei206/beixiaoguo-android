@@ -132,4 +132,4 @@
 - App mobile/TV version `0.1.10 / versionCode 11`; debug CI artifact name `beixiaoguo-android-build11-debug-test-build`.
 - Keeps the same pinned Rust Core candidate SHA `94346ae598d6dd9cae32d4a6b4c53cff14a5660c`; official Release remains pinned to Core v1.0.0.
 - Media HTTP diagnostics now avoid repeating signed URLs and full CDN response header arrays for each Range request, while recording Range/status/content-length/content-range/elapsed/cache/received-byte evidence. PlaybackSnapshot Variant URLs are sanitized, and play-start logs store detail JSON size+digest only.
-- Regression tests and exact-SHA Android CI are pending; no new playback acceptance is claimed.
+- Exact-source CI passed on SHA `e5aaafdd5f5184fa246c29587443f192cd85a58f`: [Android CI run #49101510252](https://github.com/xiaobei206/beixiaoguo-android/actions/runs/49101510252). The Core AAR build, unit tests, mobile/TV APK builds and artifact upload all succeeded. Artifact #16671440595 SHA-256 is `1b0cc2b80a23f84646b9dd83a5ff8a5d4f11b7ae68c2ec8d97602d7f3cbe50e0`. Live playback and a new TXT size comparison remain pending.
