@@ -982,11 +982,16 @@ private fun SearchPage(
             while (pagesFetched < 4) {
                 val page = repository.searchPage(q, cursor, 30)
                 pageItems += page.items.size
+                val previousCount = merged.size
                 merged = (merged + page.items).distinctBy { it.hardKey }
+                val addedUniqueItems = merged.size > previousCount
                 nextCursor = page.cursor
                 hasMore = page.hasMore && nextCursor.isNotBlank() && nextCursor != cursor
                 pagesFetched++
-                if (append || merged.isNotEmpty() || !hasMore || pagesFetched >= 4) break
+                // The append path must also step over empty or duplicate-only pages.
+                // Stop as soon as the current request actually adds new cards, or once
+                // the cursor ends / this bounded four-page recovery window is exhausted.
+                if (addedUniqueItems || !hasMore || pagesFetched >= 4) break
                 cursor = nextCursor
             }
 
