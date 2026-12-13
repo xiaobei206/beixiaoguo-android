@@ -3,10 +3,8 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CORE_REPO="https://github.com/xiaobei206/beixiaoguo-core-rust.git"
-CORE_REF="fix/catalog-rank-groups-tree-budget-20261212"
-CORE_SHA="d620fa71552f673dfcc761b68631672db0c4652f"
-CORE_PR_URL="https://github.com/xiaobei206/beixiaoguo-core-rust/pull/17"
-CORE_RUN_URL="https://github.com/xiaobei206/beixiaoguo-core-rust/actions/runs/48987795583"
+CORE_REF="main"
+CORE_SHA="91271687fd8ac0016a066ad402faf41d8a3e62e4"
 NDK_VERSION="27.2.12479018"
 AAR_NAME="beixiaoguo-core-android.aar"
 
@@ -24,8 +22,8 @@ if [[ ! -d "$SDK_ROOT/ndk/$NDK_VERSION" ]]; then
 fi
 
 BUILD_ROOT="$ROOT/.build"
-CORE_SOURCE_DIR="$BUILD_ROOT/core-pr17-source"
-CORE_PACKAGE_DIR="$BUILD_ROOT/core-pr17-sdk-package"
+CORE_SOURCE_DIR="$BUILD_ROOT/core-main-source"
+CORE_PACKAGE_DIR="$BUILD_ROOT/core-main-sdk-package"
 AAR_DEST="$ROOT/core-ffi/libs/$AAR_NAME"
 NOTICE_DEST="$BUILD_ROOT/core-notices/THIRD_PARTY_LICENSES_AND_NOTICES.md"
 PROVENANCE="$BUILD_ROOT/core-build-provenance.txt"
@@ -33,7 +31,7 @@ PROVENANCE="$BUILD_ROOT/core-build-provenance.txt"
 mkdir -p "$BUILD_ROOT" "$ROOT/core-ffi/libs" "$BUILD_ROOT/core-notices"
 rm -rf -- "$CORE_SOURCE_DIR" "$CORE_PACKAGE_DIR"
 
-echo "Fetching Core PR #17 source at the fixed branch, then verifying its immutable SHA..."
+echo "Fetching Core main at its pinned immutable SHA..."
 git clone --quiet --depth 1 --branch "$CORE_REF" "$CORE_REPO" "$CORE_SOURCE_DIR"
 ACTUAL_CORE_SHA="$(git -C "$CORE_SOURCE_DIR" rev-parse HEAD)"
 if [[ "$ACTUAL_CORE_SHA" != "$CORE_SHA" ]]; then
@@ -45,7 +43,7 @@ export ANDROID_HOME="$SDK_ROOT"
 export ANDROID_SDK_ROOT="$SDK_ROOT"
 export ANDROID_NDK_VERSION="$NDK_VERSION"
 
-echo "Building the Android AAR from Core source $CORE_SHA..."
+echo "Building the Android AAR from Core main source $CORE_SHA..."
 bash "$CORE_SOURCE_DIR/bindings/android/build-aar.sh"
 
 AAR_SOURCE="$CORE_SOURCE_DIR/bindings/android/beixiaoguo-core/build/outputs/aar/beixiaoguo-core-release.aar"
@@ -96,11 +94,8 @@ AAR_SHA256="$(sha256sum "$AAR_DEST" | awk '{print $1}')"
 {
   echo "purpose=ANDROID_DEBUG_TEST_BUILD_ONLY"
   echo "core_repository=$CORE_REPO"
-  echo "core_pull_request=17"
-  echo "core_pr_url=$CORE_PR_URL"
   echo "core_source_ref=$CORE_REF"
   echo "core_source_sha=$CORE_SHA"
-  echo "core_sdk_ci_run=$CORE_RUN_URL"
   echo "core_android_aar_sha256=$AAR_SHA256"
   echo "core_third_party_notice_sha256=$NOTICE_SHA256"
   echo "android_ndk_version=$NDK_VERSION"
@@ -129,7 +124,7 @@ for APP in app-mobile app-tv; do
   cp "$PROVENANCE" "$ROOT/$APP/src/main/assets/CORE_BUILD_PROVENANCE.txt"
 done
 
-echo "Core PR #17 AAR built and verified."
+echo "Core main AAR built and verified."
 echo "Core source SHA: $CORE_SHA"
 echo "AAR SHA-256: $AAR_SHA256"
 echo "NOTICE SHA-256: $NOTICE_SHA256"

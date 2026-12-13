@@ -59,7 +59,7 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Build Core PR #17 AAR from the pinned source SHA
+      - name: Build Core main AAR from the pinned source SHA
         run: bash scripts/fetch-core-pr17-aar.sh
 
       - name: Unit tests
@@ -71,7 +71,7 @@ jobs:
       - name: Upload debug APKs
         uses: actions/upload-artifact@v4
         with:
-          name: beixiaoguo-android-core-pr17-test-build
+          name: beixiaoguo-android-core-main-debug-test-build
           if-no-files-found: error
           retention-days: 14
           path: |
