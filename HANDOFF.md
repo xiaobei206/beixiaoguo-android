@@ -78,3 +78,13 @@ xiaobei206/beixiaoguo-core-rust 的 v1.0.0 中 crates/core-protocol/src/catalog.
 - 修复：先通过 `Dispatchers.Main.immediate` 捕获完整 Player/Tracks 快照，再把纯字符串交给 `PlaybackDiagnostics.exportToDownloads`；文件写入由该函数内部的 Dispatchers.IO 完成。
 - `CorePlaybackEngine.diagnosticsSnapshot()` 标注 `@MainThread`；新增独立 dispatcher 回归测试验证快照采集与后台导出分属两个线程。
 - Mobile/TV 测试版本升级到 0.1.3 / versionCode 4；Core PR #17 的固定 SHA 和正式 Release v1.0.0 路径保持不变。
+
+
+## 2026-12-13 Build 9 — Openhongguo Spade parity diagnostics (active candidate)
+
+- Android test branch: `fix/spade-openhongguo-build9-20261213`; app version `0.1.8`, versionCode `9` for both mobile and TV.
+- Core validation PR: [#20](https://github.com/xiaobei206/beixiaoguo-core-rust/pull/20), exact source SHA `e346d7d6e9e53b6bf5c79e0a909b2a76f33b96d8`, source branch `fix/spade-openhongguo-parity-diagnostics-20261213`. The Android CI fetches this immutable SHA and embeds it in `CORE_BUILD_PROVENANCE.txt`.
+- The Core patch adds the live Spade regression vector from `xiaobei206/openhongguo/internal/drm/spade_test.go`, aligns Base64 behavior with that SDK, and logs only failure-stage codes and encoded/derived character counts. It never logs wrapped Spade material or derived key contents.
+- Build 9 also makes diagnostic redaction idempotent: placeholders no longer acquire extra closing brackets, and URL sanitization preserves semicolon-separated fields such as `timeoutMs=15000`.
+- Build 8's fail-closed behavior remains in place. Build 9 is not considered playback-fixed until an authorized stream yields `cenc_proxy_decryption_armed=true`, `cenc_registered_url_count > 0`, and the player renders its first frame.
+- Official Android Release remains pinned to Core `v1.0.0`; this is a debug-only test APK. Do not infer real-device success from CI.
