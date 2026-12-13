@@ -643,7 +643,7 @@ internal object CatalogSearchPayloadParser {
         throwIfFailure(allContainers)
         val contents = allContainers.asSequence()
             .mapNotNull { it.optJSONArray("contents") ?: it.optJSONArray("content_tabs") }
-            .firstOrNull() ?: JSONArray()
+            .maxByOrNull { it.length() } ?: JSONArray()
         val tabs = buildList {
             for (index in 0 until contents.length()) {
                 val content = contents.optJSONObject(index) ?: continue
@@ -683,7 +683,7 @@ internal object CatalogSearchPayloadParser {
             container.optJSONArray("boards") ?: container.optJSONArray("hot_search_boards")
                 ?: container.optJSONArray("board_list") ?: container.optJSONArray("tabs")
                 ?: container.optJSONArray("groups")
-        }.firstOrNull() ?: return emptyList()
+        }.maxByOrNull { it.length() } ?: return emptyList()
         return buildList {
             for (boardIndex in 0 until sourceBoards.length()) {
                 val board = sourceBoards.optJSONObject(boardIndex) ?: continue

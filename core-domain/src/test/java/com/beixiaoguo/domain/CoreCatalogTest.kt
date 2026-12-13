@@ -213,4 +213,22 @@ class CoreCatalogTest {
         assertTrue(page.hasMore)
     }
 
+
+    @Test fun rankContentTabParserSkipsEmptyOuterContents() {
+        val tabs = CatalogSearchPayloadParser.parseRankContentTabs(
+            """{"contents":[],"data":{"contents":[{"id":"short","name":"短剧","boards":[{"id":"hot","name":"热度榜"}]}]}}"""
+        )
+        assertEquals(1, tabs.size)
+        assertEquals("short", tabs.single().id)
+        assertEquals("热度榜", tabs.single().boards.single().name)
+    }
+
+    @Test fun hotSearchBoardParserSkipsEmptyOuterBoardArray() {
+        val boards = CatalogSearchPayloadParser.parseHotBoards(
+            """{"boards":[],"data":{"boards":[{"name":"热搜榜","items":[{"series_id":"88","series_title":"真实热搜作品"}]}]}}"""
+        )
+        assertEquals(1, boards.size)
+        assertEquals("88", boards.single().items.single().card.id)
+    }
+
 }
