@@ -19,7 +19,8 @@ jobs:
     env:
       ANDROID_HOME: /usr/local/lib/android/sdk
       ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
-    timeout-minutes: 35
+      ANDROID_NDK_VERSION: 27.2.12479018
+    timeout-minutes: 60
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -34,8 +35,8 @@ jobs:
         shell: bash
         run: |
           echo "ANDROID_HOME=$ANDROID_HOME"
-          if [ -d "$ANDROID_HOME/platforms/android-35" ] && [ -d "$ANDROID_HOME/build-tools/35.0.0" ]; then
-            echo "Android API 35 and build-tools 35.0.0 are already installed."
+          if [ -d "$ANDROID_HOME/platforms/android-35" ] && [ -d "$ANDROID_HOME/build-tools/35.0.0" ] && [ -d "$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION" ] && [ -d "$ANDROID_HOME/cmake/3.22.1" ]; then
+            echo "Android API 35, build-tools 35.0.0, NDK $ANDROID_NDK_VERSION and CMake 3.22.1 are already installed."
             exit 0
           fi
           SDKMANAGER="$(find "$ANDROID_HOME" -path '*/bin/sdkmanager' -type f -print -quit)"
@@ -46,15 +47,20 @@ jobs:
           set +o pipefail
           yes | "$SDKMANAGER" --licenses
           set -o pipefail
-          "$SDKMANAGER" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+          "$SDKMANAGER" "platform-tools" "platforms;android-35" "build-tools;35.0.0" "ndk;$ANDROID_NDK_VERSION" "cmake;3.22.1"
+
+      - name: Set up Rust stable with Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
 
       - name: Set up Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
 
-      - name: Download and verify Rust Core v1.0.0
-        run: bash scripts/fetch-core-aar.sh
+      - name: Build Core PR #17 AAR from the pinned source SHA
+        run: bash scripts/fetch-core-pr17-aar.sh
 
       - name: Unit tests
         run: ./gradlew --no-daemon testDebugUnitTest
@@ -65,9 +71,11 @@ jobs:
       - name: Upload debug APKs
         uses: actions/upload-artifact@v4
         with:
-          name: beixiaoguo-android-debug-apks
+          name: beixiaoguo-android-core-pr17-test-build
           if-no-files-found: error
           retention-days: 14
           path: |
             app-mobile/build/outputs/apk/debug/app-mobile-debug.apk
             app-tv/build/outputs/apk/debug/app-tv-debug.apk
+            core-ffi/libs/beixiaoguo-core-android.aar
+            .build/core-build-provenance.txt

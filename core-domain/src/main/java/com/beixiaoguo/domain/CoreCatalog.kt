@@ -280,7 +280,18 @@ class LocalLibraryStore(context: Context) {
 }
 
 /** Calls Rust catalog/search/feed services; no parallel Go implementation is embedded. */
-class CoreCatalogRepository(private val core: BeixiaoguoClient, private val library: LocalLibraryStore) {
+class CoreCatalogRepository(
+    private val core: BeixiaoguoClient,
+    private val library: LocalLibraryStore,
+    private val diagnosticSink: (String) -> Unit = {}
+) {
+    private fun diagnostic(message: String) {
+        runCatching { diagnosticSink(message) }
+    }
+    private fun diagnosticError(stage: String, error: Throwable) {
+        diagnostic(stage + "; exception=" + error.javaClass.name + "; message=" + error.message +
+            "\n" + android.util.Log.getStackTraceString(error))
+    }
     private val deviceReady = AtomicBoolean(false)
     private val readinessLock = Any()
     private val followUpScanMutex = Mutex()
@@ -288,8 +299,12 @@ class CoreCatalogRepository(private val core: BeixiaoguoClient, private val libr
     suspend fun discover(channel: String = "推荐"): List<WorkCard> = discoverPage(channel, "").items
 
     suspend fun discoverPage(channel: String = "推荐", cursor: String = ""): CatalogPage = withContext(Dispatchers.IO) {
+        val started = android.os.SystemClock.elapsedRealtime()
+        diagnostic("CATALOG_DISCOVER_START channel=" + channel + "; cursorLength=" + cursor.length)
+        try {
         ensureReady()
         val raw = core.discoverCatalog(channel, cursor)
+        diagnostic("CATALOG_DISCOVER_RAW bytes=" + raw.toByteArray(Charsets.UTF_8).size + "; json=" + raw)
         val root = safeObject(raw)
         throwIfExplicitCoreFailure(root, "catalog.discover")
         val outerData = root.optJSONObject("data")
@@ -304,7 +319,16 @@ class CoreCatalogRepository(private val core: BeixiaoguoClient, private val libr
             items = applyFeedPolicy(parseCards(raw)),
             cursor = next,
             hasMore = hasMore && next.isNotBlank() && next != cursor
-        )
+        ).also { result ->
+            diagnostic("CATALOG_DISCOVER_DONE elapsedMs=" +
+                (android.os.SystemClock.elapsedRealtime() - started) +
+                "; items=" + result.items.size + "; hasMore=" + result.hasMore +
+                "; nextCursorLength=" + result.cursor.length)
+        }
+        } catch (error: Throwable) {
+            diagnosticError("CATALOG_DISCOVER_FAILED", error)
+            throw error
+        }
     }
 
     suspend fun search(query: String): List<WorkCard> = withContext(Dispatchers.IO) {
@@ -312,13 +336,28 @@ class CoreCatalogRepository(private val core: BeixiaoguoClient, private val libr
         val q = query.trim()
         if (q.isEmpty()) return@withContext emptyList()
         library.recordSearch(q)
-        parseCards(core.searchCatalog(q, "", 30))
+        val raw = core.searchCatalog(q, "", 30)
+        diagnostic("CATALOG_SEARCH query=" + q + "; raw=" + raw)
+        parseCards(raw)
     }
 
     suspend fun detail(card: WorkCard): WorkDetail = detail(card.id, card)
     suspend fun detail(workId: String, fallback: WorkCard? = null): WorkDetail = withContext(Dispatchers.IO) {
-        ensureReady()
-        parseDetail(core.getSeriesDetail(workId), fallback)
+        val started = android.os.SystemClock.elapsedRealtime()
+        diagnostic("CATALOG_DETAIL_START workId=" + workId)
+        try {
+            ensureReady()
+            val raw = core.getSeriesDetail(workId)
+            diagnostic("CATALOG_DETAIL_RAW bytes=" + raw.toByteArray(Charsets.UTF_8).size + "; json=" + raw)
+            parseDetail(raw, fallback).also { detail ->
+                diagnostic("CATALOG_DETAIL_DONE elapsedMs=" +
+                    (android.os.SystemClock.elapsedRealtime() - started) +
+                    "; episodeCount=" + detail.episodes.size + "; title=" + detail.card.title)
+            }
+        } catch (error: Throwable) {
+            diagnosticError("CATALOG_DETAIL_FAILED workId=" + workId, error)
+            throw error
+        }
     }
 
     suspend fun suggestions(prefix: String): List<String> = withContext(Dispatchers.IO) {
@@ -381,6 +420,8 @@ class CoreCatalogRepository(private val core: BeixiaoguoClient, private val libr
     }
 
     suspend fun rankGroups(): List<RankGroup> = withContext(Dispatchers.IO) {
+        val started = android.os.SystemClock.elapsedRealtime()
+        diagnostic("CATALOG_RANK_GROUPS_START")
         ensureReady()
         val raw = try {
             core.catalogRankGroups().also { value ->
@@ -388,13 +429,17 @@ class CoreCatalogRepository(private val core: BeixiaoguoClient, private val libr
             }
         } catch (error: Throwable) {
             val coreCode = (error as? CoreException)?.code.orEmpty()
-            val diagnostic = coreCode + ":" + error.message.orEmpty()
-            if (RankGroupFallbackPolicy.shouldFallback(diagnostic) ||
+            val diagnosticText = coreCode + ":" + error.message.orEmpty()
+            diagnosticError("CATALOG_RANK_GROUPS_FAILED; coreCode=" + coreCode, error)
+            if (RankGroupFallbackPolicy.shouldFallback(diagnosticText) ||
                 RankGroupFallbackPolicy.shouldFallback(error.message.orEmpty())) {
+                diagnostic("CATALOG_RANK_GROUPS_USING_STATIC_FALLBACK; elapsedMs=" +
+                    (android.os.SystemClock.elapsedRealtime() - started))
                 return@withContext RankGroupFallbackPolicy.fallbackGroups()
             }
             throw error
         }
+        diagnostic("CATALOG_RANK_GROUPS_RAW bytes=" + raw.toByteArray(Charsets.UTF_8).size + "; json=" + raw)
         val root = safeObject(raw)
         val outerData = root.optJSONObject("data")
         val data = outerData?.optJSONObject("data") ?: outerData ?: root
@@ -408,12 +453,20 @@ class CoreCatalogRepository(private val core: BeixiaoguoClient, private val libr
             val id = firstText(listOf(item), "id", "cell_id", "cellId", "rank_algo", "rankAlgo")
             val name = firstText(listOf(item), "name", "title", "rank_name", "rankName")
             if (id.isBlank() || name.isBlank()) null else RankGroup(id, name)
+        }.also { groups ->
+            diagnostic("CATALOG_RANK_GROUPS_DONE elapsedMs=" +
+                (android.os.SystemClock.elapsedRealtime() - started) + "; count=" + groups.size +
+                "; names=" + groups.joinToString("|") { it.name })
         }
     }
 
     suspend fun rankRows(groupId: String, offset: Int = 0): RankPage = withContext(Dispatchers.IO) {
+        val started = android.os.SystemClock.elapsedRealtime()
+        diagnostic("CATALOG_RANK_ROWS_START groupId=" + groupId + "; offset=" + offset)
         ensureReady()
-        val root = safeObject(core.catalogRankRows(groupId, offset.coerceAtLeast(0)))
+        val raw = core.catalogRankRows(groupId, offset.coerceAtLeast(0))
+        diagnostic("CATALOG_RANK_ROWS_RAW bytes=" + raw.toByteArray(Charsets.UTF_8).size + "; json=" + raw)
+        val root = safeObject(raw)
         throwIfExplicitCoreFailure(root, "catalog.rank_rows")
         val data = root.optJSONObject("data") ?: root
         val array = data.optJSONArray("items") ?: data.optJSONArray("list") ?: JSONArray()
@@ -435,6 +488,11 @@ class CoreCatalogRepository(private val core: BeixiaoguoClient, private val libr
                 firstText(listOf(item), "rank_score", "score", "heat"), firstText(listOf(item), "author", "actor"))
         }
         RankPage(items, data.optBoolean("has_more"), data.optInt("next_offset", offset + items.size))
+            .also { page ->
+                diagnostic("CATALOG_RANK_ROWS_DONE elapsedMs=" +
+                    (android.os.SystemClock.elapsedRealtime() - started) + "; rows=" +
+                    page.items.size + "; hasMore=" + page.hasMore + "; nextOffset=" + page.nextOffset)
+            }
     }
 
     /** Loads one bounded time-window of comments; Core binds continuation cursors to this work/episode. */

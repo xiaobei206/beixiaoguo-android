@@ -44,6 +44,15 @@ class PlaybackPolicyTest {
             "Cookie: sid999; X-BXG-Capability: secret_cap_value\nAuthorization: Bearer bearer_secret_123"
         assertEquals(raw, PlaybackDiagnostics.diagnosticText(raw))
     }
+    @Test fun diagnosticJournalRedactsCredentialsButPreservesSignedMediaUrls() {
+        val raw = """Stage=detail raw={"access_token":"secret-token","cookie":"session-cookie","cover_url":"https://cdn.example/cover.jpg?x-signature=signed-value&x-expires=1800000000"}"""
+        val safe = PlaybackDiagnostics.sanitizeDiagnosticMessage(raw)
+        assertFalse(safe.contains("secret-token"))
+        assertFalse(safe.contains("session-cookie"))
+        assertTrue(safe.contains("x-signature=signed-value"))
+        assertTrue(safe.contains("x-expires=1800000000"))
+    }
+
     @Test fun variantShortSideParsesResolutionFromTitle() {
         val v1080 = PlaybackVariant("https://a/1.mp4", "1080P 超清", 0, 0, false, emptyMap())
         val v720 = PlaybackVariant("https://a/2.mp4", "720p", 0, 0, false, emptyMap())

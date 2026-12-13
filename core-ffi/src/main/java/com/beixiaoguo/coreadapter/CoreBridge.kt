@@ -11,17 +11,19 @@ import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** Core builds and validates service requests; this adapter only performs raw HTTP exchange. */
-class AndroidHttpHostCallbacks : BeixiaoguoHostCallbacks {
+class AndroidHttpHostCallbacks(private val diagnosticSink: ((String) -> Unit)? = null) : BeixiaoguoHostCallbacks {
     private val active = ConcurrentHashMap.newKeySet<HttpURLConnection>()
     private val closed = AtomicBoolean(false)
 
     override fun exchange(requestJSON: String): String {
         check(!closed.get()) { "HTTP adapter is closed" }
         val request = JSONObject(requestJSON)
+        val startedAt = android.os.SystemClock.elapsedRealtime()
         val rawUrl = request.getString("url")
         val url = URL(rawUrl)
         require(url.protocol.equals("https", true) || url.protocol.equals("http", true)) {
@@ -38,6 +40,23 @@ class AndroidHttpHostCallbacks : BeixiaoguoHostCallbacks {
             useCaches = false
         }
         active.add(connection)
+        val requestHeadersForLog = request.optJSONArray("headers") ?: JSONArray()
+        val safeHeaders = JSONArray()
+        for (i in 0 until requestHeadersForLog.length()) {
+            val pair = requestHeadersForLog.optJSONArray(i) ?: continue
+            if (pair.length() < 2) continue
+            val headerName = pair.optString(0)
+            safeHeaders.put(JSONArray().put(headerName).put(redactHeaderValue(headerName, pair.optString(1))))
+        }
+        val encodedForLog = request.optString("body_base64", "")
+        val requestBodyForLog = if (encodedForLog.isBlank()) ByteArray(0) else
+            runCatching { Base64.decode(encodedForLog, Base64.DEFAULT) }.getOrDefault(ByteArray(0))
+        diagnosticSink?.invoke("HTTP_REQUEST method=" + connection.requestMethod +
+            "; url=" + rawUrl + "; timeoutMs=" + timeout + "; maxResponseBytes=" + maxResponse +
+            "; headers=" + safeHeaders + "; bodyBytes=" + requestBodyForLog.size +
+            "; bodySha256=" + sha256(requestBodyForLog) +
+            "; body=" + if (requestBodyForLog.isEmpty()) "<empty>" else
+                formatJsonForLog(String(requestBodyForLog, Charsets.UTF_8)))
         try {
             val requestHeaders = request.optJSONArray("headers") ?: JSONArray()
             for (i in 0 until requestHeaders.length()) {
@@ -69,6 +88,28 @@ class AndroidHttpHostCallbacks : BeixiaoguoHostCallbacks {
                     responseHeaders.put(JSONArray().put(name).put(value))
                 }
             }
+            val safeResponseHeaders = JSONArray()
+            connection.headerFields.forEach { (name, values) ->
+                if (name != null && values != null) values.filterNotNull().forEach { value ->
+                    safeResponseHeaders.put(JSONArray().put(name).put(redactHeaderValue(name, value)))
+                }
+            }
+            val contentType = connection.contentType.orEmpty()
+            val responseText = String(body, Charsets.UTF_8)
+            val trimmedBody = responseText.trimStart()
+            val responseBodyLog = if (trimmedBody.startsWith("{") || trimmedBody.startsWith("[")) {
+                formatJsonForLog(responseText)
+            } else if (responseText.none { it == '\u0000' } && body.size <= 1_048_576) {
+                responseText
+            } else {
+                "<non-text-or-large-body; firstBytesBase64=" +
+                    Base64.encodeToString(body.copyOfRange(0, minOf(body.size, 256)), Base64.NO_WRAP) + ">"
+            }
+            diagnosticSink?.invoke("HTTP_RESPONSE status=" + status +
+                "; elapsedMs=" + (android.os.SystemClock.elapsedRealtime() - startedAt) +
+                "; url=" + rawUrl + "; contentType=" + contentType +
+                "; bytes=" + body.size + "; bodySha256=" + sha256(body) +
+                "; headers=" + safeResponseHeaders + "; body=" + responseBodyLog)
             return JSONObject()
                 .put("status", status)
                 // Redirects are disabled; Core independently rejects a changed final URL.
@@ -76,6 +117,12 @@ class AndroidHttpHostCallbacks : BeixiaoguoHostCallbacks {
                 .put("headers", responseHeaders)
                 .put("body_base64", Base64.encodeToString(body, Base64.NO_WRAP))
                 .toString()
+        } catch (error: Throwable) {
+            diagnosticSink?.invoke("HTTP_EXCEPTION url=" + rawUrl +
+                "; elapsedMs=" + (android.os.SystemClock.elapsedRealtime() - startedAt) +
+                "; type=" + error.javaClass.name + "; message=" + error.message +
+                "\n" + android.util.Log.getStackTraceString(error))
+            throw error
         } finally {
             active.remove(connection)
             connection.disconnect()
@@ -92,6 +139,56 @@ class AndroidHttpHostCallbacks : BeixiaoguoHostCallbacks {
 
     override fun close() {
         if (closed.compareAndSet(false, true)) cancelAll()
+    }
+
+    private fun sha256(bytes: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(bytes)
+            .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+
+    private fun redactHeaderValue(name: String, value: String): String {
+        val key = name.lowercase().replace("-", "").replace("_", "")
+        return if (key.contains("authorization") || key.contains("cookie") ||
+            key.contains("token") || key.contains("secret") || key.contains("signature") ||
+            key == "xssstub" || key.contains("apikey")) "[REDACTED]" else value
+    }
+
+    private fun formatJsonForLog(raw: String): String {
+        fun sensitive(key: String): Boolean {
+            val normalized = key.lowercase().replace("-", "").replace("_", "")
+            return normalized.contains("authorization") || normalized.contains("cookie") ||
+                normalized.contains("token") || normalized.contains("secret") ||
+                normalized.contains("signature") || normalized.contains("accesskey") ||
+                normalized.contains("contentkey") || normalized.contains("aeskey") ||
+                normalized.contains("keymaterial") || normalized == "key" ||
+                normalized.contains("xssstub") || normalized.contains("passport")
+        }
+        fun redact(value: Any?, key: String = ""): Any? {
+            if (sensitive(key)) return "[REDACTED]"
+            return when (value) {
+                is JSONObject -> JSONObject().apply {
+                    val iterator = value.keys()
+                    while (iterator.hasNext()) {
+                        val childKey = iterator.next()
+                        put(childKey, redact(value.opt(childKey), childKey))
+                    }
+                }
+                is JSONArray -> JSONArray().apply {
+                    for (index in 0 until value.length()) put(redact(value.opt(index), key))
+                }
+                JSONObject.NULL -> JSONObject.NULL
+                else -> value
+            }
+        }
+        val text = raw.trim()
+        return runCatching {
+            when {
+                text.startsWith("{") -> redact(JSONObject(text)).toString()
+                text.startsWith("[") -> redact(JSONArray(text)).toString()
+                else -> raw.replace(
+                    Regex("(?i)(authorization|proxy-authorization|cookie|set-cookie|access_token|refresh_token|token|signature|x-ss-stub|api_key)=([^&\\s,;]+)")
+                ) { it.groupValues[1] + "=[REDACTED]" }
+            }
+        }.getOrElse { raw }
     }
 
     private fun readBounded(input: java.io.InputStream, maxBytes: Int): ByteArray {
@@ -112,6 +209,11 @@ class AndroidHttpHostCallbacks : BeixiaoguoHostCallbacks {
 /** One Rust client per process: no parallel Go runtime. */
 object CoreClientProvider {
     @Volatile private var instance: BeixiaoguoClient? = null
+    @Volatile private var diagnosticSink: ((String) -> Unit)? = null
+
+    fun setDiagnosticSink(sink: ((String) -> Unit)?) {
+        diagnosticSink = sink
+    }
 
     fun get(context: Context): BeixiaoguoClient {
         instance?.let { return it }
@@ -133,7 +235,7 @@ object CoreClientProvider {
             .put("dpi", metrics.densityDpi)
             .put("channel", "beixiaoguo-android")
         // The second argument is initial profile JSON (not a filesystem path); blank selects Core defaults.
-        return BeixiaoguoClient.newClient(device.toString(), "", AndroidHttpHostCallbacks())
+        return BeixiaoguoClient.newClient(device.toString(), "", AndroidHttpHostCallbacks { message -> diagnosticSink?.invoke(message) })
     }
 
     fun closeForTests() {
