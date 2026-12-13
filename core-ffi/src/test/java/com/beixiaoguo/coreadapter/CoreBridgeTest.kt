@@ -1,6 +1,8 @@
 package com.beixiaoguo.coreadapter
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CoreBridgeTest {
@@ -17,5 +19,48 @@ class CoreBridgeTest {
     fun jsonNullIsAnEmptyBodyRatherThanLiteralBase64() {
         assertEquals(0, decodeRequestBody("POST", null, true).size)
         assertEquals(0, decodeRequestBody("POST", "null", false).size)
+    }
+
+    @Test
+    fun mediaBodiesAreOmittedInsteadOfDecodedAsText() {
+        val bytes = ByteArray(64 * 1024) { 0x7f.toByte() }
+        val summary = DiagnosticPayloadSummary.summarizeHttpBody(bytes, "video/mp4")
+        assertTrue(summary.contains("body omitted"))
+        assertTrue(summary.contains("bytes=65536"))
+        assertFalse(summary.contains(String(bytes, Charsets.UTF_8)))
+    }
+
+    @Test
+    fun largeJsonIsBoundedAndSignedQueryValuesAreRedacted() {
+        val episodes = (0 until 500).joinToString(",") { index ->
+            """{"episode_id":"episode-$index","cover_url":"https://cdn.example/e$index.jpg?quality=1080p&x-signature=secret-$index"}"""
+        }
+        val raw = """{"data":{"video_list":[$episodes]}}"""
+        val summary = DiagnosticPayloadSummary.summarizeJson(raw)
+        assertTrue(summary.length <= 12_000)
+        assertTrue(summary.contains("json bytes="))
+        assertFalse(summary.contains("secret-0"))
+        assertTrue(summary.contains("[REDACTED]"))
+    }
+
+    @Test
+    fun boundedEventKeepsBothEndsAndDigest() {
+        val raw = "head-" + "x".repeat(20_000) + "-tail"
+        val safe = DiagnosticPayloadSummary.boundText(raw, 4_096)
+        assertTrue(safe.length <= 4_096)
+        assertTrue(safe.startsWith("head-"))
+        assertTrue(safe.endsWith("-tail"))
+        assertTrue(safe.contains("sha256="))
+    }
+
+    @Test
+    fun safeUrlPreservesQualityAndRedactsSignedParameters() {
+        val safe = DiagnosticPayloadSummary.safeUrl(
+            "https://cdn.example/video.mp4?quality=1080p&x-signature=secret-signature&x-argus=opaque"
+        )
+        assertTrue(safe.contains("quality=1080p"))
+        assertFalse(safe.contains("secret-signature"))
+        assertFalse(safe.contains("opaque"))
+        assertTrue(safe.contains("[REDACTED]"))
     }
 }

@@ -14,8 +14,150 @@ import java.net.URL
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.Locale
 
 /**
+ * Bounded diagnostic formatting. Media bytes and large catalogs are summarized rather than
+ * decoded or copied into the persistent TXT journal.
+ */
+object DiagnosticPayloadSummary {
+    private const val MAX_JSON_CHARS = 12_000
+    private val querySecrets = Regex(
+        """(?i)([?&](?:access_token|refresh_token|token|sign|sig|signature|x-signature|x-oss-signature|x-tos-signature|x-argus|x-ladon|x-gorgon|x-khronos|x-ss-stub|x-bogus|authorization|cookie|password|passwd|secret|api[_-]?key|gear[_-]?des[_-]?key|spade_a|kid|device[_-]?id|install[_-]?id|iid|session[_-]?id|request[_-]?id|request[_-]?ip|passport|auth)=)[^&#\s,;]+"""
+    )
+    private val headerSecrets = Regex(
+        """(?im)(^|[;\n]\s*)(authorization|proxy-authorization|cookie|set-cookie|x-bxg-capability|x-argus|x-ladon|x-gorgon|x-khronos|x-ss-stub)\s*:\s*([^\r\n;]+)"""
+    )
+    private val urls = Regex("""https?://[^\s"'<>]+""")
+    private val sensitiveKeys = setOf(
+        "authorization", "proxyauthorization", "cookie", "setcookie", "token", "accesstoken",
+        "refreshtoken", "sign", "sig", "signature", "xsignature", "xosssignature", "xtossignature",
+        "xargus", "xladon", "xgorgon", "xkhronos", "xssstub", "xbogus", "password", "passwd",
+        "secret", "apikey", "geardeskey", "spadea", "kid", "key", "aeskey", "contentkey",
+        "keymaterial", "passport", "auth", "deviceid", "installid", "iid", "sessionid",
+        "requestid", "requestip", "capability"
+    )
+
+    fun isSensitiveKey(name: String): Boolean {
+        val key = name.lowercase(Locale.ROOT).filter { it.isLetterOrDigit() }
+        return key in sensitiveKeys || key.endsWith("signature") || key.contains("token") ||
+            key.contains("argus") || key.contains("ladon") || key.contains("gorgon") ||
+            key.contains("khronos") || key.contains("cookie") || key.contains("password") ||
+            key.contains("secret") || key.contains("keymaterial") || key.contains("contentkey") ||
+            key.contains("aeskey") || key.contains("capability") || key.contains("passport")
+    }
+
+    fun safeUrl(raw: String): String {
+        val bounded = raw.take(8_192).substringBefore('#')
+        val question = bounded.indexOf('?')
+        val base = if (question < 0) bounded else bounded.substring(0, question)
+        if (question < 0) return base.take(1_024)
+        val query = bounded.substring(question + 1).split('&').take(32).mapNotNull { part ->
+            if (part.isBlank()) return@mapNotNull null
+            val at = part.indexOf('=')
+            val key = if (at < 0) part else part.substring(0, at)
+            val value = if (at < 0) "" else part.substring(at + 1)
+            if (at < 0) key.take(80) else key.take(80) + "=" +
+                (if (isSensitiveKey(key)) "[REDACTED]" else value.take(128))
+        }.joinToString("&")
+        return (base.take(1_024) + "?" + query).take(2_048)
+    }
+
+    fun sanitizeText(raw: String): String {
+        var out = querySecrets.replace(raw) { it.groupValues[1] + "[REDACTED]" }
+        out = headerSecrets.replace(out) { it.groupValues[1] + it.groupValues[2] + ": [REDACTED]" }
+        return urls.replace(out) { safeUrl(it.value) }
+    }
+
+    fun boundText(raw: String, maxChars: Int = 16 * 1024): String {
+        if (maxChars <= 0) return ""
+        if (raw.length <= maxChars) return raw
+        val bytes = raw.toByteArray(Charsets.UTF_8)
+        val marker = "\n...[truncated; chars=${raw.length}; bytes=${bytes.size}; sha256=${sha256(bytes)}]...\n"
+        val room = (maxChars - marker.length).coerceAtLeast(0)
+        if (room == 0) return marker.take(maxChars)
+        val head = room * 3 / 4
+        return raw.take(head) + marker + raw.takeLast(room - head)
+    }
+
+    fun summarizeHttpBody(body: ByteArray, contentType: String): String {
+        val type = contentType.substringBefore(';').trim().lowercase(Locale.ROOT).ifBlank { "unknown" }
+        val head = body.take(256).toByteArray().toString(Charsets.UTF_8).trimStart()
+        val looksJson = head.startsWith("{") || head.startsWith("[")
+        val binaryMime = type.startsWith("video/") || type.startsWith("audio/") ||
+            type.startsWith("image/") || type in setOf("application/octet-stream", "application/mp4")
+        if (binaryMime || body.any { it == 0.toByte() } ||
+            (body.size > 4 * 1024 && !(looksJson || type.contains("json") || type.endsWith("+json"))) {
+            val firstHex = body.take(24).joinToString("") { "%02x".format(it.toInt() and 0xff) }
+            return "<body omitted; contentType=$type; bytes=${body.size}; sha256=${sha256(body)}; firstBytesHex=$firstHex>"
+        }
+        val text = body.toString(Charsets.UTF_8)
+        return if (looksJson || type.contains("json") || type.endsWith("+json")) summarizeJson(text)
+        else "text bytes=${body.size}; sha256=${sha256(body)}; preview=" + boundText(sanitizeText(text), 2_000)
+    }
+
+    fun summarizeJson(raw: String): String {
+        val bytes = raw.toByteArray(Charsets.UTF_8)
+        val summary = runCatching {
+            val trimmed = raw.trim()
+            when {
+                trimmed.startsWith("{") -> summarizeValue(JSONObject(trimmed), "", 0).toString()
+                trimmed.startsWith("[") -> summarizeValue(JSONArray(trimmed), "", 0).toString()
+                else -> boundText(sanitizeText(raw), 1_024)
+            }
+        }.getOrElse { boundText(sanitizeText(raw), 1_024) }
+        return boundText("json bytes=${bytes.size}; sha256=${sha256(bytes)}; summary=$summary", MAX_JSON_CHARS)
+    }
+
+    private fun summarizeValue(value: Any?, key: String, depth: Int): Any? {
+        if (isSensitiveKey(key)) return "[REDACTED]"
+        if (value == null || value === JSONObject.NULL || value is Boolean || value is Number) return value
+        if (depth >= 5) return when (value) {
+            is JSONObject -> JSONObject().put("_type", "object").put("keys", value.length())
+            is JSONArray -> JSONObject().put("_type", "array").put("count", value.length())
+            is String -> JSONObject().put("_type", "string").put("chars", value.length())
+            else -> value.toString().take(80)
+        }
+        return when (value) {
+            is JSONObject -> JSONObject().apply {
+                val keys = value.keys()
+                var count = 0
+                while (keys.hasNext() && count < 28) {
+                    val child = keys.next()
+                    put(child, summarizeValue(value.opt(child), child, depth + 1))
+                    count++
+                }
+                if (value.length() > count) put("_omittedKeys", value.length() - count)
+            }
+            is JSONArray -> {
+                if (value.length() > 8) {
+                    val sample = JSONArray()
+                    val samples = if (key.lowercase(Locale.ROOT) in setOf("video_list", "video_data", "cell_data", "episodes")) 1 else 2
+                    for (i in 0 until minOf(samples, value.length())) sample.put(summarizeValue(value.opt(i), key, depth + 1))
+                    JSONObject().put("_type", "array").put("count", value.length()).put("sample", sample)
+                } else JSONArray().apply {
+                    for (i in 0 until value.length()) put(summarizeValue(value.opt(i), key, depth + 1))
+                }
+            }
+            is String -> {
+                if (value.startsWith("https://", true) || value.startsWith("http://", true)) safeUrl(value)
+                else if (value.length > 256) JSONObject()
+                    .put("_type", "string").put("chars", value.length)
+                    .put("sha256", sha256(value.toByteArray(Charsets.UTF_8)))
+                    .put("preview", sanitizeText(value.take(96)))
+                else sanitizeText(value)
+            }
+            else -> sanitizeText(value.toString()).take(256)
+        }
+    }
+
+    private fun sha256(bytes: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(bytes)
+            .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+}
+
+/**
+
  * Decodes only request bodies that the HTTP method is allowed to send.
  * A missing/JSON-null body is not the string "null" and GET/HEAD never carry a body.
  */
@@ -68,11 +210,11 @@ class AndroidHttpHostCallbacks(private val diagnosticSink: ((String) -> Unit)? =
                 bodyIsJsonNull = request.isNull("body_base64")
             )
             diagnosticSink?.invoke("HTTP_REQUEST method=" + connection.requestMethod +
-                "; url=" + rawUrl + "; timeoutMs=" + timeout + "; maxResponseBytes=" + maxResponse +
+                "; url=" + DiagnosticPayloadSummary.safeUrl(rawUrl) + "; timeoutMs=" + timeout + "; maxResponseBytes=" + maxResponse +
                 "; headers=" + safeHeaders + "; bodyBytes=" + requestBodyForLog.size +
                 "; bodySha256=" + sha256(requestBodyForLog) +
                 "; body=" + if (requestBodyForLog.isEmpty()) "<empty>" else
-                    formatJsonForLog(String(requestBodyForLog, Charsets.UTF_8)))
+                    DiagnosticPayloadSummary.summarizeHttpBody(requestBodyForLog, "application/json"))
             val requestHeaders = request.optJSONArray("headers") ?: JSONArray()
             for (i in 0 until requestHeaders.length()) {
                 val pair = requestHeaders.optJSONArray(i) ?: continue
@@ -108,19 +250,10 @@ class AndroidHttpHostCallbacks(private val diagnosticSink: ((String) -> Unit)? =
                 }
             }
             val contentType = connection.contentType.orEmpty()
-            val responseText = String(body, Charsets.UTF_8)
-            val trimmedBody = responseText.trimStart()
-            val responseBodyLog = if (trimmedBody.startsWith("{") || trimmedBody.startsWith("[")) {
-                formatJsonForLog(responseText)
-            } else if (responseText.none { it == '\u0000' } && body.size <= 1_048_576) {
-                responseText
-            } else {
-                "<non-text-or-large-body; firstBytesBase64=" +
-                    Base64.encodeToString(body.copyOfRange(0, minOf(body.size, 256)), Base64.NO_WRAP) + ">"
-            }
+            val responseBodyLog = DiagnosticPayloadSummary.summarizeHttpBody(body, contentType)
             diagnosticSink?.invoke("HTTP_RESPONSE status=" + status +
                 "; elapsedMs=" + (android.os.SystemClock.elapsedRealtime() - startedAt) +
-                "; url=" + rawUrl + "; contentType=" + contentType +
+                "; url=" + DiagnosticPayloadSummary.safeUrl(rawUrl) + "; contentType=" + contentType +
                 "; bytes=" + body.size + "; bodySha256=" + sha256(body) +
                 "; headers=" + safeResponseHeaders + "; body=" + responseBodyLog)
             return JSONObject()
@@ -131,7 +264,7 @@ class AndroidHttpHostCallbacks(private val diagnosticSink: ((String) -> Unit)? =
                 .put("body_base64", Base64.encodeToString(body, Base64.NO_WRAP))
                 .toString()
         } catch (error: Throwable) {
-            diagnosticSink?.invoke("HTTP_EXCEPTION url=" + rawUrl +
+            diagnosticSink?.invoke("HTTP_EXCEPTION url=" + DiagnosticPayloadSummary.safeUrl(rawUrl) +
                 "; elapsedMs=" + (android.os.SystemClock.elapsedRealtime() - startedAt) +
                 "; type=" + error.javaClass.name + "; message=" + error.message +
                 "\n" + android.util.Log.getStackTraceString(error))
@@ -158,51 +291,10 @@ class AndroidHttpHostCallbacks(private val diagnosticSink: ((String) -> Unit)? =
         MessageDigest.getInstance("SHA-256").digest(bytes)
             .joinToString("") { "%02x".format(it.toInt() and 0xff) }
 
-    private fun redactHeaderValue(name: String, value: String): String {
-        val key = name.lowercase().replace("-", "").replace("_", "")
-        return if (key.contains("authorization") || key.contains("cookie") ||
-            key.contains("token") || key.contains("secret") || key.contains("signature") ||
-            key == "xssstub" || key.contains("apikey")) "[REDACTED]" else value
-    }
+    private fun redactHeaderValue(name: String, value: String): String =
+        if (DiagnosticPayloadSummary.isSensitiveKey(name)) "[REDACTED]" else value
 
-    private fun formatJsonForLog(raw: String): String {
-        fun sensitive(key: String): Boolean {
-            val normalized = key.lowercase().replace("-", "").replace("_", "")
-            return normalized.contains("authorization") || normalized.contains("cookie") ||
-                normalized.contains("token") || normalized.contains("secret") ||
-                normalized.contains("signature") || normalized.contains("accesskey") ||
-                normalized.contains("contentkey") || normalized.contains("aeskey") ||
-                normalized.contains("keymaterial") || normalized == "key" ||
-                normalized.contains("xssstub") || normalized.contains("passport")
-        }
-        fun redact(value: Any?, key: String = ""): Any? {
-            if (sensitive(key)) return "[REDACTED]"
-            return when (value) {
-                is JSONObject -> JSONObject().apply {
-                    val iterator = value.keys()
-                    while (iterator.hasNext()) {
-                        val childKey = iterator.next()
-                        put(childKey, redact(value.opt(childKey), childKey))
-                    }
-                }
-                is JSONArray -> JSONArray().apply {
-                    for (index in 0 until value.length()) put(redact(value.opt(index), key))
-                }
-                JSONObject.NULL -> JSONObject.NULL
-                else -> value
-            }
-        }
-        val text = raw.trim()
-        return runCatching {
-            when {
-                text.startsWith("{") -> redact(JSONObject(text)).toString()
-                text.startsWith("[") -> redact(JSONArray(text)).toString()
-                else -> raw.replace(
-                    Regex("(?i)(authorization|proxy-authorization|cookie|set-cookie|access_token|refresh_token|token|signature|x-ss-stub|api_key)=([^&\\s,;]+)")
-                ) { it.groupValues[1] + "=[REDACTED]" }
-            }
-        }.getOrElse { raw }
-    }
+    private fun formatJsonForLog(raw: String): String = DiagnosticPayloadSummary.summarizeJson(raw)
 
     private fun readBounded(input: java.io.InputStream, maxBytes: Int): ByteArray {
         val output = ByteArrayOutputStream(minOf(maxBytes, 64 * 1024))
