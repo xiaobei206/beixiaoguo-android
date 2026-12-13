@@ -132,6 +132,27 @@ class CoreCatalogTest {
         assertTrue(error is IllegalStateException)
     }
 
+    @Test fun searchPageParserSkipsEmptyOuterArraysForNestedUsableShortPlayResults() {
+        val page = CatalogSearchPayloadParser.parsePage(
+            """{"items":[],"data":{"items":[],"result":{"series_list":[{"series_id_str":"723","video_title":"嵌套可用结果","cover_url":"https://img.invalid/723.jpg"},{"series_id":"724","series_title":"第二部结果"}],"cursor":"12","has_more":true}}}"""
+        )
+
+        assertEquals(listOf("723", "724"), page.items.map { it.id })
+        assertEquals("嵌套可用结果", page.items.first().title)
+        assertEquals("12", page.cursor)
+        assertTrue(page.hasMore)
+    }
+
+    @Test fun searchPageParserChoosesMostCompleteRecognizedResultArray() {
+        val page = CatalogSearchPayloadParser.parsePage(
+            """{"items":[{"id":"empty-metadata","title":"metadata only"}],"data":{"results":[{"series_id":"91","series_title":"真实结果一"},{"series_id":"92","series_title":"真实结果二"},{"series_id":"93","series_title":"真实结果三"}],"cursor":"3","has_more":false}}"""
+        )
+
+        assertEquals(listOf("91", "92", "93"), page.items.map { it.id })
+        assertFalse(page.hasMore)
+        assertEquals("", page.cursor)
+    }
+
     @Test fun hotSearchParserReadsRustGuessesBoardsAndTopics() {
         val terms = CatalogSearchPayloadParser.parseTerms(
             """{"guesses":[{"title":"热门猜剧"}],"boards":[{"name":"热门榜","items":[{"title":"榜单短剧"}],"topics":[{"title":"话题展示名","query":"话题搜索词"}]}]}"""
