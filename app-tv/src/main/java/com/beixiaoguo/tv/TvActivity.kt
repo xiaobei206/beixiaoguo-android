@@ -181,7 +181,7 @@ private fun TvRoot(lifecycleOwner: LifecycleOwner) {
                     backupStatus = "合并完成：收藏 +${summary.favoritesAdded}、追更 +${summary.followUpsAdded}、历史 +${summary.historyAdded}、搜索词 +${summary.searchTermsAdded}、进度更新 ${summary.progressUpdated} 条。"
                     revision++
                 }.onFailure {
-                    backupStatus = "导入失败，现有数据未更改：" + (it.message ?: it.javaClass.simpleName)
+                    backupStatus = "导入失败：" + (it.message ?: it.javaClass.simpleName)
                 }
             }
         }
