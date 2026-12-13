@@ -622,6 +622,9 @@ private fun TvRoot(lifecycleOwner: LifecycleOwner) {
                 }
             }
         } else if (showSaved) {
+            val savedRows = remember(revision) {
+                (library.favorites() + library.followUps() + library.history()).distinctBy { it.hardKey }
+            }
             Column(Modifier.fillMaxSize().padding(38.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("收藏 / 追更 / 继续观看", style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
@@ -642,7 +645,7 @@ private fun TvRoot(lifecycleOwner: LifecycleOwner) {
                     Text(backupStatus, color = if (backupStatus.startsWith("备份失败") || backupStatus.startsWith("导入失败")) Color(0xFFFFB4AB) else MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(16.dp), modifier = Modifier.padding(top = 20.dp)) {
-                    items((library.favorites() + library.followUps() + library.history()).distinctBy { it.hardKey }, key = { it.hardKey }) { card ->
+                    items(savedRows, key = { it.hardKey }) { card ->
                         TvWorkTile(card, onClick = { playWork(card) })
                     }
                 }
