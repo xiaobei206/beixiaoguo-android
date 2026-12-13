@@ -149,16 +149,18 @@ internal object LocalLibraryBackupCodec {
         for (index in 0 until array.length()) {
             val item = array.optJSONObject(index)
                 ?: throw IllegalArgumentException("Malformed $key entry at index $index")
+            val rawId = item.opt("id")
+            val rawTitle = item.opt("title")
+            require(rawId is String && rawId.isNotBlank() && rawId.length <= 256 && !hasControlChars(rawId)) {
+                "Invalid work ID in $key"
+            }
+            require(rawTitle is String && rawTitle.isNotBlank() && rawTitle.length <= 512 && !hasControlChars(rawTitle)) {
+                "Invalid work title in $key"
+            }
             val card = try {
                 WorkCard.fromStoredJson(item)
             } catch (_: Exception) {
                 throw IllegalArgumentException("Malformed $key entry at index $index")
-            }
-            require(card.id.isNotBlank() && card.id.length <= 256 && !hasControlChars(card.id)) {
-                "Invalid work ID in $key"
-            }
-            require(card.title.isNotBlank() && card.title.length <= 512 && !hasControlChars(card.title)) {
-                "Invalid work title in $key"
             }
             require(card.sourceId.isNotBlank() && card.sourceId.length <= 128 && !hasControlChars(card.sourceId)) {
                 "Invalid source ID in $key"
