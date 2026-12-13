@@ -794,6 +794,135 @@ private fun PosterCard(
 }
 
 @Composable
+private fun PlayerScreen(
+    card: WorkCard,
+    playback: com.beixiaoguo.player.PlaybackSnapshot,
+    comments: List<DanmakuComment>,
+    danmakuEnabled: Boolean,
+    engine: CorePlaybackEngine,
+    onClose: () -> Unit,
+    onToggleDanmaku: () -> Unit,
+    onShowEpisodes: () -> Unit,
+    onShowQuality: () -> Unit,
+    onShowSpeed: () -> Unit,
+    onToggleAutoPlay: () -> Unit,
+    onRetry: () -> Unit
+) {
+    Column(Modifier.fillMaxSize().background(Color(0xFF101521))) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            TextButton(onClick = onClose) { Text("‹ 返回片库", color = Color.White, fontSize = 15.sp) }
+            Column(Modifier.weight(1f).padding(start = 6.dp)) {
+                Text(card.title, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                Text("贝小果播放器", color = Color(0xFFABB7CB), fontSize = 12.sp)
+            }
+        }
+        Box(
+            Modifier.fillMaxWidth().aspectRatio(16f / 9f).background(Color.Black),
+            contentAlignment = Alignment.Center
+        ) {
+            AndroidView(
+                factory = { TextureView(it).also(engine::attach) },
+                modifier = Modifier.fillMaxSize(),
+                onRelease = { engine.detach(it) }
+            )
+            AndroidView(
+                factory = { DanmakuOverlayView(it).apply { setComments(comments) } },
+                update = {
+                    it.setComments(comments)
+                    it.updatePlayback(playback.positionMs, playback.isPlaying, danmakuEnabled, playback.speed)
+                },
+                modifier = Modifier.fillMaxSize()
+            )
+            if (playback.status == "loading" || playback.status == "buffering") {
+                Text(playback.message.ifBlank { "正在加载视频…" }, color = Color.White, fontSize = 14.sp)
+            } else if (!playback.isPlaying && playback.status != "failed") {
+                TextButton(onClick = { engine.pauseOrResume() }) {
+                    Text("▶ 继续播放", color = Color.White, fontSize = 16.sp)
+                }
+            }
+        }
+        Column(
+            Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 14.dp)
+        ) {
+            Text(card.title, color = Color.White, fontSize = 20.sp, lineHeight = 26.sp, fontWeight = FontWeight.Bold)
+            Text(
+                playback.episodeTitle.ifBlank { "第" + (playback.episodeIndex + 1) + "集" } +
+                    if (playback.durationMs > 0L) "  ·  " + formatTime(playback.durationMs) else "",
+                color = Color(0xFFB9C4D6),
+                fontSize = 14.sp,
+                modifier = Modifier.padding(top = 4.dp)
+            )
+            Spacer(Modifier.height(14.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(formatTime(playback.positionMs), color = Color.White, fontSize = 13.sp)
+                var seekFraction by remember(playback.episodeId) { mutableFloatStateOf(0f) }
+                var dragging by remember(playback.episodeId) { mutableStateOf(false) }
+                Slider(
+                    value = if (dragging) seekFraction else if (playback.durationMs > 0L)
+                        (playback.positionMs.toFloat() / playback.durationMs).coerceIn(0f, 1f) else 0f,
+                    onValueChange = { seekFraction = it; dragging = true },
+                    onValueChangeFinished = {
+                        engine.seekTo((playback.durationMs * seekFraction).toLong())
+                        dragging = false
+                    },
+                    enabled = playback.durationMs > 0L,
+                    modifier = Modifier.weight(1f).padding(horizontal = 8.dp)
+                )
+                Text(formatTime(playback.durationMs), color = Color.White, fontSize = 13.sp)
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedButton(onClick = { engine.previousEpisode() }, modifier = Modifier.weight(1f)) { Text("上一集") }
+                Button(onClick = { engine.pauseOrResume() }, modifier = Modifier.weight(1.2f)) {
+                    Text(if (playback.isPlaying) "暂停" else "播放")
+                }
+                OutlinedButton(onClick = { engine.nextEpisode() }, modifier = Modifier.weight(1f)) { Text("下一集") }
+            }
+            Spacer(Modifier.height(10.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = onShowEpisodes, modifier = Modifier.weight(1f)) { Text("选集") }
+                OutlinedButton(
+                    onClick = onShowQuality,
+                    enabled = playback.availableVariants.isNotEmpty(),
+                    modifier = Modifier.weight(1f)
+                ) { Text(playback.variantTitle.ifBlank { "清晰度" }) }
+                OutlinedButton(onClick = onShowSpeed, modifier = Modifier.weight(1f)) {
+                    Text(String.format(Locale.US, "%.1fx", playback.speed))
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(onClick = onToggleAutoPlay, modifier = Modifier.weight(1f)) {
+                    Text(if (playback.autoPlayNext) "连播：开" else "连播：关", color = Color.White, fontSize = 14.sp)
+                }
+                TextButton(onClick = onToggleDanmaku, modifier = Modifier.weight(1f)) {
+                    Text(if (danmakuEnabled) "弹幕：开" else "弹幕：关", color = Color.White, fontSize = 14.sp)
+                }
+            }
+            if (playback.status == "failed" || playback.message.isNotBlank()) {
+                Text(
+                    playback.message,
+                    color = if (playback.status == "failed") Color(0xFFFFA8A8) else Color(0xFFB9C4D6),
+                    fontSize = 13.sp,
+                    modifier = Modifier.padding(top = 8.dp)
+                )
+                if (playback.status == "failed") {
+                    TextButton(onClick = onRetry) { Text("重试", color = Color.White) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun SearchPage(
     repository: CoreCatalogRepository,
     library: LocalLibraryStore,
