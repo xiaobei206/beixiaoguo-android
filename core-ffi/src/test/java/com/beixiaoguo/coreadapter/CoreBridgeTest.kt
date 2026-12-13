@@ -75,5 +75,10 @@ class CoreBridgeTest {
         assertFalse(safe.contains("secret-signature"))
         assertFalse(safe.contains("opaque"))
         assertTrue(safe.contains("[REDACTED]"))
+        val location = DiagnosticPayloadSummary.sanitizeText(
+            "Location: https://cdn.example/next.mp4?quality=720p&x-signature=private-value"
+        )
+        assertTrue(location.contains("quality=720p"))
+        assertFalse(location.contains("private-value"))
     }
 }

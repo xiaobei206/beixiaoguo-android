@@ -362,7 +362,8 @@ class AndroidHttpHostCallbacks(private val diagnosticSink: ((String) -> Unit)? =
             .joinToString("") { "%02x".format(it.toInt() and 0xff) }
 
     private fun redactHeaderValue(name: String, value: String): String =
-        if (DiagnosticPayloadSummary.isSensitiveKey(name)) "[REDACTED]" else value
+        if (DiagnosticPayloadSummary.isSensitiveKey(name)) "[REDACTED]"
+        else DiagnosticPayloadSummary.sanitizeText(value)
 
     private fun formatJsonForLog(raw: String): String = DiagnosticPayloadSummary.summarizeJson(raw)
 

@@ -38,7 +38,8 @@ import com.beixiaoguo.coreadapter.DiagnosticPayloadSummary
 object PlaybackDiagnostics {
     private const val SEGMENT_LIMIT_BYTES = 2L * 1024L * 1024L
     private const val MAX_SEGMENTS = 12
-    private const val MAX_EVENT_CHARS = 16 * 1024
+    // Leave room for timestamp, sequence, thread and separator fields in each event record.
+    private const val MAX_EVENT_CHARS = 15 * 1024
     private const val MEMORY_ROWS = 200
     private const val MEMORY_ROW_MAX_CHARS = 4_096
     private const val MEMORY_TOTAL_MAX_CHARS = 262_144
@@ -136,8 +137,8 @@ object PlaybackDiagnostics {
     }
 
     /**
-     * Redacts credential-shaped fields inside prefixed Core JSON/log records while
-     * preserving signed media URL parameters such as x-signature and x-expires.
+     * Redacts credential-shaped fields and signed URL values while keeping useful
+     * non-secret fields such as media quality and numeric expiry timestamps.
      */
     internal fun sanitizeDiagnosticMessage(message: String): String {
         val jsonSecret = Regex(
@@ -162,15 +163,12 @@ object PlaybackDiagnostics {
         }
     }
 
-    /** Redacts credential-shaped JSON fields but intentionally keeps media URLs/query strings. */
+    /** Emits bounded, redacted JSON summaries; never writes raw large payloads. */
     fun formatJsonForLog(raw: String): String = DiagnosticPayloadSummary.summarizeJson(raw)
 
-    fun redactHeaderValue(name: String, value: String): String {
-        val key = name.lowercase(Locale.ROOT).replace("-", "").replace("_", "")
-        return if (key.contains("authorization") || key.contains("cookie") ||
-            key.contains("token") || key.contains("secret") || key.contains("signature") ||
-            key == "xssstub" || key.contains("apikey")) "[REDACTED]" else value
-    }
+    fun redactHeaderValue(name: String, value: String): String =
+        if (DiagnosticPayloadSummary.isSensitiveKey(name)) "[REDACTED]"
+        else DiagnosticPayloadSummary.sanitizeText(value)
 
     private fun redactValue(value: Any?, key: String): Any? {
         if (isSensitiveKey(key)) return "[REDACTED]"
