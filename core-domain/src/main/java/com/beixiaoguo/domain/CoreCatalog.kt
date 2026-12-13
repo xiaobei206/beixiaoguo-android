@@ -947,14 +947,19 @@ class CoreCatalogRepository(
                     .getOrNull()
                 val page = if (filteredPage == null || filteredPage.items.isEmpty()) {
                     diagnostic("CATALOG_SEARCH_FILTERED_EMPTY; trying unfiltered Core search")
-                    runCatching {
+                    val fallbackPage = runCatching {
                         val fallbackRaw = core.searchCatalog(q, cursor, pageSize)
                         diagnostic("CATALOG_SEARCH_UNFILTERED_RAW " + DiagnosticPayloadSummary.summarizeJson(fallbackRaw))
                         CatalogSearchPayloadParser.parsePage(fallbackRaw)
                     }.onFailure {
                         diagnosticError("CATALOG_SEARCH_UNFILTERED_FALLBACK_FAILED", it)
-                    }.getOrNull()?.takeIf { it.items.isNotEmpty() } ?: filteredPage
-                        ?: throw IllegalStateException("Both filtered and unfiltered Core search responses were unrecognized")
+                    }.getOrNull()
+                    when {
+                        fallbackPage != null &&
+                            (filteredPage == null || fallbackPage.items.isNotEmpty() || fallbackPage.hasMore) -> fallbackPage
+                        filteredPage != null -> filteredPage
+                        else -> throw IllegalStateException("Both filtered and unfiltered Core search responses were unrecognized")
+                    }
                 } else {
                     filteredPage
                 }
