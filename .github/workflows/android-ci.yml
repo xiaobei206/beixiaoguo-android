@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: beixiaoguo-android-ci
+  group: beixiaoguo-android-ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: false
 
 jobs:
