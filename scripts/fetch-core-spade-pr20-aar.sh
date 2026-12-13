@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CORE_REPO="https://github.com/xiaobei206/beixiaoguo-core-rust.git"
 CORE_REF="fix/spade-openhongguo-parity-diagnostics-20261213"
-CORE_SHA="e346d7d6e9e53b6bf5c79e0a909b2a76f33b96d8"
+CORE_SHA="23acc11c34fe3859392fe355bb26d2f761dc6240"
 NDK_VERSION="27.2.12479018"
 AAR_NAME="beixiaoguo-core-android.aar"
 
