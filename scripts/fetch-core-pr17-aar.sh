@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CORE_REPO="https://github.com/xiaobei206/beixiaoguo-core-rust.git"
 CORE_REF="main"
-CORE_SHA="8a15050093018fe0a9beb553a15139e4e9ed5dd2"
+CORE_SHA="2af41f6a5666f062e2750961e6e69238b3b0e4b7"
 NDK_VERSION="27.2.12479018"
 AAR_NAME="beixiaoguo-core-android.aar"
 
