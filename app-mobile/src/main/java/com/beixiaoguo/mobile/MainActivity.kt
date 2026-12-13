@@ -5,6 +5,8 @@ import android.view.TextureView
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -78,6 +80,7 @@ import com.beixiaoguo.domain.DanmakuComment
 import com.beixiaoguo.domain.FollowUpNotice
 import com.beixiaoguo.domain.Episode
 import com.beixiaoguo.domain.LocalLibraryStore
+import com.beixiaoguo.domain.LocalLibraryBackupIO
 import com.beixiaoguo.domain.RankGroup
 import com.beixiaoguo.domain.RankedWork
 import com.beixiaoguo.domain.ReleaseEntry
@@ -135,7 +138,7 @@ private fun MobileRoot(lifecycleOwner: LifecycleOwner) {
     var feedLoadingMore by remember { mutableStateOf(false) }
     var loadError by remember { mutableStateOf("") }
     var danmakuComments by remember { mutableStateOf<List<DanmakuComment>>(emptyList()) }
-    var danmakuEnabled by rememberSaveable { mutableStateOf(true) }
+    var danmakuEnabled by rememberSaveable { mutableStateOf(library.booleanSetting("danmaku_enabled", true)) }
     var followUpNotices by remember { mutableStateOf<List<FollowUpNotice>>(emptyList()) }
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var activeDetail by remember { mutableStateOf<WorkDetail?>(null) }
@@ -474,7 +477,10 @@ private fun MobileRoot(lifecycleOwner: LifecycleOwner) {
                         TextButton(onClick = { engine.setAutoPlayNext(!playback.autoPlayNext) }) {
                             Text(if (playback.autoPlayNext) "连播✓" else "连播×", color = Color.White)
                         }
-                        TextButton(onClick = { danmakuEnabled = !danmakuEnabled }) {
+                        TextButton(onClick = {
+                            danmakuEnabled = !danmakuEnabled
+                            library.setBooleanSetting("danmaku_enabled", danmakuEnabled)
+                        }) {
                             Text(if (danmakuEnabled) "弹幕✓" else "弹幕×", color = Color.White)
                         }
                     }
@@ -1052,7 +1058,7 @@ private fun SavedPage(
             }
         }
         if (section == 3) {
-            SettingsPage(engine = engine, onLicense = onLicense)
+            SettingsPage(engine = engine, library = library, onRefresh = onRefresh, onLicense = onLicense)
         } else if (rows.isEmpty()) {
             Text("这里还没有内容", color = MaterialTheme.colorScheme.onSurfaceVariant)
         } else {
@@ -1090,17 +1096,77 @@ private fun WorkRow(
 }
 
 @Composable
-private fun SettingsPage(engine: CorePlaybackEngine, onLicense: () -> Unit) {
+private fun SettingsPage(
+    engine: CorePlaybackEngine,
+    library: LocalLibraryStore,
+    onRefresh: () -> Unit,
+    onLicense: () -> Unit
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var decoderReport by remember { mutableStateOf("") }
     var exportBusy by remember { mutableStateOf(false) }
     var exportStatus by remember { mutableStateOf("") }
+    var backupBusy by remember { mutableStateOf(false) }
+    var backupStatus by remember { mutableStateOf("") }
+
+    val backupExportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) {
+            backupBusy = true
+            backupStatus = "正在导出本地片单与进度…"
+            scope.launch {
+                val result = runCatching { LocalLibraryBackupIO.exportToUri(context, uri, library) }
+                backupBusy = false
+                backupStatus = result.fold(
+                    { "备份已保存。JSON 包含收藏、追更、历史、搜索历史和播放进度。" },
+                    { "备份失败：" + (it.message ?: it.javaClass.simpleName) }
+                )
+            }
+        }
+    }
+    val backupImportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            backupBusy = true
+            backupStatus = "正在验证并合并备份…"
+            scope.launch {
+                val result = runCatching { LocalLibraryBackupIO.importFromUri(context, uri, library) }
+                backupBusy = false
+                result.onSuccess { summary ->
+                    backupStatus = "导入完成（合并模式，不会清除现有数据）：新增收藏 ${summary.favoritesAdded}、追更 ${summary.followUpsAdded}、历史 ${summary.historyAdded}、搜索词 ${summary.searchTermsAdded}；更新进度 ${summary.progressUpdated} 条。"
+                    onRefresh()
+                }.onFailure {
+                    backupStatus = "导入失败，现有数据未更改：" + (it.message ?: it.javaClass.simpleName)
+                }
+            }
+        }
+    }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         Text("我的 · 诊断", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(8.dp))
         Text("Core: beixiaoguo-core-rust v1.0.0 · ABI 1")
         Text("新贝小果采用 Rust Core 单一运行时，媒体播放由 Media3 负责解码与渲染。")
+        Spacer(Modifier.height(12.dp))
+        Text("本地数据备份", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+        Text("可在设备之间迁移收藏、追更、观看历史、搜索历史和续播进度。导入采用合并模式，不会主动删除设备现有数据。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            OutlinedButton(
+                enabled = !backupBusy,
+                onClick = { backupExportLauncher.launch("beixiaoguo-library-${System.currentTimeMillis()}.json") },
+                modifier = Modifier.weight(1f)
+            ) { Text(if (backupBusy) "处理中…" else "导出备份") }
+            Button(
+                enabled = !backupBusy,
+                onClick = { backupImportLauncher.launch(arrayOf("application/json", "text/plain", "application/octet-stream")) },
+                modifier = Modifier.weight(1f)
+            ) { Text("导入备份") }
+        }
+        if (backupStatus.isNotBlank()) {
+            Text(backupStatus, color = if (backupStatus.startsWith("备份失败") || backupStatus.startsWith("导入失败")) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall)
+        }
         Spacer(Modifier.height(12.dp))
         Button(onClick = { decoderReport = DecoderCapabilities.report() }, modifier = Modifier.fillMaxWidth()) {
             Text("检测本机视频解码器")
