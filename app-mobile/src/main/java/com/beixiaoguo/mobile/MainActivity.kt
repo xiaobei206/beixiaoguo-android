@@ -710,6 +710,7 @@ private fun SearchPage(
         } catch (error: Throwable) {
             if (generation == searchGeneration) {
                 message = "搜索失败：" + (error.message ?: error.javaClass.simpleName)
+                history = library.searchHistory()
             }
         } finally {
             if (generation == searchGeneration) {
