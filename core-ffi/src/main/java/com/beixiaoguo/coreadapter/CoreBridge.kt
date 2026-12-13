@@ -360,15 +360,15 @@ class AndroidHttpHostCallbacks(private val diagnosticSink: ((String) -> Unit)? =
                 }
             }
             val contentType = connection.contentType.orEmpty()
-            val mediaInfo = mediaRequestInfo
-            if (mediaInfo != null) {
+            val responseMediaInfo = mediaRequestInfo
+            if (responseMediaInfo != null) {
                 val cacheStatus = listOf("X-Bdcdn-Cache-Status", "X-Response-Cache", "X-Cache")
                     .mapNotNull { name -> connection.getHeaderField(name)?.takeIf { it.isNotBlank() } }
                     .firstOrNull().orEmpty()
                 diagnosticSink?.invoke("MEDIA_HTTP_RESPONSE status=" + status +
                     "; elapsedMs=" + (android.os.SystemClock.elapsedRealtime() - startedAt) +
-                    "; host=" + mediaInfo.host + "; pathSha256=" + mediaInfo.pathSha256 +
-                    "; rangeRequest=" + mediaInfo.range.orEmpty().ifBlank { "none" } +
+                    "; host=" + responseMediaInfo.host + "; pathSha256=" + responseMediaInfo.pathSha256 +
+                    "; rangeRequest=" + responseMediaInfo.range.orEmpty().ifBlank { "none" } +
                     "; contentType=" + contentType.take(100) +
                     "; contentLength=" + connection.getHeaderField("Content-Length").orEmpty().take(32) +
                     "; contentRange=" + connection.getHeaderField("Content-Range").orEmpty().take(128) +
