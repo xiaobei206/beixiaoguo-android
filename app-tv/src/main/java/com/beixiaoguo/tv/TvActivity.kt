@@ -5,6 +5,8 @@ import android.os.SystemClock
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -80,6 +82,7 @@ import com.beixiaoguo.domain.CoreCatalogRepository
 import com.beixiaoguo.domain.DanmakuComment
 import com.beixiaoguo.domain.FollowUpNotice
 import com.beixiaoguo.domain.LocalLibraryStore
+import com.beixiaoguo.domain.LocalLibraryBackupIO
 import com.beixiaoguo.domain.RankedWork
 import com.beixiaoguo.domain.ReleaseEntry
 import com.beixiaoguo.domain.RankGroup
@@ -118,7 +121,7 @@ private fun TvRoot(lifecycleOwner: LifecycleOwner) {
     var releaseEntries by remember { mutableStateOf<List<ReleaseEntry>>(emptyList()) }
     var error by remember { mutableStateOf("") }
     var danmakuComments by remember { mutableStateOf<List<DanmakuComment>>(emptyList()) }
-    var danmakuEnabled by rememberSaveable { mutableStateOf(true) }
+    var danmakuEnabled by rememberSaveable { mutableStateOf(library.booleanSetting("danmaku_enabled", true)) }
     var followUpNotices by remember { mutableStateOf<List<FollowUpNotice>>(emptyList()) }
     var selectedDetail by remember { mutableStateOf<WorkDetail?>(null) }
     val playerFocusRequester = remember { FocusRequester() }
@@ -146,6 +149,43 @@ private fun TvRoot(lifecycleOwner: LifecycleOwner) {
     var searchSuggestions by remember { mutableStateOf<List<String>>(emptyList()) }
     var searchGeneration by remember { mutableIntStateOf(0) }
     var revision by remember { mutableIntStateOf(0) }
+    var backupBusy by remember { mutableStateOf(false) }
+    var backupStatus by remember { mutableStateOf("") }
+
+    val backupExportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) {
+            backupBusy = true
+            backupStatus = "正在导出本地片单与进度…"
+            scope.launch {
+                val result = runCatching { LocalLibraryBackupIO.exportToUri(context, uri, library) }
+                backupBusy = false
+                backupStatus = result.fold(
+                    { "备份已保存。" },
+                    { "备份失败：" + (it.message ?: it.javaClass.simpleName) }
+                )
+            }
+        }
+    }
+    val backupImportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            backupBusy = true
+            backupStatus = "正在验证并合并备份…"
+            scope.launch {
+                val result = runCatching { LocalLibraryBackupIO.importFromUri(context, uri, library) }
+                backupBusy = false
+                result.onSuccess { summary ->
+                    backupStatus = "合并完成：收藏 +${summary.favoritesAdded}、追更 +${summary.followUpsAdded}、历史 +${summary.historyAdded}、搜索词 +${summary.searchTermsAdded}、进度更新 ${summary.progressUpdated} 条。"
+                    revision++
+                }.onFailure {
+                    backupStatus = "导入失败，现有数据未更改：" + (it.message ?: it.javaClass.simpleName)
+                }
+            }
+        }
+    }
 
     fun touchControls() {
         showPlayerControls = true
@@ -470,7 +510,11 @@ private fun TvRoot(lifecycleOwner: LifecycleOwner) {
                                 }
                             }
                             item {
-                                OutlinedButton(onClick = { touchControls(); danmakuEnabled = !danmakuEnabled }) {
+                                OutlinedButton(onClick = {
+                                    touchControls()
+                                    danmakuEnabled = !danmakuEnabled
+                                    library.setBooleanSetting("danmaku_enabled", danmakuEnabled)
+                                }) {
                                     Text(if (danmakuEnabled) "弹幕：开" else "弹幕：关")
                                 }
                             }
@@ -582,6 +626,20 @@ private fun TvRoot(lifecycleOwner: LifecycleOwner) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("收藏 / 追更 / 继续观看", style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
                     OutlinedButton(onClick = { showSaved = false }) { Text("返回") }
+                }
+                Text("本地数据备份", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 16.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.padding(top = 8.dp)) {
+                    OutlinedButton(
+                        enabled = !backupBusy,
+                        onClick = { backupExportLauncher.launch("beixiaoguo-library-${System.currentTimeMillis()}.json") }
+                    ) { Text(if (backupBusy) "处理中…" else "导出备份") }
+                    OutlinedButton(
+                        enabled = !backupBusy,
+                        onClick = { backupImportLauncher.launch(arrayOf("application/json", "text/plain", "application/octet-stream")) }
+                    ) { Text("导入备份") }
+                }
+                if (backupStatus.isNotBlank()) {
+                    Text(backupStatus, color = if (backupStatus.startsWith("备份失败") || backupStatus.startsWith("导入失败")) Color(0xFFFFB4AB) else MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(16.dp), modifier = Modifier.padding(top = 20.dp)) {
                     items((library.favorites() + library.followUps() + library.history()).distinctBy { it.hardKey }, key = { it.hardKey }) { card ->
