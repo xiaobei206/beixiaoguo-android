@@ -23,12 +23,12 @@ import java.util.Locale
 object DiagnosticPayloadSummary {
     private const val MAX_JSON_CHARS = 12_000
     private val querySecrets = Regex(
-        """(?i)([?&](?:access_token|refresh_token|token|sign|sig|signature|x-signature|x-oss-signature|x-tos-signature|n80[_-]?tk|klink[_-]?egdi|x-argus|x-ladon|x-gorgon|x-khronos|x-ss-stub|x-bogus|authorization|cookie|password|passwd|secret|api[_-]?key|gear[_-]?des[_-]?key|spade_a|kid|device[_-]?id|install[_-]?id|device[_-]?id[_-]?str|install[_-]?id[_-]?str|iid|session[_-]?id|request[_-]?id|request[_-]?ip|passport|auth)=)[^&#\s,;\x22'<>}\]]+"""
+        """(?i)([?&](?:access_token|refresh_token|token|sign|sig|signature|x-signature|x-oss-signature|x-tos-signature|n80[_-]?tk|klink[_-]?egdi|x-argus|x-ladon|x-gorgon|x-khronos|x-ss-stub|x-bogus|authorization|cookie|password|passwd|secret|api[_-]?key|gear[_-]?des[_-]?key|spade_a|kid|device[_-]?id|install[_-]?id|device[_-]?id[_-]?str|install[_-]?id[_-]?str|iid|session[_-]?id|request[_-]?id|request[_-]?ip|passport|auth)=)(?!\[REDACTED\])[^&#\s,;\x22'<>}\]]+"""
     )
     private val headerSecrets = Regex(
         """(?im)(^|[;\n]\s*)(authorization|proxy-authorization|cookie|set-cookie|x-bxg-capability|x-argus|x-ladon|x-gorgon|x-khronos|x-ss-stub|x-helios|x-medusa|x-request-ip|x-response-cinfo)\s*:\s*([^\r\n;]+)"""
     )
-    private val urls = Regex("""https?://[^\s"'<>]+""")
+    private val urls = Regex("""https?://[^\s;"'<>]+""")
     private val sensitiveKeys = setOf(
         "authorization", "proxyauthorization", "cookie", "setcookie", "token", "accesstoken",
         "refreshtoken", "sign", "sig", "signature", "xsignature", "xosssignature", "xtossignature",
