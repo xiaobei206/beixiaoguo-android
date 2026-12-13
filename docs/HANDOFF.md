@@ -103,3 +103,13 @@
 导出失败 `Player is accessed on the wrong thread` 的根因是 UI 导出回调先切到 `Dispatchers.IO`，然后才求值 `engine.diagnosticsSnapshot()`；该函数访问 Media3 Player 与 TrackGroup，必须运行在应用主线程。
 
 现在先用 `Dispatchers.Main.immediate` 捕获快照字符串，再调用负责 IO 文件写入的 `PlaybackDiagnostics.exportToDownloads`。`CorePlaybackEngine.diagnosticsSnapshot()` 有 `@MainThread` 标注，新增 dispatcher 边界单元测试。Mobile/TV 测试包版本升级到 0.1.3 / versionCode 4。真机导出仍需用本次 APK 实测。
+
+
+## 2026-12-13 Build 9 — Openhongguo Spade parity diagnostics (active candidate)
+
+- Android test branch: `fix/spade-openhongguo-build9-20261213`; app version `0.1.8`, versionCode `9` for both mobile and TV.
+- Core validation PR: [#20](https://github.com/xiaobei206/beixiaoguo-core-rust/pull/20), exact source SHA `e346d7d6e9e53b6bf5c79e0a909b2a76f33b96d8`, source branch `fix/spade-openhongguo-parity-diagnostics-20261213`. The Android CI fetches this immutable SHA and embeds it in `CORE_BUILD_PROVENANCE.txt`.
+- The Core patch adds the live Spade regression vector from `xiaobei206/openhongguo/internal/drm/spade_test.go`, aligns Base64 behavior with that SDK, and logs only failure-stage codes and encoded/derived character counts. It never logs wrapped Spade material or derived key contents.
+- Build 9 also makes diagnostic redaction idempotent: placeholders no longer acquire extra closing brackets, and URL sanitization preserves semicolon-separated fields such as `timeoutMs=15000`.
+- Build 8's fail-closed behavior remains in place. Build 9 is not considered playback-fixed until an authorized stream yields `cenc_proxy_decryption_armed=true`, `cenc_registered_url_count > 0`, and the player renders its first frame.
+- Official Android Release remains pinned to Core `v1.0.0`; this is a debug-only test APK. Do not infer real-device success from CI.
