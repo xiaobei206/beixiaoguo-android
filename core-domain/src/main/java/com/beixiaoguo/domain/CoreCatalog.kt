@@ -372,6 +372,187 @@ class LocalLibraryStore(context: Context) {
     }
 }
 
+/**
+ * Strict, bounded adapters for the stable JSON returned by the Core catalog APIs.
+ * Do not turn an unrecognized non-empty response into a successful empty search.
+ */
+internal object CatalogSearchPayloadParser {
+    private val collectionKeys = listOf("items", "list", "series", "feed", "cards", "works", "results", "videos")
+    private val termKeys = listOf(
+        "suggestions", "items", "words", "query_result", "query_result_v2", "suggest_result",
+        "data_v1", "guesses"
+    )
+
+    fun parsePage(raw: String): CatalogPage {
+        val root = parseRoot(raw)
+        val containers = containers(root)
+        throwIfFailure(containers)
+
+        var selected: Pair<JSONObject, JSONArray>? = null
+        for (container in containers) {
+            for (key in collectionKeys) {
+                val rows = container.optJSONArray(key) ?: continue
+                selected = container to rows
+                break
+            }
+            if (selected != null) break
+        }
+        val chosen = selected ?: throw IllegalStateException("Search response did not contain a recognized result list")
+        val cards = (0 until chosen.second.length()).mapNotNull { index ->
+            val item = chosen.second.optJSONObject(index) ?: return@mapNotNull null
+            val id = firstText(item, "id", "series_id", "seriesId", "series_id_str", "book_id", "bookId", "short_id", "vid", "item_id", "itemId")
+            val title = firstText(item, "title", "series_title", "name", "seriesName", "book_name", "bookName", "video_title")
+            if (id.isBlank() || title.isBlank()) return@mapNotNull null
+            WorkCard(
+                id = id,
+                title = title,
+                description = firstText(item, "description", "intro", "series_intro", "synopsis"),
+                coverUrl = firstText(item, "cover_url", "cover_uri", "cover", "coverUrl", "image_url", "thumb", "thumb_url"),
+                episodeCount = firstInt(item, "episode_count", "episodeCount", "episode_cnt", "episodes_count", "total_episodes"),
+                sourceId = "beixiaoguo-core",
+                rawJson = item.toString()
+            )
+        }.distinctBy { it.hardKey }
+
+        if (chosen.second.length() > 0 && cards.isEmpty()) {
+            throw IllegalStateException("Search result rows were present but none had a usable series ID and title")
+        }
+
+        val metadata = listOf(chosen.first) + containers.filterNot { it === chosen.first }
+        val cursor = firstText(metadata, "cursor", "next_cursor", "nextCursor", "next_offset", "nextOffset", "next")
+        val hasMore = firstBoolean(metadata, "has_more", "hasMore") ?: cursor.isNotBlank()
+        if (hasMore && cursor.isBlank()) {
+            throw IllegalStateException("Search response says more results exist but provides no continuation cursor")
+        }
+        return CatalogPage(cards, if (hasMore) cursor else "", hasMore)
+    }
+
+    fun parseTerms(raw: String, preferred: String? = null): List<String> {
+        val root = parseRoot(raw)
+        val containers = containers(root)
+        val result = mutableListOf<String>()
+
+        fun add(value: String) {
+            val term = value.trim()
+            if (term.isNotEmpty() && term.length <= 256 && term.none { it == '\n' || it == '\r' } &&
+                result.none { it.equals(term, ignoreCase = true) }) {
+                result += term
+            }
+        }
+
+        fun addRows(rows: JSONArray, topicMode: Boolean = false) {
+            for (i in 0 until rows.length()) {
+                when (val item = rows.opt(i)) {
+                    is String -> add(item)
+                    is JSONObject -> {
+                        val term = if (topicMode) {
+                            firstText(item, "query", "keyword", "text", "title", "name", "word")
+                        } else {
+                            firstText(item, "text", "title", "name", "word", "keyword", "query", "series_title", "search_word")
+                        }
+                        add(term)
+                    }
+                }
+                if (result.size >= 48) return
+            }
+        }
+
+        val orderedKeys = (listOfNotNull(preferred) + termKeys).distinct()
+        for (container in containers) {
+            for (key in orderedKeys) {
+                container.optJSONArray(key)?.let { addRows(it) }
+                if (result.size >= 48) break
+            }
+            val boards = container.optJSONArray("boards")
+                ?: container.optJSONArray("hot_search_boards")
+                ?: container.optJSONArray("board_list")
+            if (boards != null) {
+                for (index in 0 until boards.length()) {
+                    val board = boards.optJSONObject(index) ?: continue
+                    board.optJSONArray("items")?.let { addRows(it) }
+                    board.optJSONArray("topics")?.let { addRows(it, topicMode = true) }
+                    board.optJSONArray("video_topic")?.let { addRows(it, topicMode = true) }
+                    if (result.size >= 48) break
+                }
+            }
+            if (result.size >= 48) break
+        }
+        return result.take(30)
+    }
+
+    private fun parseRoot(raw: String): JSONObject {
+        val value = raw.trim()
+        if (value.isEmpty()) throw IllegalStateException("Search API returned an empty response")
+        return try {
+            if (value.startsWith("[")) JSONObject().put("items", JSONArray(value)) else JSONObject(value)
+        } catch (_: Exception) {
+            throw IllegalStateException("Search API returned invalid JSON")
+        }
+    }
+
+    private fun containers(root: JSONObject): List<JSONObject> {
+        val result = mutableListOf<JSONObject>()
+        fun add(value: JSONObject?) {
+            if (value != null && result.none { it === value }) result += value
+        }
+        val data = root.optJSONObject("data")
+        add(data?.optJSONObject("data"))
+        add(data?.optJSONObject("result"))
+        add(data)
+        add(root.optJSONObject("result")?.optJSONObject("data"))
+        add(root.optJSONObject("result"))
+        add(root.optJSONObject("payload"))
+        add(root)
+        var index = 0
+        val nestedKeys = listOf("data", "result", "payload", "search_result", "searchResult", "hot_search", "hotSearch")
+        while (index < result.size && index < 32) {
+            val container = result[index++]
+            nestedKeys.forEach { key -> add(container.optJSONObject(key)) }
+        }
+        return result
+    }
+
+    private fun throwIfFailure(containers: List<JSONObject>) {
+        for (container in containers) {
+            if ((container.has("success") && !container.optBoolean("success", true)) ||
+                (container.has("ok") && !container.optBoolean("ok", true))) {
+                val error = container.optJSONObject("error")
+                val code = error?.let { firstText(it, "code", "kind", "type") }.orEmpty()
+                val message = error?.let { firstText(it, "message", "detail", "reason") }.orEmpty()
+                    .ifBlank { firstText(container, "message", "error_code", "code") }
+                throw IllegalStateException("Core search failed" + if (message.isBlank() && code.isBlank()) "" else ": " + listOf(code, message).filter { it.isNotBlank() }.joinToString(":").take(120))
+            }
+        }
+    }
+
+    private fun firstText(rows: List<JSONObject>, vararg keys: String): String {
+        for (row in rows) for (key in keys) {
+            val value = row.opt(key)
+            if (value is String && value.isNotBlank()) return value.trim()
+            if (value is Number) return value.toString()
+        }
+        return ""
+    }
+
+    private fun firstText(row: JSONObject, vararg keys: String): String = firstText(listOf(row), *keys)
+
+    private fun firstInt(row: JSONObject, vararg keys: String): Int {
+        for (key in keys) {
+            val value = row.opt(key)
+            if (value is Number) return value.toInt().coerceAtLeast(0)
+            if (value is String) value.toIntOrNull()?.let { return it.coerceAtLeast(0) }
+        }
+        return 0
+    }
+
+    private fun firstBoolean(rows: List<JSONObject>, vararg keys: String): Boolean? {
+        for (row in rows) for (key in keys) {
+            if (row.has(key) && !row.isNull(key)) return row.optBoolean(key, false)
+        }
+        return null
+    }
+}
+
 /** Calls Rust catalog/search/feed services; no parallel Go implementation is embedded. */
 class CoreCatalogRepository(
     private val core: BeixiaoguoClient,
@@ -426,15 +607,45 @@ class CoreCatalogRepository(
         }
     }
 
-    suspend fun search(query: String): List<WorkCard> = withContext(Dispatchers.IO) {
-        ensureReady()
-        val q = query.trim()
-        if (q.isEmpty()) return@withContext emptyList()
-        library.recordSearch(q)
-        val raw = core.searchCatalog(q, "", 30)
-        diagnostic("CATALOG_SEARCH queryChars=" + q.length + "; " + DiagnosticPayloadSummary.summarizeJson(raw))
-        parseCards(raw)
-    }
+    suspend fun search(query: String): List<WorkCard> = searchPage(query, "", 30).items
+
+    suspend fun searchPage(query: String, cursor: String = "", pageSize: Int = 30): CatalogPage =
+        withContext(Dispatchers.IO) {
+            val q = query.trim()
+            if (q.isEmpty()) return@withContext CatalogPage(emptyList(), "", false)
+            require(q.length <= 256) { "Search text is too long" }
+            require(pageSize in 1..50) { "Search page size must be between 1 and 50" }
+            require(cursor.length <= 1024) { "Search cursor is too long" }
+
+            val started = android.os.SystemClock.elapsedRealtime()
+            try {
+                ensureReady()
+                library.recordSearch(q)
+                // Request the Core's short-play result tab explicitly. The convenience
+                // SearchCatalog call does not expose Filters, which made this UI depend
+                // on the upstream default tab selection.
+                val options = JSONObject()
+                    .put("Query", q)
+                    .put("Cursor", cursor)
+                    .put("PageSize", pageSize)
+                    .put("Filters", JSONArray().put("content_type_short_play"))
+                diagnostic("CATALOG_SEARCH_START queryChars=" + q.length +
+                    "; cursorLength=" + cursor.length + "; pageSize=" + pageSize +
+                    "; filter=content_type_short_play")
+                val raw = core.searchCatalogWithOptions(options.toString())
+                diagnostic("CATALOG_SEARCH_RAW " + DiagnosticPayloadSummary.summarizeJson(raw))
+                CatalogSearchPayloadParser.parsePage(raw).also { page ->
+                    diagnostic("CATALOG_SEARCH_DONE elapsedMs=" +
+                        (android.os.SystemClock.elapsedRealtime() - started) +
+                        "; items=" + page.items.size + "; hasMore=" + page.hasMore +
+                        "; nextCursorLength=" + page.cursor.length)
+                }
+            } catch (error: Throwable) {
+                diagnosticError("CATALOG_SEARCH_FAILED queryChars=" + q.length +
+                    "; cursorLength=" + cursor.length, error)
+                throw error
+            }
+        }
 
     suspend fun detail(card: WorkCard): WorkDetail = detail(card.id, card)
 
@@ -463,18 +674,46 @@ class CoreCatalogRepository(
 
     suspend fun suggestions(prefix: String): List<String> = withContext(Dispatchers.IO) {
         if (prefix.isBlank()) return@withContext library.searchHistory().take(12)
-        val local = library.searchHistory().filter { it.contains(prefix, true) }
-        val remote = runCatching { parseStrings(core.searchSuggestions(prefix)) }.getOrDefault(emptyList())
-        val merged = runCatching {
+        val q = prefix.trim().take(128)
+        val local = library.searchHistory().filter { it.contains(q, true) }
+        var remote = emptyList<String>()
+        try {
+            ensureReady()
+            val raw = core.searchSuggestions(q)
+            remote = parseStrings(raw)
+            diagnostic("CATALOG_SUGGESTIONS_DONE prefixChars=" + q.length +
+                "; remote=" + remote.size + "; " + DiagnosticPayloadSummary.summarizeJson(raw))
+        } catch (error: Throwable) {
+            diagnosticError("CATALOG_SUGGESTIONS_FAILED prefixChars=" + q.length, error)
+        }
+
+        val merged = try {
+            ensureReady()
             val request = JSONObject().put("primary", JSONArray(remote.map { JSONObject().put("text", it) }))
                 .put("secondary", JSONArray(local.map { JSONObject().put("text", it) })).put("limit", 12)
-            parseStrings(core.mergeSearchSuggestions(request.toString()), "suggestions")
-        }.getOrDefault(remote + local)
+            val raw = core.mergeSearchSuggestions(request.toString())
+            val parsed = parseStrings(raw, "suggestions")
+            diagnostic("CATALOG_SUGGESTIONS_MERGED count=" + parsed.size)
+            parsed.ifEmpty { remote + local }
+        } catch (error: Throwable) {
+            diagnosticError("CATALOG_SUGGESTIONS_MERGE_FAILED prefixChars=" + q.length, error)
+            remote + local
+        }
         merged.distinctBy { it.trim().lowercase(Locale.ROOT) }.take(12)
     }
 
     suspend fun hotSearch(): List<String> = withContext(Dispatchers.IO) {
-        runCatching { parseStrings(core.hotSearch()) }.getOrDefault(emptyList())
+        try {
+            ensureReady()
+            val raw = core.hotSearch()
+            val terms = CatalogSearchPayloadParser.parseTerms(raw)
+            diagnostic("CATALOG_HOT_SEARCH_DONE terms=" + terms.size +
+                "; " + DiagnosticPayloadSummary.summarizeJson(raw))
+            terms
+        } catch (error: Throwable) {
+            diagnosticError("CATALOG_HOT_SEARCH_FAILED", error)
+            emptyList()
+        }
     }
 
     suspend fun newReleases(): List<WorkCard> = newReleasePage().items.filter { it.online }.map { it.card }
@@ -796,19 +1035,8 @@ class CoreCatalogRepository(
         for (row in rows) if (row.has(key)) return row.optBoolean(key, fallback)
         return fallback
     }
-    private fun parseStrings(raw: String, preferred: String? = null): List<String> {
-        val root = safeObject(raw)
-        val data = root.optJSONObject("data") ?: root
-        val array = preferred?.let { data.optJSONArray(it) } ?: data.optJSONArray("suggestions")
-            ?: data.optJSONArray("items") ?: data.optJSONArray("words") ?: root.optJSONArray("suggestions") ?: JSONArray()
-        return (0 until array.length()).mapNotNull { index ->
-            when (val value = array.opt(index)) {
-                is String -> value.takeIf(String::isNotBlank)
-                is JSONObject -> firstText(listOf(value), "text", "title", "word", "keyword").takeIf(String::isNotBlank)
-                else -> null
-            }
-        }
-    }
+    private fun parseStrings(raw: String, preferred: String? = null): List<String> =
+        CatalogSearchPayloadParser.parseTerms(raw, preferred)
 
     private fun safeObject(raw: String) = runCatching { JSONObject(raw) }.getOrDefault(JSONObject())
     private fun firstText(rows: List<JSONObject>, vararg keys: String): String {
