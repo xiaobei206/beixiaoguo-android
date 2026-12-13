@@ -969,14 +969,27 @@ private fun SearchPage(
             searchMoreError = ""
         }
         val generation = searchGeneration
-        val cursor = if (append) searchCursor else ""
+        var cursor = if (append) searchCursor else ""
         try {
-            // Render the first page immediately; append subsequent cursor pages when
-            // the grid approaches its end instead of blocking for an arbitrary 30 rows.
-            val page = repository.searchPage(q, cursor, 30)
-            val merged = ((if (append) results else emptyList()) + page.items).distinctBy { it.hardKey }
-            val nextCursor = page.cursor
-            val hasMore = page.hasMore && nextCursor.isNotBlank() && nextCursor != cursor
+            var merged = if (append) results else emptyList()
+            var nextCursor = cursor
+            var hasMore = false
+            var pagesFetched = 0
+            var pageItems = 0
+            // Show the first usable page immediately. If a provider returns an empty
+            // envelope with a continuation cursor, walk at most three more pages to
+            // find the actual result list instead of getting stuck on an empty screen.
+            while (pagesFetched < 4) {
+                val page = repository.searchPage(q, cursor, 30)
+                pageItems += page.items.size
+                merged = (merged + page.items).distinctBy { it.hardKey }
+                nextCursor = page.cursor
+                hasMore = page.hasMore && nextCursor.isNotBlank() && nextCursor != cursor
+                pagesFetched++
+                if (append || merged.isNotEmpty() || !hasMore || pagesFetched >= 4) break
+                cursor = nextCursor
+            }
+
             if (generation == searchGeneration) {
                 results = merged
                 searchCursor = nextCursor
@@ -984,13 +997,16 @@ private fun SearchPage(
                 searchMoreError = ""
                 message = when {
                     results.isNotEmpty() -> ""
-                    hasMore -> "正在继续获取搜索结果…"
+                    hasMore -> "当前分页暂时没有短剧，可继续请求下一页"
                     else -> "没有找到短剧，换个关键词，或点选下方热搜试试"
                 }
                 history = library.searchHistory()
-                PlaybackDiagnostics.record("UI_SEARCH_PAGE_RENDERED; queryChars=" + q.length +
-                    "; append=" + append + "; pageItems=" + page.items.size + "; totalItems=" + merged.size +
-                    "; hasMore=" + hasMore + "; cursorLength=" + nextCursor.length)
+                PlaybackDiagnostics.record(
+                    "UI_SEARCH_PAGE_RENDERED; queryChars=" + q.length +
+                        "; append=" + append + "; pagesFetched=" + pagesFetched +
+                        "; pageItems=" + pageItems + "; totalItems=" + merged.size +
+                        "; hasMore=" + hasMore + "; cursorLength=" + nextCursor.length
+                )
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -998,9 +1014,10 @@ private fun SearchPage(
             if (generation == searchGeneration) {
                 val detail = error.message ?: error.javaClass.simpleName
                 if (append && results.isNotEmpty()) searchMoreError = "加载更多失败：" + detail
-                else { message = "搜索失败：" + detail; results = emptyList() }
+                else { message = "搜索失败：" + detail; if (!append) results = emptyList() }
                 history = library.searchHistory()
-                PlaybackDiagnostics.record("UI_SEARCH_FAILED; queryChars=" + q.length + "; append=" + append + "; message=" + detail)
+                PlaybackDiagnostics.record("UI_SEARCH_FAILED; queryChars=" + q.length +
+                    "; append=" + append + "; message=" + detail)
             }
         } finally {
             if (generation == searchGeneration) { searching = false; loadingMore = false }
@@ -1111,6 +1128,15 @@ private fun SearchPage(
                 Text(message, Modifier.padding(vertical = 10.dp),
                     color = if (message.startsWith("搜索失败")) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                     fontSize = 14.sp)
+                if (submittedQuery.isNotBlank() && searchHasMore) {
+                    OutlinedButton(
+                        onClick = { scope.launch { executeSearch(submittedQuery, append = true) } },
+                        enabled = !loadingMore && !searching,
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)
+                    ) {
+                        Text(if (loadingMore) "正在加载更多…" else if (message.startsWith("搜索失败")) "重试搜索" else "继续加载下一页")
+                    }
+                }
                 if (query.isBlank()) {
                     if (history.isNotEmpty()) {
                         Text("最近搜索", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
