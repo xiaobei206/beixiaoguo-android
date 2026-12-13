@@ -11,7 +11,8 @@ class DiagnosticPayloadSummaryTest {
     fun signedUrlRedactionPreservesValidJsonAndHidesIdentityFields() {
         val raw = """{"cover_url":"https://cdn.example.invalid/cover.heic?x-signature=secret-sign&n80_tk=secret-n80","device_id_str":"911915574904224","install_id_str":"911915574908320","klink_egdi":"secret-klink"}"""
         val summary = DiagnosticPayloadSummary.summarizeJson(raw)
-        val parsed = JSONObject(summary)
+        val json = summary.substringAfter("; summary=")
+        val parsed = JSONObject(json)
 
         val cover = parsed.getString("cover_url")
         assertTrue(cover.contains("x-signature=[REDACTED]"))
