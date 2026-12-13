@@ -13,9 +13,10 @@ class DiagnosticPayloadSummaryTest {
         val summary = DiagnosticPayloadSummary.summarizeJson(raw)
         val json = summary.substringAfter("; summary=")
         val parsed = JSONObject(json)
+        assertTrue("Expected cover_url in summarized JSON: " + json, parsed.has("cover_url"))
 
-        val cover = parsed.getString("cover_url")
-        assertTrue(cover.contains("x-signature=[REDACTED]"))
+        val cover = parsed.optString("cover_url", "")
+        assertTrue("Unexpected cover_url value: " + cover, cover.contains("x-signature=[REDACTED]"))
         assertTrue(cover.contains("n80_tk=[REDACTED]"))
         assertFalse(cover.contains("secret-sign"))
         assertFalse(cover.contains("secret-n80"))
