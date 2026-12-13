@@ -355,9 +355,7 @@ class LocalLibraryStore(context: Context) {
 
     @Synchronized fun setBooleanSetting(key: String, value: Boolean) {
         require(key.matches(Regex("[a-z0-9_]{1,64}"))) { "Invalid local setting key" }
-        check(prefs.edit().putBoolean("setting:" + key, value).commit()) {
-            "Could not save local setting"
-        }
+        prefs.edit().putBoolean("setting:" + key, value).apply()
     }
 
     @Synchronized fun exportBackup(): String {
@@ -427,9 +425,9 @@ class LocalLibraryStore(context: Context) {
             oldSearchHistory, incoming.searchHistory, LocalLibraryBackupCodec.MAX_SEARCH_HISTORY
         )
         val mergedIgnored = (ignoredWorkKeys() + incoming.ignoredWorkKeys)
-            .distinct().takeLast(LocalLibraryBackupCodec.MAX_IGNORED).toCollection(LinkedHashSet())
+            .distinct().take(LocalLibraryBackupCodec.MAX_IGNORED).toCollection(LinkedHashSet())
         val mergedSeen = (seenIds() + incoming.seenIds)
-            .distinct().takeLast(LocalLibraryBackupCodec.MAX_SEEN).toCollection(LinkedHashSet())
+            .distinct().take(LocalLibraryBackupCodec.MAX_SEEN).toCollection(LinkedHashSet())
 
         val existingProgressKeys = prefs.all.keys.filter { it.startsWith("progress:") }.toHashSet()
         var addedProgressKeys = 0
