@@ -31,11 +31,14 @@ PROVENANCE="$BUILD_ROOT/core-build-provenance.txt"
 mkdir -p "$BUILD_ROOT" "$ROOT/core-ffi/libs" "$BUILD_ROOT/core-notices"
 rm -rf -- "$CORE_SOURCE_DIR" "$CORE_PACKAGE_DIR"
 
-echo "Fetching Core main at its pinned immutable SHA for Android Build 7..."
-git clone --quiet --depth 1 --branch "$CORE_REF" "$CORE_REPO" "$CORE_SOURCE_DIR"
+echo "Fetching Core source at immutable SHA $CORE_SHA..."
+git init --quiet "$CORE_SOURCE_DIR"
+git -C "$CORE_SOURCE_DIR" remote add origin "$CORE_REPO"
+git -C "$CORE_SOURCE_DIR" fetch --quiet --depth 1 origin "$CORE_SHA"
+git -C "$CORE_SOURCE_DIR" checkout --quiet --detach FETCH_HEAD
 ACTUAL_CORE_SHA="$(git -C "$CORE_SOURCE_DIR" rev-parse HEAD)"
 if [[ "$ACTUAL_CORE_SHA" != "$CORE_SHA" ]]; then
-  echo "Core PR branch moved: expected $CORE_SHA, got $ACTUAL_CORE_SHA." >&2
+  echo "Core source SHA mismatch: expected $CORE_SHA, got $ACTUAL_CORE_SHA." >&2
   exit 1
 fi
 

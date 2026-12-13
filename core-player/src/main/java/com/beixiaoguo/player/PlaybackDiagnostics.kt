@@ -92,7 +92,8 @@ object PlaybackDiagnostics {
             appendLine("Beixiaoguo Android playback diagnostics")
             appendLine("Device: " + Build.MANUFACTURER + " " + Build.MODEL)
             appendLine("Android API: " + Build.VERSION.SDK_INT)
-            appendLine("Core: beixiaoguo-core-rust v1.0.0 / ABI 1")
+            appendLine("Core: beixiaoguo-core-rust SHA=" + (appContext?.let { coreSourceSha(it) } ?: "unknown") + " / ABI 1")
+            appendLine("Decoders: " + DecoderCapabilities.summary())
             appendLine("PersistentDirectory=" + currentDirectoryPath())
             appendLine("Recent in-memory events (latest " + MEMORY_ROWS + " max)")
             recentRows.forEach { appendLine(it) }
@@ -140,7 +141,7 @@ object PlaybackDiagnostics {
      */
     internal fun sanitizeDiagnosticMessage(message: String): String {
         val jsonSecret = Regex(
-            """(?i)("(?:authorization|proxy-authorization|cookie|set-cookie|access_token|refresh_token|token|secret|password|api[_-]?key|aes[_-]?key|content[_-]?key|key_material|x-ss-stub|passport)"\s*:\s*")((?:\\.|[^"\\])*)(")"""
+            """(?i)("(?:authorization|proxy-authorization|cookie|set-cookie|access_token|refresh_token|token|secret|password|api[_-]?key|aes[_-]?key|content[_-]?key|key_material|signature|x-signature|x-oss-signature|x-tos-signature|gear[_-]?des[_-]?key|spade_a|kid|x-argus|x-ladon|x-gorgon|x-khronos|x-ss-stub|device[_-]?id|install[_-]?id|session[_-]?id|request[_-]?ip|passport)"\s*:\s*")((?:\\.|[^"\\])*)(")"""
         )
         val headerSecret = Regex(
             """(?im)(^|[;\n]\s*)(authorization|proxy-authorization|cookie|set-cookie|x-bxg-capability|x-argus|x-ladon|x-gorgon|x-khronos|x-ss-stub)\s*:\s*([^\r\n;]+)"""
@@ -317,6 +318,12 @@ object PlaybackDiagnostics {
             ExportResult(target.absolutePath, null, false)
         }
 
+    private fun coreSourceSha(context: Context): String = runCatching {
+        context.assets.open("CORE_BUILD_PROVENANCE.txt").bufferedReader().useLines { lines ->
+            lines.firstOrNull { it.startsWith("core_source_sha=") }?.substringAfter('=')
+        }
+    }.getOrNull().orEmpty().ifBlank { "unknown" }
+
     private fun buildHeader(context: Context, playbackSnapshot: String, files: List<File>): String =
         buildString {
             appendLine("BEIXIAOGUO ANDROID — FULL DEBUG DIAGNOSTIC EXPORT")
@@ -340,12 +347,7 @@ object PlaybackDiagnostics {
                 activityManager.getMemoryInfo(memory)
                 appendLine("SystemMemory availableBytes=" + memory.availMem + "; lowMemory=" + memory.lowMemory)
             }
-            val coreSHA = runCatching {
-                context.assets.open("CORE_BUILD_PROVENANCE.txt").bufferedReader().useLines { lines ->
-                    lines.firstOrNull { it.startsWith("core_source_sha=") }?.substringAfter('=')
-                }
-            }.getOrNull().orEmpty().ifBlank { "unknown" }
-            appendLine("CoreSourceSHA=" + coreSHA + "; ABI=1")
+            appendLine("CoreSourceSHA=" + coreSourceSha(context) + "; ABI=1")
             appendLine("DecoderSummary=" + DecoderCapabilities.summary())
             appendLine("LoggerSession=" + sessionPrefix + "; ProcessId=" + Process.myPid())
             appendLine("RetainedSegments=" + files.size)
