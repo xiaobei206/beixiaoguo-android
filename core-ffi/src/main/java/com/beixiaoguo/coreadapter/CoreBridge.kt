@@ -186,7 +186,7 @@ object DiagnosticPayloadSummary {
         if (depth >= 5) return when (value) {
             is JSONObject -> JSONObject().put("_type", "object").put("keys", value.length())
             is JSONArray -> JSONObject().put("_type", "array").put("count", value.length())
-            is String -> JSONObject().put("_type", "string").put("chars", value.length())
+            is String -> JSONObject().put("_type", "string").put("chars", value.length)
             else -> value.toString().take(80)
         }
         return when (value) {
