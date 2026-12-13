@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CORE_REPO="https://github.com/xiaobei206/beixiaoguo-core-rust.git"
 CORE_REF="main"
-CORE_SHA="e4af6d5980441ee3dc8cfe8b15612b5d1bd6017e"
+CORE_SHA="8a15050093018fe0a9beb553a15139e4e9ed5dd2"
 NDK_VERSION="27.2.12479018"
 AAR_NAME="beixiaoguo-core-android.aar"
 
@@ -31,7 +31,7 @@ PROVENANCE="$BUILD_ROOT/core-build-provenance.txt"
 mkdir -p "$BUILD_ROOT" "$ROOT/core-ffi/libs" "$BUILD_ROOT/core-notices"
 rm -rf -- "$CORE_SOURCE_DIR" "$CORE_PACKAGE_DIR"
 
-echo "Fetching Core main at its pinned immutable SHA..."
+echo "Fetching Core main at its pinned immutable SHA for Android Build 7..."
 git clone --quiet --depth 1 --branch "$CORE_REF" "$CORE_REPO" "$CORE_SOURCE_DIR"
 ACTUAL_CORE_SHA="$(git -C "$CORE_SOURCE_DIR" rev-parse HEAD)"
 if [[ "$ACTUAL_CORE_SHA" != "$CORE_SHA" ]]; then
