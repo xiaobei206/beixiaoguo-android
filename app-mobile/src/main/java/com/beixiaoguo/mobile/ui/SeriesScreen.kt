@@ -339,7 +339,6 @@ fun EpisodePartPicker(parts: List<String>, selected: Int, wide: Boolean, onSelec
                     onClick = { onSelect(i) },
                     shape = SegmentedButtonDefaults.itemShape(i, parts.size),
                     icon = {},
-                    contentPadding = PaddingValues(horizontal = 10.dp),
                 ) { Text(label, style = MaterialTheme.typography.labelMedium, maxLines = 1) }
             }
         }
