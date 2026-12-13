@@ -131,7 +131,7 @@ object DiagnosticPayloadSummary {
     }
 
     private fun countArrayElements(raw: String, key: String): Int {
-        val pattern = Regex("\\\"" + Regex.escape(key) + "\\\"\\\\s*:\\s*\\[")
+        val pattern = Regex("\"" + Regex.escape(key) + "\"\\s*:\\s*\\[")
         var total = 0
         for (match in pattern.findAll(raw).take(24)) {
             var depth = 0
@@ -145,7 +145,7 @@ object DiagnosticPayloadSummary {
                 if (inString) {
                     when {
                         escaped -> escaped = false
-                        ch == '\\\\' -> escaped = true
+                        ch == '\\' -> escaped = true
                         ch == '"' -> inString = false
                     }
                     index++
