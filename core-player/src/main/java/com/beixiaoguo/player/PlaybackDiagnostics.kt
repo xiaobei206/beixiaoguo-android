@@ -25,6 +25,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import com.beixiaoguo.coreadapter.DiagnosticPayloadSummary
 
 /**
  * Verbose local-only diagnostic journal.
@@ -35,8 +36,9 @@ import java.util.concurrent.atomic.AtomicLong
  * potentially very large String in memory.
  */
 object PlaybackDiagnostics {
-    private const val SEGMENT_LIMIT_BYTES = 8L * 1024L * 1024L
-    private const val MAX_SEGMENTS = 24
+    private const val SEGMENT_LIMIT_BYTES = 2L * 1024L * 1024L
+    private const val MAX_SEGMENTS = 12
+    private const val MAX_EVENT_CHARS = 16 * 1024
     private const val MEMORY_ROWS = 200
     private const val MEMORY_ROW_MAX_CHARS = 4_096
     private const val MEMORY_TOTAL_MAX_CHARS = 262_144
@@ -98,7 +100,10 @@ object PlaybackDiagnostics {
     }
 
     fun record(message: String) {
-        val safeMessage = sanitizeDiagnosticMessage(message)
+        val safeMessage = DiagnosticPayloadSummary.boundText(
+            DiagnosticPayloadSummary.sanitizeText(sanitizeDiagnosticMessage(message)),
+            MAX_EVENT_CHARS
+        )
         val now = SimpleDateFormat("HH:mm:ss.SSS", Locale.ROOT).format(Date())
         val row = now +
             " | elapsedRealtimeMs=" + android.os.SystemClock.elapsedRealtime() +
@@ -138,10 +143,10 @@ object PlaybackDiagnostics {
             """(?i)("(?:authorization|proxy-authorization|cookie|set-cookie|access_token|refresh_token|token|secret|password|api[_-]?key|aes[_-]?key|content[_-]?key|key_material|x-ss-stub|passport)"\s*:\s*")((?:\\.|[^"\\])*)(")"""
         )
         val headerSecret = Regex(
-            """(?im)(^|[;\n]\s*)(authorization|proxy-authorization|cookie|set-cookie|x-bxg-capability)\s*:\s*([^\r\n;]+)"""
+            """(?im)(^|[;\n]\s*)(authorization|proxy-authorization|cookie|set-cookie|x-bxg-capability|x-argus|x-ladon|x-gorgon|x-khronos|x-ss-stub)\s*:\s*([^\r\n;]+)"""
         )
         val querySecret = Regex(
-            """(?i)([?&](?:access_token|refresh_token|token|password|secret|api_key)=)[^&#\s,;]+"""
+            """(?i)([?&](?:access_token|refresh_token|token|password|passwd|secret|api[_-]?key|sign|sig|signature|x-signature|x-oss-signature|x-tos-signature|x-argus|x-ladon|x-gorgon|x-khronos|x-ss-stub|x-bogus|gear[_-]?des[_-]?key|spade_a|kid|authorization|cookie|session[_-]?id|device[_-]?id|install[_-]?id|request[_-]?id|request[_-]?ip|passport|auth)=)[^&#\s,;]+"""
         )
         return querySecret.replace(
             headerSecret.replace(
@@ -157,16 +162,7 @@ object PlaybackDiagnostics {
     }
 
     /** Redacts credential-shaped JSON fields but intentionally keeps media URLs/query strings. */
-    fun formatJsonForLog(raw: String): String {
-        return runCatching {
-            val trimmed = raw.trim()
-            when {
-                trimmed.startsWith("{") -> redactValue(JSONObject(trimmed), "").toString()
-                trimmed.startsWith("[") -> redactValue(JSONArray(trimmed), "").toString()
-                else -> redactText(raw)
-            }
-        }.getOrElse { redactText(raw) }
-    }
+    fun formatJsonForLog(raw: String): String = DiagnosticPayloadSummary.summarizeJson(raw)
 
     fun redactHeaderValue(name: String, value: String): String {
         val key = name.lowercase(Locale.ROOT).replace("-", "").replace("_", "")
@@ -332,49 +328,35 @@ object PlaybackDiagnostics {
                 appendLine("AppVersion=" + packageInfo.versionName + " (" + versionCode + ")")
             }
             appendLine("Device=" + Build.MANUFACTURER + " " + Build.MODEL)
-            appendLine("Brand=" + Build.BRAND + "; Product=" + Build.PRODUCT + "; DeviceName=" + Build.DEVICE)
-            appendLine("BuildDisplay=" + Build.DISPLAY)
-            appendLine("BuildFingerprint=" + Build.FINGERPRINT)
-            appendLine("BuildId=" + Build.ID + "; Incremental=" + Build.VERSION.INCREMENTAL)
             appendLine("AndroidRelease=" + Build.VERSION.RELEASE + "; API=" + Build.VERSION.SDK_INT)
             appendLine("SupportedAbis=" + Build.SUPPORTED_ABIS.joinToString(","))
             val metrics = context.resources.displayMetrics
-            appendLine("DisplayMetrics=" + metrics.widthPixels + "x" + metrics.heightPixels +
-                "; density=" + metrics.density + "; densityDpi=" + metrics.densityDpi)
-            appendLine("RuntimeMemory total=" + Runtime.getRuntime().totalMemory() +
-                "; free=" + Runtime.getRuntime().freeMemory() +
-                "; max=" + Runtime.getRuntime().maxMemory())
+            appendLine("Display=" + metrics.widthPixels + "x" + metrics.heightPixels +
+                "; densityDpi=" + metrics.densityDpi)
+            appendLine("RuntimeHeap maxBytes=" + Runtime.getRuntime().maxMemory())
             val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
             if (activityManager != null) {
                 val memory = ActivityManager.MemoryInfo()
                 activityManager.getMemoryInfo(memory)
-                appendLine("SystemMemory total=" + memory.totalMem + "; available=" + memory.availMem +
-                    "; threshold=" + memory.threshold + "; lowMemory=" + memory.lowMemory)
+                appendLine("SystemMemory availableBytes=" + memory.availMem + "; lowMemory=" + memory.lowMemory)
             }
-            runCatching {
-                val stats = StatFs(context.filesDir.absolutePath)
-                appendLine("AppStorage totalBytes=" + stats.totalBytes + "; availableBytes=" + stats.availableBytes)
-            }
-            runCatching {
-                val manager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-                val info = ActivityManager.RunningAppProcessInfo()
-                ActivityManager.getMyMemoryState(info)
-                appendLine("Process importance=" + info.importance + "; reason=" + info.importanceReasonCode)
-            }
-            appendLine("Core=beixiaoguo-core-rust v1.0.0 / ABI 1")
-            appendLine("DecoderCapabilities_BEGIN")
-            appendLine(DecoderCapabilities.report())
-            appendLine("DecoderCapabilities_END")
+            val coreSHA = runCatching {
+                context.assets.open("CORE_BUILD_PROVENANCE.txt").bufferedReader().useLines { lines ->
+                    lines.firstOrNull { it.startsWith("core_source_sha=") }?.substringAfter('=')
+                }
+            }.getOrNull().orEmpty().ifBlank { "unknown" }
+            appendLine("CoreSourceSHA=" + coreSHA + "; ABI=1")
+            appendLine("DecoderSummary=" + DecoderCapabilities.summary())
             appendLine("LoggerSession=" + sessionPrefix + "; ProcessId=" + Process.myPid())
             appendLine("RetainedSegments=" + files.size)
             files.forEach { appendLine("Segment=" + it.name + "; bytes=" + it.length()) }
             appendLine("PlaybackSnapshot_BEGIN")
-            appendLine(playbackSnapshot)
+            appendLine(DiagnosticPayloadSummary.boundText(playbackSnapshot, 8 * 1024))
             appendLine("PlaybackSnapshot_END")
             appendLine()
             appendLine("PRIVACY / HANDLING")
-            appendLine("This file is intentionally verbose and may contain full media URLs and signed query values, work/episode IDs, titles, catalog JSON, Core responses and exception traces.")
-            appendLine("Authorization, Cookie, Set-Cookie, token, secret and key-shaped JSON fields are redacted where recognized; signed URLs may still be sensitive and may expire or grant temporary access.")
+            appendLine("This file records playback stages, state transitions, errors and bounded payload summaries.")
+            appendLine("Large JSON is summarized by structure/counts, byte length and SHA-256. Media bytes are omitted. Signed query parameters and credential-shaped fields are redacted where recognized.")
             appendLine("Keep this file private. Do not post it publicly. Share only with the project maintainer for debugging.")
             appendLine()
             appendLine("===== PERSISTED EVENT LOGS =====")

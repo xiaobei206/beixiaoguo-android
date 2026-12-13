@@ -20,6 +20,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import com.beixiaoguo.core.BeixiaoguoClient
 import com.beixiaoguo.core.CoreException
+import com.beixiaoguo.coreadapter.DiagnosticPayloadSummary
 import com.beixiaoguo.domain.Episode
 import com.beixiaoguo.domain.WorkDetail
 import kotlinx.coroutines.CancellationException
@@ -87,6 +88,15 @@ object DecoderCapabilities {
             .put("supported_codecs", JSONArray(supported))
             .put("hardware_codecs", JSONArray(hardware))
             .put("preferred_codecs", JSONArray(listOf("h264", "hevc", "av1").filter { it in hardware }))
+    }
+
+    fun summary(): String {
+        val rows = enumerate()
+        val supported = rows.flatMap { it.mimeTypes }.distinct().sorted().joinToString(",").ifBlank { "none" }
+        val hardware = rows.filter { it.hardware }
+        val decoderNames = hardware.take(8).joinToString(",") { it.name + "[" + it.mimeTypes.joinToString("+") + "]" }
+        return "supportedMimes=" + supported + "; hardwareVideoDecoders=" + hardware.size +
+            "; hardwareSamples=" + decoderNames.ifBlank { "none" }
     }
 
     fun report(): String = buildString {
@@ -442,8 +452,9 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
         val previous = cancellationJob
         return coreControlScope.launch {
             if (previous?.isActive == true) runCatching { previous.join() }
-            // Core.cancel invokes HostCallbacks.cancelAll(); do this before waiting for the proxy mutex.
-            runCatching { core.cancel() }
+            // Cancel only playback resolution. Catalog detail requests share this Core
+            // client's HTTP host and must not be disconnected by a navigation transition.
+            runCatching { core.cancelPlayback() }
             runCatching {
                 proxyMutex.withLock {
                     runCatching { core.stopMediaProxy() }
@@ -762,6 +773,9 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
     private fun handlePlaybackError(error: PlaybackException) {
         val layer = PlaybackRecoveryPolicy.classify(error)
         PlaybackDiagnostics.recordThrowable("Playback error; stage=exo_player_error; layer=" + layer + "; type=" + error.javaClass.simpleName + "; code=" + error.errorCode + "; msg=" + (error.message ?: ""), error)
+        runCatching { core.mediaProxyStatus() }.getOrNull()?.let { raw ->
+            PlaybackDiagnostics.record("CORE_MEDIA_PROXY_STATUS " + DiagnosticPayloadSummary.summarizeJson(raw))
+        }
         val token = generation.get()
         if (layer == PlaybackFailureLayer.DECODER) {
             val next = PlaybackRecoveryPolicy.nextDecoderFallback(activeVariantIndex, variants.size, decoderFallbacks)

@@ -3,6 +3,7 @@ package com.beixiaoguo.domain
 import android.content.Context
 import com.beixiaoguo.core.BeixiaoguoClient
 import com.beixiaoguo.core.CoreException
+import com.beixiaoguo.coreadapter.DiagnosticPayloadSummary
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -391,7 +392,7 @@ class CoreCatalogRepository(
         try {
         ensureReady()
         val raw = core.discoverCatalog(channel, cursor)
-        diagnostic("CATALOG_DISCOVER_RAW bytes=" + raw.toByteArray(Charsets.UTF_8).size + "; json=" + raw)
+        diagnostic("CATALOG_DISCOVER_RAW " + DiagnosticPayloadSummary.summarizeJson(raw))
         val root = safeObject(raw)
         throwIfExplicitCoreFailure(root, "catalog.discover")
         val outerData = root.optJSONObject("data")
@@ -424,7 +425,7 @@ class CoreCatalogRepository(
         if (q.isEmpty()) return@withContext emptyList()
         library.recordSearch(q)
         val raw = core.searchCatalog(q, "", 30)
-        diagnostic("CATALOG_SEARCH query=" + q + "; raw=" + raw)
+        diagnostic("CATALOG_SEARCH queryChars=" + q.length + "; " + DiagnosticPayloadSummary.summarizeJson(raw))
         parseCards(raw)
     }
 
@@ -440,7 +441,7 @@ class CoreCatalogRepository(
             try {
                 ensureReady()
                 val raw = core.getSeriesDetail(workId)
-                diagnostic("CATALOG_DETAIL_RAW bytes=" + raw.toByteArray(Charsets.UTF_8).size + "; json=" + raw)
+                diagnostic("CATALOG_DETAIL_RAW " + DiagnosticPayloadSummary.summarizeJson(raw))
                 parseDetail(raw, fallback).also { detail ->
                     diagnostic("CATALOG_DETAIL_DONE elapsedMs=" +
                         (android.os.SystemClock.elapsedRealtime() - started) +
@@ -519,7 +520,7 @@ class CoreCatalogRepository(
             ensureReady()
             shortRankCursors.clear()
             val raw = core.shortRank("all", "", "")
-            diagnostic("CATALOG_RANK_GROUPS_RAW bytes=" + raw.toByteArray(Charsets.UTF_8).size + "; json=" + raw)
+            diagnostic("CATALOG_RANK_GROUPS_RAW " + DiagnosticPayloadSummary.summarizeJson(raw))
             val root = safeObject(raw)
             throwIfExplicitCoreFailure(root, "catalog.short_rank")
             val outerData = root.optJSONObject("data")
@@ -583,7 +584,7 @@ class CoreCatalogRepository(
                 throw CoreException("invalid_cursor", "Short-rank continuation cursor is missing; reload the rank groups.")
             }
             val raw = core.shortRank(selection.content, selection.board, cursor)
-            diagnostic("CATALOG_RANK_ROWS_RAW bytes=" + raw.toByteArray(Charsets.UTF_8).size + "; json=" + raw)
+            diagnostic("CATALOG_RANK_ROWS_RAW " + DiagnosticPayloadSummary.summarizeJson(raw))
             val root = safeObject(raw)
             throwIfExplicitCoreFailure(root, "catalog.short_rank")
             val outerData = root.optJSONObject("data")

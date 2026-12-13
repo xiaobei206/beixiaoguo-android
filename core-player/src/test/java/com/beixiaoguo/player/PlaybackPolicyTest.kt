@@ -68,7 +68,8 @@ class PlaybackPolicyTest {
         val safe = PlaybackDiagnostics.sanitizeDiagnosticMessage(raw)
         assertFalse(safe.contains("secret-token"))
         assertFalse(safe.contains("session-cookie"))
-        assertTrue(safe.contains("x-signature=signed-value"))
+        assertFalse(safe.contains("signed-value"))
+        assertTrue(safe.contains("x-signature=[REDACTED]"))
         assertTrue(safe.contains("x-expires=1800000000"))
     }
 
