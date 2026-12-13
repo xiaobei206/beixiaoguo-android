@@ -508,10 +508,23 @@ class LocalLibraryStore(context: Context) {
  * Do not turn an unrecognized non-empty response into a successful empty search.
  */
 internal object CatalogSearchPayloadParser {
-    private val collectionKeys = listOf("items", "list", "series", "feed", "cards", "works", "results", "videos")
+    private val collectionKeys = listOf(
+        "items", "list", "series", "feed", "cards", "works", "results", "videos",
+        "series_list", "seriesList", "series_items", "seriesItems",
+        "video_list", "videoList", "video_data", "videoData",
+        "short_plays", "shortPlays", "short_play_list", "shortPlayList",
+        "search_items", "searchItems", "search_result_list", "searchResultList"
+    )
     private val termKeys = listOf(
         "suggestions", "items", "words", "query_result", "query_result_v2", "suggest_result",
         "data_v1", "guesses"
+    )
+
+    private data class ResultCandidate(
+        val container: JSONObject,
+        val key: String,
+        val rows: JSONArray,
+        val cards: List<WorkCard>
     )
 
     fun parsePage(raw: String): CatalogPage {
@@ -519,43 +532,68 @@ internal object CatalogSearchPayloadParser {
         val containers = containers(root)
         throwIfFailure(containers)
 
-        var selected: Pair<JSONObject, JSONArray>? = null
-        for (container in containers) {
-            for (key in collectionKeys) {
-                val rows = container.optJSONArray(key) ?: continue
-                selected = container to rows
-                break
+        // Search responses can include empty metadata/result arrays before the actual
+        // nested short-play list. Score all recognized arrays and choose the one that
+        // contains the most usable series rows instead of blindly accepting the first
+        // "items" array. This prevents a valid response being shown as zero results.
+        val candidates = buildList {
+            for (container in containers) {
+                for (key in collectionKeys) {
+                    val rows = container.optJSONArray(key) ?: continue
+                    val cards = (0 until rows.length()).mapNotNull { index ->
+                        val item = rows.optJSONObject(index) ?: return@mapNotNull null
+                        val id = firstText(
+                            item, "id", "series_id", "seriesId", "series_id_str",
+                            "book_id", "bookId", "short_id", "vid", "video_id",
+                            "videoId", "item_id", "itemId", "id_str"
+                        )
+                        val title = firstText(
+                            item, "title", "series_title", "name", "seriesName",
+                            "book_name", "bookName", "video_title", "videoTitle"
+                        )
+                        if (id.isBlank() || title.isBlank()) return@mapNotNull null
+                        WorkCard(
+                            id = id,
+                            title = title,
+                            description = firstText(item, "description", "intro", "series_intro", "synopsis"),
+                            coverUrl = firstText(
+                                item, "cover_url", "cover_uri", "cover", "coverUrl",
+                                "series_cover", "image_url", "thumb", "thumb_url"
+                            ),
+                            episodeCount = firstInt(
+                                item, "episode_count", "episodeCount", "episode_cnt",
+                                "episodes_count", "total_episodes"
+                            ),
+                            sourceId = "beixiaoguo-core",
+                            rawJson = item.toString()
+                        )
+                    }.distinctBy { it.hardKey }
+                    add(ResultCandidate(container, key, rows, cards))
+                }
             }
-            if (selected != null) break
         }
-        val chosen = selected ?: throw IllegalStateException("Search response did not contain a recognized result list")
-        val cards = (0 until chosen.second.length()).mapNotNull { index ->
-            val item = chosen.second.optJSONObject(index) ?: return@mapNotNull null
-            val id = firstText(item, "id", "series_id", "seriesId", "series_id_str", "book_id", "bookId", "short_id", "vid", "item_id", "itemId")
-            val title = firstText(item, "title", "series_title", "name", "seriesName", "book_name", "bookName", "video_title")
-            if (id.isBlank() || title.isBlank()) return@mapNotNull null
-            WorkCard(
-                id = id,
-                title = title,
-                description = firstText(item, "description", "intro", "series_intro", "synopsis"),
-                coverUrl = firstText(item, "cover_url", "cover_uri", "cover", "coverUrl", "image_url", "thumb", "thumb_url"),
-                episodeCount = firstInt(item, "episode_count", "episodeCount", "episode_cnt", "episodes_count", "total_episodes"),
-                sourceId = "beixiaoguo-core",
-                rawJson = item.toString()
-            )
-        }.distinctBy { it.hardKey }
 
-        if (chosen.second.length() > 0 && cards.isEmpty()) {
+        val chosen = candidates
+            .filter { it.cards.isNotEmpty() }
+            .maxByOrNull { it.cards.size }
+            ?: candidates.firstOrNull { it.rows.length() > 0 }
+            ?: candidates.firstOrNull()
+            ?: throw IllegalStateException("Search response did not contain a recognized result list")
+
+        if (chosen.rows.length() > 0 && chosen.cards.isEmpty()) {
             throw IllegalStateException("Search result rows were present but none had a usable series ID and title")
         }
 
-        val metadata = listOf(chosen.first) + containers.filterNot { it === chosen.first }
-        val cursor = firstText(metadata, "cursor", "next_cursor", "nextCursor", "next_offset", "nextOffset", "next")
+        val metadata = listOf(chosen.container) + containers.filterNot { it === chosen.container }
+        val cursor = firstText(
+            metadata, "cursor", "next_cursor", "nextCursor", "next_offset", "nextOffset",
+            "page_token", "pageToken", "page_cursor", "pageCursor", "next"
+        )
         val hasMore = firstBoolean(metadata, "has_more", "hasMore") ?: cursor.isNotBlank()
         if (hasMore && cursor.isBlank()) {
             throw IllegalStateException("Search response says more results exist but provides no continuation cursor")
         }
-        return CatalogPage(cards, if (hasMore) cursor else "", hasMore)
+        return CatalogPage(chosen.cards, if (hasMore) cursor else "", hasMore)
     }
 
     fun parseTerms(raw: String, preferred: String? = null): List<String> {
