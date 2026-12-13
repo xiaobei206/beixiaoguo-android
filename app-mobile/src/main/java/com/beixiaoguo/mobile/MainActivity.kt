@@ -120,7 +120,7 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
 
     // Formal full-screen player state (Kaixinguo-style overlay).
     var formalPlayerDetail by remember { mutableStateOf<WorkDetail?>(null) }
-    var playerPresented by rememberSaveable { mutableStateOf(false) }
+    var playerPresented by remember { mutableStateOf(false) }
     val playerVisibility = remember { MutableTransitionState(false) }
     LaunchedEffect(playerPresented, formalPlayerDetail != null) {
         playerVisibility.targetState = playerPresented && formalPlayerDetail != null
