@@ -16,4 +16,5 @@ dependencies {
     // Compile only: the app modules package the official AAR directly.
     compileOnly(files("libs/beixiaoguo-core-android.aar"))
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 }
