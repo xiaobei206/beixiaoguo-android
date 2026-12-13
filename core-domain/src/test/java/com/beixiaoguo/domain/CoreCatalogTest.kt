@@ -100,4 +100,51 @@ class CoreCatalogTest {
         assertEquals(listOf(ShortRankGroupId.encode("all", "all_hot")), RankGroupFallbackPolicy.fallbackGroups().map { it.id })
         assertTrue(RankGroupFallbackPolicy.fallbackGroups().all { it.isFallback })
     }
+
+    @Test fun searchPageParserReadsCoreCatalogPageAndCursor() {
+        val page = CatalogSearchPayloadParser.parsePage(
+            """{"items":[{"id":"42","title":"测试短剧","cover_url":"https://img.invalid/a.jpg","episode_count":24}],"cursor":"30","has_more":true}"""
+        )
+        assertEquals(1, page.items.size)
+        assertEquals("42", page.items.single().id)
+        assertEquals("测试短剧", page.items.single().title)
+        assertEquals(24, page.items.single().episodeCount)
+        assertEquals("30", page.cursor)
+        assertTrue(page.hasMore)
+    }
+
+    @Test fun searchPageParserSupportsWrappedAndDirectArrayPayloads() {
+        val wrapped = CatalogSearchPayloadParser.parsePage(
+            """{"success":true,"data":{"data":{"items":[{"series_id":"73","series_title":"套壳结果"}],"has_more":false}}}"""
+        )
+        assertEquals("73", wrapped.items.single().id)
+        assertFalse(wrapped.hasMore)
+        val direct = CatalogSearchPayloadParser.parsePage(
+            """[{"id":"81","name":"数组结果"}]"""
+        )
+        assertEquals("数组结果", direct.items.single().title)
+    }
+
+    @Test fun searchPageParserDoesNotSilentlyAcceptMalformedResultRows() {
+        val error = runCatching {
+            CatalogSearchPayloadParser.parsePage("""{"items":[{"id":"42","cover_url":"https://img.invalid/a.jpg"}]}""")
+        }.exceptionOrNull()
+        assertTrue(error is IllegalStateException)
+    }
+
+    @Test fun hotSearchParserReadsRustGuessesBoardsAndTopics() {
+        val terms = CatalogSearchPayloadParser.parseTerms(
+            """{"guesses":[{"title":"热门猜剧"}],"boards":[{"name":"热门榜","items":[{"title":"榜单短剧"}],"topics":[{"title":"话题展示名","query":"话题搜索词"}]}]}"""
+        )
+        assertTrue(terms.contains("热门猜剧"))
+        assertTrue(terms.contains("榜单短剧"))
+        assertTrue(terms.contains("话题搜索词"))
+        assertFalse(terms.contains("话题展示名"))
+    }
+
+    @Test fun suggestionsParserSupportsDirectStringsAndDeduplicatesCaseInsensitively() {
+        val terms = CatalogSearchPayloadParser.parseTerms("""["Alpha","alpha","测试剧"]""")
+        assertEquals(listOf("Alpha", "测试剧"), terms)
+    }
+
 }
