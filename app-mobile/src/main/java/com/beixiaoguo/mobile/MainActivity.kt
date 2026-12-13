@@ -506,7 +506,7 @@ private fun MobileRoot(lifecycleOwner: LifecycleOwner) {
                             showLicense = true
                         }
                     )
-                    else -> SearchPage(repository, onPlay = ::playWork, onFavorite = { card -> library.toggleFavorite(card); libraryRevision++ })
+                    else -> SearchPage(repository, library, onPlay = ::playWork, onFavorite = { card -> library.toggleFavorite(card); libraryRevision++ })
                 }
             }
         }
@@ -632,77 +632,202 @@ private fun MobileRoot(lifecycleOwner: LifecycleOwner) {
 @Composable
 private fun SearchPage(
     repository: CoreCatalogRepository,
+    library: LocalLibraryStore,
     onPlay: (WorkCard) -> Unit,
     onFavorite: (WorkCard) -> Unit
 ) {
     val scope = rememberCoroutineScope()
     var query by rememberSaveable { mutableStateOf("") }
+    var submittedQuery by rememberSaveable { mutableStateOf("") }
     var suggestions by remember { mutableStateOf<List<String>>(emptyList()) }
+    var suggestionMessage by remember { mutableStateOf("") }
     var hot by remember { mutableStateOf<List<String>>(emptyList()) }
+    var history by remember { mutableStateOf(library.searchHistory()) }
     var results by remember { mutableStateOf<List<WorkCard>>(emptyList()) }
-    var message by remember { mutableStateOf("搜索短剧名称、题材或关键词") }
+    var searchCursor by remember { mutableStateOf("") }
+    var searchHasMore by remember { mutableStateOf(false) }
+    var message by remember { mutableStateOf("输入剧名、题材或关键词，搜索结果只显示短剧") }
     var searching by remember { mutableStateOf(false) }
+    var loadingMore by remember { mutableStateOf(false) }
+    var hotLoading by remember { mutableStateOf(false) }
+    var searchGeneration by remember { mutableIntStateOf(0) }
 
-    LaunchedEffect(Unit) { hot = repository.hotSearch() }
-    LaunchedEffect(query) {
-        if (query.isBlank()) { suggestions = emptyList(); return@LaunchedEffect }
-        delay(280)
-        suggestions = runCatching { repository.suggestions(query) }.getOrDefault(emptyList())
+    suspend fun executeSearch(term: String, append: Boolean = false) {
+        val q = term.trim()
+        if (q.isEmpty()) {
+            message = "请先输入剧名或关键词"
+            return
+        }
+        if (append && (loadingMore || !searchHasMore || searchCursor.isBlank())) return
+
+        if (!append) {
+            searchGeneration++
+            submittedQuery = q
+            results = emptyList()
+            searchCursor = ""
+            searchHasMore = false
+            loadingMore = false
+            searching = true
+            message = "正在搜索短剧…"
+        } else {
+            loadingMore = true
+        }
+        val generation = searchGeneration
+        val initialCursor = if (append) searchCursor else ""
+        try {
+            var page = repository.searchPage(q, initialCursor, 30)
+            var merged = if (append) results + page.items else page.items
+            var cursor = page.cursor
+            var hasMore = page.hasMore
+            var pageCount = 1
+            // Empty pages can occur when an upstream page contains only unrelated tabs.
+            // Advance a small bounded number of pages so the first visible result is useful.
+            while (!append && merged.isEmpty() && hasMore && cursor.isNotBlank() && pageCount < 3) {
+                val next = repository.searchPage(q, cursor, 30)
+                if (next.cursor == cursor) {
+                    hasMore = false
+                    cursor = ""
+                    break
+                }
+                merged = merged + next.items
+                cursor = next.cursor
+                hasMore = next.hasMore
+                pageCount++
+            }
+            if (generation == searchGeneration) {
+                results = merged.distinctBy { it.hardKey }
+                searchCursor = cursor
+                searchHasMore = hasMore && cursor.isNotBlank()
+                message = when {
+                    results.isNotEmpty() -> ""
+                    searchHasMore -> "这一页没有新增结果，可以继续加载下一页"
+                    else -> "没有找到短剧，换个关键词，或点选下方热搜试试"
+                }
+                history = library.searchHistory()
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            if (generation == searchGeneration) {
+                message = "搜索失败：" + (error.message ?: error.javaClass.simpleName)
+            }
+        } finally {
+            if (generation == searchGeneration) {
+                searching = false
+                loadingMore = false
+            }
+        }
     }
+
+    fun submitSearch(term: String = query) {
+        query = term
+        scope.launch { executeSearch(term) }
+    }
+
+    LaunchedEffect(Unit) {
+        hotLoading = true
+        hot = repository.hotSearch()
+        history = library.searchHistory()
+        hotLoading = false
+    }
+    LaunchedEffect(query) {
+        val prefix = query.trim()
+        suggestions = emptyList()
+        suggestionMessage = ""
+        if (prefix.isBlank()) return@LaunchedEffect
+        delay(280)
+        try {
+            val values = repository.suggestions(prefix)
+            if (query.trim() == prefix) suggestions = values
+        } catch (error: Throwable) {
+            if (query.trim() == prefix) suggestionMessage = "联想暂时不可用，仍可直接搜索"
+        }
+    }
+
     Column(Modifier.fillMaxSize()) {
         Text("搜索", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(10.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             OutlinedTextField(
-                value = query, onValueChange = { query = it }, modifier = Modifier.weight(1f),
-                singleLine = true, label = { Text("剧名或关键词") },
+                value = query,
+                onValueChange = { query = it },
+                modifier = Modifier.weight(1f),
+                singleLine = true,
+                label = { Text("剧名或关键词") },
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                keyboardActions = KeyboardActions(onSearch = {
-                    scope.launch {
-                        searching = true
-                        runCatching { repository.search(query) }
-                            .onSuccess { results = it; message = if (it.isEmpty()) "没有找到结果，试试其他关键词" else "" }
-                            .onFailure { message = it.message ?: "搜索失败" }
-                        searching = false
-                    }
-                })
+                keyboardActions = KeyboardActions(onSearch = { submitSearch() })
             )
             Spacer(Modifier.width(8.dp))
-            Button(onClick = {
-                scope.launch {
-                    searching = true
-                    runCatching { repository.search(query) }
-                        .onSuccess { results = it; message = if (it.isEmpty()) "没有找到结果，试试其他关键词" else "" }
-                        .onFailure { message = it.message ?: "搜索失败" }
-                    searching = false
-                }
-            }, enabled = query.isNotBlank() && !searching) { Text(if (searching) "…" else "搜索") }
+            Button(onClick = { submitSearch() }, enabled = query.isNotBlank() && !searching) {
+                Text(if (searching) "搜索中…" else "搜索")
+            }
         }
         if (suggestions.isNotEmpty()) {
-            Row(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                suggestions.take(4).forEach { item ->
-                    TextButton(onClick = { query = item }) { Text(item, maxLines = 1) }
+            Row(
+                Modifier.fillMaxWidth().padding(top = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                suggestions.take(5).forEach { item ->
+                    TextButton(onClick = { submitSearch(item) }) { Text(item, maxLines = 1) }
                 }
             }
+        } else if (suggestionMessage.isNotBlank()) {
+            Text(suggestionMessage, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
         }
-        if (results.isEmpty()) {
-            Text(message, Modifier.padding(vertical = 12.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
-            if (hot.isNotEmpty()) {
-                Text("大家在搜", style = MaterialTheme.typography.titleMedium)
-                hot.take(16).forEach { item ->
-                    TextButton(onClick = { query = item }) { Text(item) }
-                }
-            }
-        } else {
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+
+        if (results.isNotEmpty()) {
+            LazyColumn(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 items(results, key = { it.hardKey }) { card ->
                     WorkRow(card, onPlay, onFavorite)
                     Divider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+                }
+                if (loadingMore) item { Text("正在加载下一页…", modifier = Modifier.padding(12.dp)) }
+                if (searchHasMore) item {
+                    OutlinedButton(
+                        onClick = { scope.launch { executeSearch(submittedQuery, append = true) } },
+                        enabled = !loadingMore && !searching,
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text(if (loadingMore) "加载中…" else "加载更多结果") }
+                }
+            }
+            if (message.isNotBlank()) Text(message, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        } else {
+            Column(
+                Modifier.weight(1f).verticalScroll(rememberScrollState())
+            ) {
+                Text(message, Modifier.padding(vertical = 12.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (searchHasMore && submittedQuery.isNotBlank()) {
+                    OutlinedButton(
+                        onClick = { scope.launch { executeSearch(submittedQuery, append = true) } },
+                        enabled = !loadingMore && !searching
+                    ) { Text(if (loadingMore) "加载中…" else "继续加载") }
+                }
+                if (query.isBlank()) {
+                    if (history.isNotEmpty()) {
+                        Text("最近搜索", style = MaterialTheme.typography.titleMedium)
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            history.take(6).forEach { item ->
+                                TextButton(onClick = { submitSearch(item) }) { Text(item, maxLines = 1) }
+                            }
+                        }
+                    }
+                    Text("大家在搜", style = MaterialTheme.typography.titleMedium)
+                    when {
+                        hot.isNotEmpty() -> hot.take(18).forEach { item ->
+                            TextButton(onClick = { submitSearch(item) }) { Text(item) }
+                        }
+                        hotLoading -> Text("正在加载热搜…")
+                        else -> Text("暂时没有热搜词，直接输入剧名也可以搜索")
+                    }
                 }
             }
         }
     }
 }
+
 
 @Composable
 private fun RankPage(
