@@ -1139,7 +1139,7 @@ private fun SettingsPage(
                     backupStatus = "导入完成（合并模式，不会清除现有数据）：新增收藏 ${summary.favoritesAdded}、追更 ${summary.followUpsAdded}、历史 ${summary.historyAdded}、搜索词 ${summary.searchTermsAdded}；更新进度 ${summary.progressUpdated} 条。"
                     onRefresh()
                 }.onFailure {
-                    backupStatus = "导入失败，现有数据未更改：" + (it.message ?: it.javaClass.simpleName)
+                    backupStatus = "导入失败：" + (it.message ?: it.javaClass.simpleName)
                 }
             }
         }
