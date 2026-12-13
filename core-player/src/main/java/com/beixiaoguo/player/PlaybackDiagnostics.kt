@@ -148,7 +148,7 @@ object PlaybackDiagnostics {
             """(?im)(^|[;\n]\s*)(authorization|proxy-authorization|cookie|set-cookie|x-bxg-capability|x-argus|x-ladon|x-gorgon|x-khronos|x-ss-stub|x-helios|x-medusa|x-request-ip|x-response-cinfo)\s*:\s*([^\r\n;]+)"""
         )
         val querySecret = Regex(
-            """(?i)([?&](?:access_token|refresh_token|token|password|passwd|secret|api[_-]?key|sign|sig|signature|x-signature|x-oss-signature|x-tos-signature|n80[_-]?tk|klink[_-]?egdi|x-argus|x-ladon|x-gorgon|x-khronos|x-ss-stub|x-bogus|gear[_-]?des[_-]?key|spade_a|kid|authorization|cookie|session[_-]?id|device[_-]?id|install[_-]?id|device[_-]?id[_-]?str|install[_-]?id[_-]?str|request[_-]?id|request[_-]?ip|passport|auth)=)[^&#\s,;\x22'<>}\]]+"""
+            """(?i)([?&](?:access_token|refresh_token|token|password|passwd|secret|api[_-]?key|sign|sig|signature|x-signature|x-oss-signature|x-tos-signature|n80[_-]?tk|klink[_-]?egdi|x-argus|x-ladon|x-gorgon|x-khronos|x-ss-stub|x-bogus|gear[_-]?des[_-]?key|spade_a|kid|authorization|cookie|session[_-]?id|device[_-]?id|install[_-]?id|device[_-]?id[_-]?str|install[_-]?id[_-]?str|request[_-]?id|request[_-]?ip|passport|auth)=)(?!\[REDACTED\])[^&#\s,;\x22'<>}\]]+"""
         )
         return querySecret.replace(
             headerSecret.replace(
