@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -944,10 +945,10 @@ private fun SearchPage(
                 label = { Text("剧名或关键词", fontSize = 14.sp) },
                 textStyle = MaterialTheme.typography.bodyLarge.copy(fontSize = 16.sp),
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                keyboardActions = KeyboardActions(onSearch = { scope.launch { executeSearch() } })
+                keyboardActions = KeyboardActions(onSearch = { scope.launch { executeSearch(query) } })
             )
             Spacer(Modifier.width(8.dp))
-            Button(onClick = { scope.launch { executeSearch() } }, enabled = query.isNotBlank() && !searching) {
+            Button(onClick = { scope.launch { executeSearch(query) } }, enabled = query.isNotBlank() && !searching) {
                 Text(if (searching) "搜索中" else "搜索", fontSize = 14.sp)
             }
         }
