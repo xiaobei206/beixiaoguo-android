@@ -124,8 +124,8 @@ class MainActivity : ComponentActivity() {
             "CORE_BUILD_PROVENANCE_BEGIN\n" + coreBuildProvenance + "\nCORE_BUILD_PROVENANCE_END"
         )
         PlaybackDiagnostics.record("APP_ACTIVITY_CREATE; savedInstanceState=" + (savedInstanceState != null))
-        window.statusBarColor = android.graphics.Color.rgb(246, 247, 251)
-        window.navigationBarColor = android.graphics.Color.rgb(246, 247, 251)
+        window.statusBarColor = android.graphics.Color.rgb(253, 253, 248)
+        window.navigationBarColor = android.graphics.Color.rgb(253, 253, 248)
         @Suppress("DEPRECATION")
         window.decorView.systemUiVisibility =
             android.view.View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or android.view.View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
@@ -642,7 +642,7 @@ private fun FeedPage(
                         Text("BEIXIAOGUO", color = Color.White.copy(alpha = 0.72f), style = MaterialTheme.typography.labelMedium)
                         Text("贝小果", color = Color.White, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
                     }
-                    Text("上下滑动切换 · 点按进入剧集",
+                    Text("上下滑动自动播放 · 点按进入剧集",
                         Modifier.align(Alignment.CenterEnd).padding(end = 8.dp).alpha(0.82f),
                         color = Color.White.copy(alpha = 0.92f), style = MaterialTheme.typography.labelSmall)
                 }
