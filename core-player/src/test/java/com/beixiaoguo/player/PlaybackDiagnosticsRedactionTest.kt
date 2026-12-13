@@ -1,5 +1,6 @@
 package com.beixiaoguo.player
 
+import com.beixiaoguo.coreadapter.DiagnosticPayloadSummary
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -21,6 +22,21 @@ class PlaybackDiagnosticsRedactionTest {
         assertEquals("[REDACTED]", parsed.getString("device_id_str"))
         assertEquals("[REDACTED]", parsed.getString("install_id_str"))
         assertEquals("[REDACTED]", parsed.getString("klink_egdi"))
+    }
+
+    @Test
+    fun repeatedRedactionDoesNotGrowBracketsOrConsumeEventSeparators() {
+        val raw = "url=https://api.example.invalid/video?x-signature=sig-secret&n80_tk=tk-secret&klink_egdi=egdi-secret; timeoutMs=15000; contentType=application/json"
+        val firstPass = PlaybackDiagnostics.sanitizeDiagnosticMessage(raw)
+        val sanitized = DiagnosticPayloadSummary.sanitizeText(firstPass)
+
+        assertTrue(sanitized.contains("x-signature=[REDACTED]"))
+        assertTrue(sanitized.contains("n80_tk=[REDACTED]"))
+        assertTrue(sanitized.contains("klink_egdi=[REDACTED]; timeoutMs=15000; contentType=application/json"))
+        assertFalse(sanitized.contains("[REDACTED]]]"))
+        assertFalse(sanitized.contains("sig-secret"))
+        assertFalse(sanitized.contains("tk-secret"))
+        assertFalse(sanitized.contains("egdi-secret"))
     }
 
     @Test
