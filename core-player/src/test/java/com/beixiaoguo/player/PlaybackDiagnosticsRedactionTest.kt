@@ -40,6 +40,19 @@ class PlaybackDiagnosticsRedactionTest {
     }
 
     @Test
+    fun exportedPlaybackSnapshotRedactsSignedVariantUrls() {
+        val raw = """PlaybackSnapshot=status=paused
+Variant[0] url=https://cdn.example.invalid/video.mp4?quality=1080p&n80_tk=tk-secret&x-signature=sig-secret"""
+        val sanitized = PlaybackDiagnostics.sanitizePlaybackSnapshot(raw)
+
+        assertTrue(sanitized.contains("quality=1080p"))
+        assertTrue(sanitized.contains("n80_tk=[REDACTED]"))
+        assertTrue(sanitized.contains("x-signature=[REDACTED]"))
+        assertFalse(sanitized.contains("tk-secret"))
+        assertFalse(sanitized.contains("sig-secret"))
+    }
+
+    @Test
     fun sdkHeadersAndEgressIpsAreRedacted() {
         val raw = "x-helios: sdk-secret\nx-medusa: medusa-secret\nx-request-ip: 203.0.113.10\nx-response-cinfo: 203.0.113.11"
         val sanitized = PlaybackDiagnostics.sanitizeDiagnosticMessage(raw)

@@ -1,5 +1,6 @@
 package com.beixiaoguo.coreadapter
 
+import org.json.JSONArray
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -64,6 +65,40 @@ class CoreBridgeTest {
         assertTrue(safe.startsWith("head-"))
         assertTrue(safe.endsWith("-tail"))
         assertTrue(safe.contains("sha256="))
+    }
+
+    @Test
+    fun mediaRangeRequestsUseCompactIdentityWithoutLoggingSignedUrlValues() {
+        val headers = JSONArray()
+            .put(JSONArray().put("Range").put("bytes=65536-131071"))
+            .put(JSONArray().put("Accept-Encoding").put("identity"))
+        val info = DiagnosticPayloadSummary.compactMediaRequestInfo(
+            "https://cdn.example.invalid/video/tos/asset.mp4?n80_tk=private-token&quality=1080p",
+            headers
+        )
+
+        assertTrue(info != null)
+        assertEquals("cdn.example.invalid", info?.host)
+        assertEquals("bytes=65536-131071", info?.range)
+        assertTrue(info?.pathSha256?.matches(Regex("[0-9a-f]{16}")) == true)
+        assertFalse(info.toString().contains("private-token"))
+        assertFalse(info.toString().contains("asset.mp4"))
+    }
+
+    @Test
+    fun mediaHeadProbeWithoutRangeIsCompactAndCatalogRequestsRemainDetailed() {
+        val media = DiagnosticPayloadSummary.compactMediaRequestInfo(
+            "https://cdn.example.invalid/video/tos/asset.mp4?mime_type=video_mp4",
+            JSONArray()
+        )
+        val catalog = DiagnosticPayloadSummary.compactMediaRequestInfo(
+            "https://api.example.invalid/reading/bookapi/catalog/v1/",
+            JSONArray()
+        )
+
+        assertTrue(media != null)
+        assertTrue(media?.range == null)
+        assertEquals(null, catalog)
     }
 
     @Test

@@ -80,6 +80,20 @@ class CoreCatalogTest {
         assertEquals(2, requests.get())
     }
 
+    @Test fun detailDiagnosticSummaryContainsOnlyPayloadSizeAndDigest() {
+        val privateDescription = "PRIVATE_DETAIL_TEXT_" + "x".repeat(20_000)
+        val raw = """{"id":"work-1","title":"demo","description":"$privateDescription","video_list":[{"url":"https://cdn.example.invalid/video.mp4?n80_tk=private-token"}]}"""
+
+        val summary = detailDiagnosticSummary(raw)
+
+        assertTrue(summary.startsWith("detailPayload=json bytes="))
+        assertTrue(summary.contains("sha256="))
+        assertFalse(summary.contains("PRIVATE_DETAIL_TEXT"))
+        assertFalse(summary.contains("private-token"))
+        assertFalse(summary.contains("video_list"))
+        assertTrue(summary.length < 128)
+    }
+
     @Test fun rankGroupFallbackIsOnlyForTheKnownCoreTreeParserError() {        assertTrue(RankGroupFallbackPolicy.shouldFallback("beixiaoguo:catalog.rank_groups.tree:protocol"))
         assertTrue(RankGroupFallbackPolicy.shouldFallback("beixiaoguo:catalog.rank_groups.tress:protocol"))
         assertFalse(RankGroupFallbackPolicy.shouldFallback("HTTP timeout while loading catalog.rank_groups"))

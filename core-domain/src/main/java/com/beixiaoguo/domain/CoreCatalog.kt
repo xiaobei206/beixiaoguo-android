@@ -58,12 +58,19 @@ data class Episode(
     val playable: Boolean = true,
     val playabilityKnown: Boolean = false
 )
+internal fun detailDiagnosticSummary(raw: String): String {
+    val summary = DiagnosticPayloadSummary.summarizeJson(raw)
+    val metadata = Regex("""json bytes=[0-9]+; sha256=[0-9a-f]{64}""").find(summary)?.value
+    return if (metadata != null) "detailPayload=" + metadata
+    else "detailPayloadChars=" + raw.length
+}
+
 data class WorkDetail(
     val card: WorkCard,
     val episodes: List<Episode>,
     val synopsis: String = "",
     val rawJson: String = "{}",
-    /** JSON key names/counts only; must never contain media URLs or headers. */
+    /** Bounded payload metadata only; never raw detail JSON, URLs, or headers. */
     val diagnosticSummary: String = ""
 )
 data class PlaybackProgress(val workId: String, val episodeId: String, val episodeIndex: Int, val positionMs: Long, val updatedAtMs: Long)
@@ -745,7 +752,7 @@ class CoreCatalogRepository(
             "episodes_count", "total_episodes", "totalEpisodeCount")
         val episodeCount = EpisodeCountResolution.resolve(reportedEpisodeCount, episodes.size, fallback?.episodeCount ?: 0)
         val card = WorkCard(id, title, intro, cover, episodeCount, fallback?.sourceId ?: "beixiaoguo-core", data.toString())
-        val summary = "rawDetailJSON=" + root.toString()
+        val summary = detailDiagnosticSummary(raw)
         return WorkDetail(card, episodes, intro, root.toString(), diagnosticSummary = summary)
     }
     private fun parseCards(raw: String, arrayKey: String = "items"): List<WorkCard> {

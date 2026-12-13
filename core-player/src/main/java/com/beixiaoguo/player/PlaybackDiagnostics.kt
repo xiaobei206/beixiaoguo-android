@@ -30,10 +30,8 @@ import com.beixiaoguo.coreadapter.DiagnosticPayloadSummary
 /**
  * Verbose local-only diagnostic journal.
  *
- * Each event is appended and closed on a serial IO executor. Large events are never
- * substring-truncated: a record may occupy its own segment when it exceeds the
- * normal segment size. Export streams segment files directly to avoid building a
- * potentially very large String in memory.
+ * Each event is sanitized and bounded before persistence. Export streams segment
+ * files directly to avoid building a potentially very large String in memory.
  */
 object PlaybackDiagnostics {
     private const val SEGMENT_LIMIT_BYTES = 2L * 1024L * 1024L
@@ -162,6 +160,12 @@ object PlaybackDiagnostics {
             match.groupValues[1] + "[REDACTED]"
         }
     }
+
+    internal fun sanitizePlaybackSnapshot(snapshot: String): String =
+        DiagnosticPayloadSummary.boundText(
+            DiagnosticPayloadSummary.sanitizeText(sanitizeDiagnosticMessage(snapshot)),
+            8 * 1024
+        )
 
     /** Emits bounded, redacted JSON summaries; never writes raw large payloads. */
     fun formatJsonForLog(raw: String): String = DiagnosticPayloadSummary.summarizeJson(raw)
@@ -355,7 +359,7 @@ object PlaybackDiagnostics {
             appendLine("RetainedSegments=" + files.size)
             files.forEach { appendLine("Segment=" + it.name + "; bytes=" + it.length()) }
             appendLine("PlaybackSnapshot_BEGIN")
-            appendLine(DiagnosticPayloadSummary.boundText(playbackSnapshot, 8 * 1024))
+            appendLine(sanitizePlaybackSnapshot(playbackSnapshot))
             appendLine("PlaybackSnapshot_END")
             appendLine()
             appendLine("PRIVACY / HANDLING")

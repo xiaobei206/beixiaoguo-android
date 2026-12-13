@@ -352,7 +352,9 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
         player.stop()
         requestStartedAt = SystemClock.elapsedRealtime()
         val episode = detail.episodes.getOrNull(activeEpisodeIndex)
-        PlaybackDiagnostics.record("Stage=play_start; episodeCount=" + detail.episodes.size + "; " + detail.diagnosticSummary)
+        PlaybackDiagnostics.record("Stage=play_start; workId=" + detail.card.id +
+            "; title=" + detail.card.title.take(100) + "; episodeCount=" + detail.episodes.size +
+            "; " + detail.diagnosticSummary)
         update { it.copy(status = "loading", message = "正在载入播放资源…",
             workId = detail.card.id, workTitle = detail.card.title,
             episodeId = episode?.id.orEmpty(), episodeTitle = episode?.title.orEmpty(),

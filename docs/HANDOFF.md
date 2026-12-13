@@ -20,7 +20,7 @@
 - 最低 Android API 24，打包 ABI 仅 arm64-v8a 和 x86_64。
 - 不同时嵌入 Go Core。Core 通过 AAR 提供 Rust runtime。
 - lvguo-core 标注 GPL-3.0；本仓库只参考公开的高层架构思路，不复制其 Java/Kotlin 源文件。
-- DEBUG 诊断按项目主人的要求不做脱敏：原样保留 URL、query、Core JSON 与异常消息。
+- DEBUG TXT 对签名参数、身份标识、Cookie、token 和密钥必须脱敏。媒体 Range/206 日志保留 Host、路径哈希、Range、状态、字节数、Content-Range、缓存状态和时延；大详情 JSON 只记录字节数与 SHA-256，禁止输出原始详情 JSON。
 - 不将标题软去重用作收藏、历史或剧集进度主键。
 - Core v1.0.0 代理只支持其文档声明的部分 ISO CENC `cenc` 布局，不能宣称支持所有 DRM/加密视频。
 - 外部明文 HTTP 视频 URL 默认拒绝；仅允许 HTTPS 媒体与本机 loopback 代理，不要为了兼容 CDN 全局开启 cleartext。
@@ -125,3 +125,11 @@
 - Safe diagnostics distinguish Spade decoding/marker/output failures from final AES-128 length mismatch; only failure-stage labels and encoded/derived character counts are logged. Wrapped key material and derived key contents are never logged.
 - Build 10 includes the repeat-redaction fix and semicolon-preserving URL sanitization tests. Official Android Release remains pinned to Core `v1.0.0`; this is a debug-only test package.
 - Device acceptance remains pending: require `cenc_proxy_decryption_armed=true`, `cenc_registered_url_count > 0`, proxy Range activity, and a rendered first frame. CI success alone does not prove a live stream plays.
+
+
+## 2026-12-13 Build 11 — compact DEBUG TXT (candidate)
+
+- App mobile/TV version `0.1.10 / versionCode 11`; debug CI artifact name `beixiaoguo-android-build11-debug-test-build`.
+- Keeps the same pinned Rust Core candidate SHA `94346ae598d6dd9cae32d4a6b4c53cff14a5660c`; official Release remains pinned to Core v1.0.0.
+- Media HTTP diagnostics now avoid repeating signed URLs and full CDN response header arrays for each Range request, while recording Range/status/content-length/content-range/elapsed/cache/received-byte evidence. PlaybackSnapshot Variant URLs are sanitized, and play-start logs store detail JSON size+digest only.
+- Regression tests and exact-SHA Android CI are pending; no new playback acceptance is claimed.
