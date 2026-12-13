@@ -98,6 +98,28 @@ object DiagnosticPayloadSummary {
 
     fun summarizeJson(raw: String): String {
         val bytes = raw.toByteArray(Charsets.UTF_8)
+        if (bytes.size > 128 * 1024) {
+            // Do not build a second multi-megabyte JSONObject just to log a response
+            // that the catalog parser is about to parse itself.
+            val sampledKeys = Regex("\\\"([A-Za-z_][A-Za-z0-9_]{0,48})\\\"\\\\s*:")
+                .findAll(raw.take(12 * 1024))
+                .map { it.groupValues[1] }
+                .distinct()
+                .take(24)
+                .joinToString(",")
+            val fieldCounts = Regex("\\\"(video_list|video_data|cell_data|episode_list|streams|items)\\\"\\\\s*:")
+                .findAll(raw)
+                .map { it.groupValues[1] }
+                .groupingBy { it }
+                .eachCount()
+                .entries
+                .joinToString(",") { it.key + "=" + it.value }
+            return boundText(
+                "json bytes=${bytes.size}; sha256=${sha256(bytes)}; largePayload=true; " +
+                    "sampledKeys=[$sampledKeys]; collectionFieldOccurrences=[$fieldCounts]; body=omitted",
+                MAX_JSON_CHARS
+            )
+        }
         val summary = runCatching {
             val trimmed = raw.trim()
             when {

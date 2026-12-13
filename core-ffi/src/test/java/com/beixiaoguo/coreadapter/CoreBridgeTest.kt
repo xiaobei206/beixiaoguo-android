@@ -44,6 +44,19 @@ class CoreBridgeTest {
     }
 
     @Test
+    fun megabyteScaleJsonIsSummarizedWithoutCopyingThePayloadIntoTheLog() {
+        val largeValue = "z".repeat(3_000)
+        val rows = (0 until 60).joinToString(",") { "\"$it-$largeValue\"" }
+        val raw = """{"data":{"video_list":[$rows]}}"""
+        val summary = DiagnosticPayloadSummary.summarizeJson(raw)
+        assertTrue(raw.length > 128 * 1024)
+        assertTrue(summary.contains("largePayload=true"))
+        assertTrue(summary.contains("video_list"))
+        assertFalse(summary.contains(largeValue))
+        assertTrue(summary.length < 2_000)
+    }
+
+    @Test
     fun boundedEventKeepsBothEndsAndDigest() {
         val raw = "head-" + "x".repeat(20_000) + "-tail"
         val safe = DiagnosticPayloadSummary.boundText(raw, 4_096)
