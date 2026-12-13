@@ -101,6 +101,7 @@ fun RankScreen(
     var contentTabs by remember { mutableStateOf<List<RankContentTab>>(emptyList()) }
     var selectedContentId by rememberSaveable { mutableStateOf("") }
     var selectedGroupId by rememberSaveable { mutableStateOf("") }
+    var rankReloadKey by remember { mutableIntStateOf(0) }
     var rows by remember { mutableStateOf<List<RankedWork>>(emptyList()) }
     var nextOffset by remember { mutableIntStateOf(0) }
     var hasMore by remember { mutableStateOf(false) }
@@ -133,7 +134,7 @@ fun RankScreen(
 
     LaunchedEffect(Unit) { if (contentTabs.isEmpty()) loadTabs() }
 
-    LaunchedEffect(selectedGroupId) {
+    LaunchedEffect(selectedGroupId, rankReloadKey) {
         if (selectedGroupId.isBlank()) return@LaunchedEffect
         loading = true
         error = ""
@@ -214,7 +215,7 @@ fun RankScreen(
                     Box(Modifier.fillMaxWidth().height(320.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
                 }
                 error.isNotBlank() && rows.isEmpty() -> fullLine("err") {
-                    ErrorView(error) { if (contentTabs.isEmpty()) loadTabs() else selectedGroupId = selectedGroupId }
+                    ErrorView(error) { if (contentTabs.isEmpty()) loadTabs() else rankReloadKey++ }
                 }
                 rows.isEmpty() -> fullLine("empty") { EmptyView(Icons.Outlined.Theaters, "这个榜单暂时是空的") }
                 else -> {
