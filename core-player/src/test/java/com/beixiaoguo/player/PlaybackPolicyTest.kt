@@ -8,6 +8,25 @@ import org.junit.Test
 import java.io.IOException
 
 class PlaybackPolicyTest {
+    @Test fun coreResolverFailuresRetainTheFailureAndAttemptSummary() {
+        val summary = formatCoreErrorParts(
+            listOf(
+                "failure=Signature(Legacy/build)",
+                "attempts=[VideoTab:select=NoCompatibleStream,SingleV5:select=NoCompatibleStream]"
+            )
+        )
+        assertTrue(summary.contains("Signature(Legacy/build)"))
+        assertTrue(summary.contains("VideoTab:select=NoCompatibleStream"))
+        assertEquals(
+            PlaybackFailureLayer.DECODER,
+            PlaybackRecoveryPolicy.classify(IllegalStateException("NoCompatibleStream"))
+        )
+        assertEquals(
+            PlaybackFailureLayer.RESOURCE,
+            PlaybackRecoveryPolicy.classify(IllegalStateException("Legacy signature failed"))
+        )
+    }
+
     @Test fun networkFailuresDoNotTriggerDecoderFallback() {
         assertEquals(PlaybackFailureLayer.RESOURCE, PlaybackRecoveryPolicy.classify(IOException("HTTP timeout")))
         assertNull(PlaybackRecoveryPolicy.nextDecoderFallback(0, 3, PlaybackRecoveryPolicy.MAX_DECODER_FALLBACKS))

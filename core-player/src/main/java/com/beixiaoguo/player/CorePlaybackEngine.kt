@@ -109,6 +109,10 @@ object DecoderCapabilities {
     }
 }
 
+internal fun formatCoreErrorParts(parts: List<String>): String =
+    parts.filter { it.isNotBlank() }.distinct().joinToString("; ")
+        .ifBlank { "unspecified_core_error" }
+
 enum class PlaybackFailureLayer { RESOURCE, SECURITY_POLICY, CONTAINER_OR_DECRYPTION, DECODER, OUTPUT, UNKNOWN }
 
 object PlaybackRecoveryPolicy {
@@ -133,14 +137,15 @@ object PlaybackRecoveryPolicy {
         val chain = generateSequence(error) { it.cause }.take(12).toList()
         val names = chain.joinToString(" ") { it.javaClass.name + " " + it.message.orEmpty() }.lowercase(Locale.ROOT)
         if (names.contains("cleartext") && names.contains("http")) return PlaybackFailureLayer.SECURITY_POLICY
-        if (names.contains("decoderinitializationexception") || names.contains("mediacodec") ||
-            names.contains("decoder failed") || names.contains("codec error")) return PlaybackFailureLayer.DECODER
+        if (names.contains("nocompatiblestream") || names.contains("decoderinitializationexception") ||
+            names.contains("mediacodec") || names.contains("decoder failed") ||
+            names.contains("codec error")) return PlaybackFailureLayer.DECODER
         if (names.contains("parserexception") || names.contains("cenc") || names.contains("decrypt") ||
             names.contains("mp4") || names.contains("extractor") || names.contains("malformed container")) {
             return PlaybackFailureLayer.CONTAINER_OR_DECRYPTION
         }
         if (chain.any { it is IOException } || names.contains("http") || names.contains("timeout") ||
-            names.contains("connection")) return PlaybackFailureLayer.RESOURCE
+            names.contains("connection") || names.contains("signature")) return PlaybackFailureLayer.RESOURCE
         if (names.contains("surface") || names.contains("render") || names.contains("output")) return PlaybackFailureLayer.OUTPUT
         return PlaybackFailureLayer.UNKNOWN
     }
@@ -709,13 +714,39 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
     }
 
     private fun extractCoreError(root: JSONObject): String {
-        val err = root.optJSONObject("error")
-        if (err != null) {
+        val parts = mutableListOf<String>()
+        root.optJSONObject("error")?.let { err ->
             val code = firstString(err, "code", "kind", "type")
             val message = firstString(err, "message", "detail", "reason")
-            return listOf(code, message).filter { it.isNotBlank() }.joinToString(":").ifBlank { "error_object" }
+            val summary = listOf(code, message).filter { it.isNotBlank() }.joinToString(":")
+            if (summary.isNotBlank()) parts += "error=$summary"
         }
-        return firstString(root, "error", "error_code", "message", "code").ifBlank { "unspecified_core_error" }
+        root.optJSONObject("failure")?.let { failure ->
+            val kind = firstString(failure, "kind", "code", "type")
+            val route = firstString(failure, "route")
+            val stage = firstString(failure, "stage")
+            val status = failure.optInt("http_status", 0)
+            val summary = buildString {
+                if (kind.isNotBlank()) append(kind)
+                if (route.isNotBlank() || stage.isNotBlank()) append("($route/$stage)")
+                if (status > 0) append("[http=").append(status).append("]")
+            }
+            if (summary.isNotBlank()) parts += "failure=$summary"
+        }
+        root.optJSONObject("diagnostics")?.optJSONArray("attempts")?.let { attempts ->
+            val failures = (0 until attempts.length()).mapNotNull { index ->
+                val attempt = attempts.optJSONObject(index) ?: return@mapNotNull null
+                val failure = firstString(attempt, "failure")
+                if (failure.isBlank()) return@mapNotNull null
+                firstString(attempt, "route") + ":" + firstString(attempt, "stage") + "=" + failure
+            }
+            if (failures.isNotEmpty()) parts += "attempts=[${failures.joinToString(",")}]"
+        }
+        if (parts.isEmpty()) {
+            val fallback = firstString(root, "error", "error_code", "message", "code")
+            if (fallback.isNotBlank()) parts += fallback
+        }
+        return formatCoreErrorParts(parts)
     }
 
     private fun summarizeCoreJson(raw: String): String = "rawCoreJson=" + PlaybackDiagnostics.formatJsonForLog(raw)
