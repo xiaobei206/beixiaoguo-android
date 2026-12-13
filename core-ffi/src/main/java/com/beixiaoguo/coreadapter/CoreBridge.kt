@@ -15,6 +15,18 @@ import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
+/**
+ * Decodes only request bodies that the HTTP method is allowed to send.
+ * A missing/JSON-null body is not the string "null" and GET/HEAD never carry a body.
+ */
+internal fun decodeRequestBody(method: String, encodedBody: String?, bodyIsJsonNull: Boolean): ByteArray {
+    if (method.equals("GET", true) || method.equals("HEAD", true) || bodyIsJsonNull) {
+        return ByteArray(0)
+    }
+    val encoded = encodedBody?.takeIf { it.isNotBlank() && it != "null" } ?: return ByteArray(0)
+    return Base64.decode(encoded, Base64.DEFAULT)
+}
+
 /** Core builds and validates service requests; this adapter only performs raw HTTP exchange. */
 class AndroidHttpHostCallbacks(private val diagnosticSink: ((String) -> Unit)? = null) : BeixiaoguoHostCallbacks {
     private val active = ConcurrentHashMap.newKeySet<HttpURLConnection>()
@@ -40,24 +52,27 @@ class AndroidHttpHostCallbacks(private val diagnosticSink: ((String) -> Unit)? =
             useCaches = false
         }
         active.add(connection)
-        val requestHeadersForLog = request.optJSONArray("headers") ?: JSONArray()
-        val safeHeaders = JSONArray()
-        for (i in 0 until requestHeadersForLog.length()) {
-            val pair = requestHeadersForLog.optJSONArray(i) ?: continue
-            if (pair.length() < 2) continue
-            val headerName = pair.optString(0)
-            safeHeaders.put(JSONArray().put(headerName).put(redactHeaderValue(headerName, pair.optString(1))))
-        }
-        val encodedForLog = request.optString("body_base64", "")
-        val requestBodyForLog = if (encodedForLog.isBlank()) ByteArray(0) else
-            runCatching { Base64.decode(encodedForLog, Base64.DEFAULT) }.getOrDefault(ByteArray(0))
-        diagnosticSink?.invoke("HTTP_REQUEST method=" + connection.requestMethod +
-            "; url=" + rawUrl + "; timeoutMs=" + timeout + "; maxResponseBytes=" + maxResponse +
-            "; headers=" + safeHeaders + "; bodyBytes=" + requestBodyForLog.size +
-            "; bodySha256=" + sha256(requestBodyForLog) +
-            "; body=" + if (requestBodyForLog.isEmpty()) "<empty>" else
-                formatJsonForLog(String(requestBodyForLog, Charsets.UTF_8)))
         try {
+            val requestHeadersForLog = request.optJSONArray("headers") ?: JSONArray()
+            val safeHeaders = JSONArray()
+            for (i in 0 until requestHeadersForLog.length()) {
+                val pair = requestHeadersForLog.optJSONArray(i) ?: continue
+                if (pair.length() < 2) continue
+                val headerName = pair.optString(0)
+                safeHeaders.put(JSONArray().put(headerName).put(redactHeaderValue(headerName, pair.optString(1))))
+            }
+            val bodyValue = request.opt("body_base64")
+            val requestBodyForLog = decodeRequestBody(
+                method = connection.requestMethod,
+                encodedBody = bodyValue as? String,
+                bodyIsJsonNull = request.isNull("body_base64")
+            )
+            diagnosticSink?.invoke("HTTP_REQUEST method=" + connection.requestMethod +
+                "; url=" + rawUrl + "; timeoutMs=" + timeout + "; maxResponseBytes=" + maxResponse +
+                "; headers=" + safeHeaders + "; bodyBytes=" + requestBodyForLog.size +
+                "; bodySha256=" + sha256(requestBodyForLog) +
+                "; body=" + if (requestBodyForLog.isEmpty()) "<empty>" else
+                    formatJsonForLog(String(requestBodyForLog, Charsets.UTF_8)))
             val requestHeaders = request.optJSONArray("headers") ?: JSONArray()
             for (i in 0 until requestHeaders.length()) {
                 val pair = requestHeaders.optJSONArray(i) ?: continue
@@ -69,14 +84,12 @@ class AndroidHttpHostCallbacks(private val diagnosticSink: ((String) -> Unit)? =
                     name.equals("connection", true)) continue
                 connection.setRequestProperty(name, value)
             }
-            val encodedBody = request.optString("body_base64", "")
-            if (encodedBody.isNotEmpty() && encodedBody != "null") {
-                val body = Base64.decode(encodedBody, Base64.DEFAULT)
+            if (requestBodyForLog.isNotEmpty()) {
                 val maxRequest = request.optInt("max_request_body_bytes", 3 * 1024 * 1024)
                     .coerceIn(0, 3 * 1024 * 1024)
-                if (body.size > maxRequest) throw IOException("Request body exceeds Core limit")
+                if (requestBodyForLog.size > maxRequest) throw IOException("Request body exceeds Core limit")
                 connection.doOutput = true
-                connection.outputStream.use { it.write(body) }
+                connection.outputStream.use { it.write(requestBodyForLog) }
             }
             val status = connection.responseCode
             val input = if (status >= 400) connection.errorStream
