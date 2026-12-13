@@ -6,6 +6,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
@@ -120,6 +121,10 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
     // Formal full-screen player state (Kaixinguo-style overlay).
     var formalPlayerDetail by remember { mutableStateOf<WorkDetail?>(null) }
     var playerPresented by rememberSaveable { mutableStateOf(false) }
+    val playerVisibility = remember { MutableTransitionState(false) }
+    LaunchedEffect(playerPresented, formalPlayerDetail != null) {
+        playerVisibility.targetState = playerPresented && formalPlayerDetail != null
+    }
 
     // Shared active detail (for danmaku & progress tracking).
     var activeDetail by remember { mutableStateOf<WorkDetail?>(null) }
@@ -205,7 +210,7 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
     }
 
     val pagerState = rememberPagerState(pageCount = { feed.size })
-    val feedVisible = !playerPresented && router.tab == AppTab.FEED && router.top == null
+    val feedVisible = !playerPresented && !playerVisibility.currentState && router.tab == AppTab.FEED && router.top == null
     val selectedFeedCard = feed.getOrNull(pagerState.currentPage)
 
     // Preload next page when approaching end of feed.
@@ -391,7 +396,7 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
 
         // Formal full-screen player overlay (identical transition & layout to Kaixinguo).
         AnimatedVisibility(
-            visible = playerPresented && formalPlayerDetail != null,
+            visibleState = playerVisibility,
             enter = slideInVertically(tween(260)) { it },
             exit = slideOutVertically(tween(220)) { it },
         ) {
