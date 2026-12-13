@@ -87,7 +87,7 @@ object DiagnosticPayloadSummary {
         val binaryMime = type.startsWith("video/") || type.startsWith("audio/") ||
             type.startsWith("image/") || type in setOf("application/octet-stream", "application/mp4")
         if (binaryMime || body.any { it == 0.toByte() } ||
-            (body.size > 4 * 1024 && !(looksJson || type.contains("json") || type.endsWith("+json"))) {
+            (body.size > 4 * 1024 && !(looksJson || type.contains("json") || type.endsWith("+json")))) {
             val firstHex = body.take(24).joinToString("") { "%02x".format(it.toInt() and 0xff) }
             return "<body omitted; contentType=$type; bytes=${body.size}; sha256=${sha256(body)}; firstBytesHex=$firstHex>"
         }
@@ -157,7 +157,6 @@ object DiagnosticPayloadSummary {
 }
 
 /**
-
  * Decodes only request bodies that the HTTP method is allowed to send.
  * A missing/JSON-null body is not the string "null" and GET/HEAD never carry a body.
  */
