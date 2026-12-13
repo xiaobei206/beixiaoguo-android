@@ -348,6 +348,139 @@ class LocalLibraryStore(context: Context) {
         prefs.edit().putString("search_history", JSONArray(rows).toString()).apply()
     }
 
+    @Synchronized fun booleanSetting(key: String, defaultValue: Boolean = false): Boolean {
+        require(key.matches(Regex("[a-z0-9_]{1,64}"))) { "Invalid local setting key" }
+        return prefs.getBoolean("setting:" + key, defaultValue)
+    }
+
+    @Synchronized fun setBooleanSetting(key: String, value: Boolean) {
+        require(key.matches(Regex("[a-z0-9_]{1,64}"))) { "Invalid local setting key" }
+        check(prefs.edit().putBoolean("setting:" + key, value).commit()) {
+            "Could not save local setting"
+        }
+    }
+
+    @Synchronized fun exportBackup(): String {
+        val progressRows = prefs.all.entries.asSequence()
+            .filter { it.key.startsWith("progress:") }
+            .mapNotNull { entry ->
+                val raw = entry.value as? String ?: return@mapNotNull null
+                runCatching {
+                    val value = JSONObject(raw)
+                    LocalLibraryBackupProgress(
+                        key = entry.key,
+                        episodeId = value.optString("episode_id"),
+                        episodeIndex = value.optInt("episode_index").coerceAtLeast(0),
+                        positionMs = value.optLong("position_ms").coerceAtLeast(0L),
+                        updatedAtMs = value.optLong("updated_at_ms").coerceAtLeast(0L)
+                    )
+                }.getOrNull()
+            }
+            .sortedByDescending { it.updatedAtMs }
+            .take(LocalLibraryBackupCodec.MAX_PROGRESS)
+            .toList()
+        return LocalLibraryBackupCodec.encode(
+            LocalLibraryBackupDocument(
+                createdAtMs = System.currentTimeMillis(),
+                favorites = favorites().take(LocalLibraryBackupCodec.MAX_FAVORITES),
+                followUps = followUps().take(LocalLibraryBackupCodec.MAX_FOLLOW_UPS),
+                history = history().take(LocalLibraryBackupCodec.MAX_HISTORY),
+                ignoredWorkKeys = ignoredWorkKeys().take(LocalLibraryBackupCodec.MAX_IGNORED),
+                seenIds = seenIds().take(LocalLibraryBackupCodec.MAX_SEEN),
+                searchHistory = searchHistory().take(LocalLibraryBackupCodec.MAX_SEARCH_HISTORY),
+                progress = progressRows
+            )
+        )
+    }
+
+    @Synchronized fun importBackup(raw: String): LocalLibraryImportSummary {
+        // Decode and validate the entire file before touching SharedPreferences.
+        val incoming = LocalLibraryBackupCodec.decode(raw)
+        val oldFavorites = favorites()
+        val oldFollowUps = followUps()
+        val oldHistory = history()
+        val oldSearchHistory = searchHistory()
+
+        fun mergeCards(current: List<WorkCard>, imported: List<WorkCard>, limit: Int): Pair<List<WorkCard>, Int> {
+            val oldKeys = current.map { it.hardKey }.toHashSet()
+            val merged = (current + imported).distinctBy { it.hardKey }.take(limit)
+            return merged to merged.count { it.hardKey !in oldKeys }
+        }
+        val (mergedFavorites, favoritesAdded) = mergeCards(
+            oldFavorites, incoming.favorites, LocalLibraryBackupCodec.MAX_FAVORITES
+        )
+        val (mergedFollowUps, followUpsAdded) = mergeCards(
+            oldFollowUps, incoming.followUps, LocalLibraryBackupCodec.MAX_FOLLOW_UPS
+        )
+        val (mergedHistory, historyAdded) = mergeCards(
+            oldHistory, incoming.history, LocalLibraryBackupCodec.MAX_HISTORY
+        )
+        fun mergeTerms(current: List<String>, imported: List<String>, limit: Int): Pair<List<String>, Int> {
+            val oldKeys = current.map { it.trim().lowercase(Locale.ROOT) }.toHashSet()
+            val merged = (current + imported)
+                .filter { it.isNotBlank() }
+                .distinctBy { it.trim().lowercase(Locale.ROOT) }
+                .take(limit)
+            return merged to merged.count { it.trim().lowercase(Locale.ROOT) !in oldKeys }
+        }
+        val (mergedSearchHistory, searchTermsAdded) = mergeTerms(
+            oldSearchHistory, incoming.searchHistory, LocalLibraryBackupCodec.MAX_SEARCH_HISTORY
+        )
+        val mergedIgnored = (ignoredWorkKeys() + incoming.ignoredWorkKeys)
+            .distinct().takeLast(LocalLibraryBackupCodec.MAX_IGNORED).toCollection(LinkedHashSet())
+        val mergedSeen = (seenIds() + incoming.seenIds)
+            .distinct().takeLast(LocalLibraryBackupCodec.MAX_SEEN).toCollection(LinkedHashSet())
+
+        val existingProgressKeys = prefs.all.keys.filter { it.startsWith("progress:") }.toHashSet()
+        var addedProgressKeys = 0
+        var progressUpdated = 0
+        val editor = prefs.edit()
+            .putString("favorites", encodeCards(mergedFavorites))
+            .putString("followups", encodeCards(mergedFollowUps))
+            .putString("history", encodeCards(mergedHistory))
+            .putString("search_history", JSONArray(mergedSearchHistory).toString())
+            .putStringSet("feed_ignored_work_keys", mergedIgnored)
+            .putStringSet("feed_seen_ids", mergedSeen)
+
+        for (row in incoming.progress) {
+            val currentRaw = prefs.getString(row.key, null)
+            val currentUpdatedAt = currentRaw?.let { value ->
+                runCatching { JSONObject(value).optLong("updated_at_ms", 0L) }.getOrDefault(0L)
+            } ?: -1L
+            if (currentRaw == null && existingProgressKeys.size + addedProgressKeys >= LocalLibraryBackupCodec.MAX_PROGRESS) {
+                continue
+            }
+            if (currentRaw == null || row.updatedAtMs >= currentUpdatedAt) {
+                editor.putString(row.key, JSONObject()
+                    .put("episode_id", row.episodeId)
+                    .put("episode_index", row.episodeIndex)
+                    .put("position_ms", row.positionMs)
+                    .put("updated_at_ms", row.updatedAtMs).toString())
+                if (currentRaw == null) addedProgressKeys++
+                progressUpdated++
+            }
+        }
+
+        check(editor.commit()) { "Could not save imported local library data" }
+        favoritesCache = mergedFavorites
+        followUpsCache = mergedFollowUps
+        historyCache = mergedHistory
+        searchHistoryCache = mergedSearchHistory
+        ignoredCache = mergedIgnored.toSet()
+        seenCache = mergedSeen.toSet()
+        return LocalLibraryImportSummary(
+            favoritesAdded = favoritesAdded,
+            followUpsAdded = followUpsAdded,
+            historyAdded = historyAdded,
+            searchTermsAdded = searchTermsAdded,
+            progressUpdated = progressUpdated
+        )
+    }
+
+    private fun encodeCards(rows: List<WorkCard>): String = JSONArray().apply {
+        rows.forEach { put(JSONObject(it.storedJson())) }
+    }.toString()
+
     private fun readCards(key: String): List<WorkCard> = runCatching {
         val array = JSONArray(prefs.getString(key, "[]"))
         (0 until array.length()).mapNotNull { i ->
