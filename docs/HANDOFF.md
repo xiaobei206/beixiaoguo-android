@@ -108,7 +108,7 @@
 ## 2026-12-13 Build 9 — Openhongguo Spade parity diagnostics (active candidate)
 
 - Android test branch: `fix/spade-openhongguo-build9-20261213`; app version `0.1.8`, versionCode `9` for both mobile and TV.
-- Core validation PR: [#20](https://github.com/xiaobei206/beixiaoguo-core-rust/pull/20), exact source SHA `e346d7d6e9e53b6bf5c79e0a909b2a76f33b96d8`, source branch `fix/spade-openhongguo-parity-diagnostics-20261213`. The Android CI fetches this immutable SHA and embeds it in `CORE_BUILD_PROVENANCE.txt`.
+- Core validation PR: [#20](https://github.com/xiaobei206/beixiaoguo-core-rust/pull/20), exact source SHA `23acc11c34fe3859392fe355bb26d2f761dc6240`, source branch `fix/spade-openhongguo-parity-diagnostics-20261213`. The Android CI fetches this immutable SHA and embeds it in `CORE_BUILD_PROVENANCE.txt`.
 - The Core patch adds the live Spade regression vector from `xiaobei206/openhongguo/internal/drm/spade_test.go`, aligns Base64 behavior with that SDK, and logs only failure-stage codes and encoded/derived character counts. It never logs wrapped Spade material or derived key contents.
 - Build 9 also makes diagnostic redaction idempotent: placeholders no longer acquire extra closing brackets, and URL sanitization preserves semicolon-separated fields such as `timeoutMs=15000`.
 - Build 8's fail-closed behavior remains in place. Build 9 is not considered playback-fixed until an authorized stream yields `cenc_proxy_decryption_armed=true`, `cenc_registered_url_count > 0`, and the player renders its first frame.
