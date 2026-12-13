@@ -143,6 +143,7 @@ private fun TvRoot(lifecycleOwner: LifecycleOwner) {
     var searchLoadingMore by remember { mutableStateOf(false) }
     var searchHistory by remember { mutableStateOf(library.searchHistory()) }
     var hotSearchTerms by remember { mutableStateOf<List<String>>(emptyList()) }
+    var searchSuggestions by remember { mutableStateOf<List<String>>(emptyList()) }
     var searchGeneration by remember { mutableIntStateOf(0) }
     var revision by remember { mutableIntStateOf(0) }
 
@@ -206,6 +207,7 @@ private fun TvRoot(lifecycleOwner: LifecycleOwner) {
         } catch (failure: Throwable) {
             if (generation == searchGeneration) {
                 searchMessage = "搜索失败：" + (failure.message ?: failure.javaClass.simpleName)
+                searchHistory = library.searchHistory()
             }
         } finally {
             if (generation == searchGeneration) {
@@ -247,6 +249,21 @@ private fun TvRoot(lifecycleOwner: LifecycleOwner) {
         if (showSearch) {
             searchHistory = library.searchHistory()
             hotSearchTerms = repository.hotSearch()
+        }
+    }
+
+    LaunchedEffect(showSearch, query) {
+        val prefix = query.trim()
+        searchSuggestions = emptyList()
+        if (!showSearch || prefix.isBlank()) return@LaunchedEffect
+        delay(280)
+        try {
+            val values = repository.suggestions(prefix)
+            if (showSearch && query.trim() == prefix) searchSuggestions = values
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (_: Throwable) {
+            // CoreCatalogRepository records the diagnostic; direct search remains usable.
         }
     }
 
@@ -515,6 +532,13 @@ private fun TvRoot(lifecycleOwner: LifecycleOwner) {
                         enabled = query.isNotBlank() && !searchLoading,
                         modifier = Modifier.padding(start = 12.dp)
                     ) { Text(if (searchLoading) "搜索中…" else "搜索") }
+                }
+                if (searchSuggestions.isNotEmpty()) {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 8.dp)) {
+                        items(searchSuggestions.take(8)) { term ->
+                            OutlinedButton(onClick = { submitSearch(term) }) { Text(term) }
+                        }
+                    }
                 }
                 if (searchMessage.isNotBlank()) Text(searchMessage, color = if (searchMessage.startsWith("搜索失败")) Color(0xFFFFB4AB) else MaterialTheme.colorScheme.onSurfaceVariant)
                 if (searchResults.isNotEmpty()) {
