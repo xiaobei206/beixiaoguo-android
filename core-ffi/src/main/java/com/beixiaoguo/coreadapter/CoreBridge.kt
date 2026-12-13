@@ -107,13 +107,12 @@ object DiagnosticPayloadSummary {
                 .distinct()
                 .take(24)
                 .joinToString(",")
-            val fieldCounts = Regex("\"(video_list|video_data|cell_data|episode_list|streams|items)\"\\s*:")
-                .findAll(raw)
-                .map { it.groupValues[1] }
-                .groupingBy { it }
-                .eachCount()
-                .entries
-                .joinToString(",") { it.key + "=" + it.value }
+            val fieldCounts = listOf("video_list", "video_data", "cell_data", "episode_list", "streams", "items")
+                .mapNotNull { key ->
+                    val count = countArrayElements(raw, key)
+                    if (count > 0) key + "=" + count else null
+                }
+                .joinToString(",")
             return boundText(
                 "json bytes=${bytes.size}; sha256=${sha256(bytes)}; largePayload=true; " +
                     "sampledKeys=[$sampledKeys]; collectionFieldOccurrences=[$fieldCounts]; body=omitted",
@@ -129,6 +128,56 @@ object DiagnosticPayloadSummary {
             }
         }.getOrElse { boundText(sanitizeText(raw), 1_024) }
         return boundText("json bytes=${bytes.size}; sha256=${sha256(bytes)}; summary=$summary", MAX_JSON_CHARS)
+    }
+
+    private fun countArrayElements(raw: String, key: String): Int {
+        val pattern = Regex("\\\"" + Regex.escape(key) + "\\\"\\\\s*:\\s*\\[")
+        var total = 0
+        for (match in pattern.findAll(raw).take(24)) {
+            var depth = 0
+            var inString = false
+            var escaped = false
+            var hasValue = false
+            var count = 0
+            var index = match.range.last + 1
+            while (index < raw.length && count < 100_000) {
+                val ch = raw[index]
+                if (inString) {
+                    when {
+                        escaped -> escaped = false
+                        ch == '\\\\' -> escaped = true
+                        ch == '"' -> inString = false
+                    }
+                    index++
+                    continue
+                }
+                when (ch) {
+                    '"' -> {
+                        inString = true
+                        if (depth == 0) hasValue = true
+                    }
+                    '{', '[' -> {
+                        if (depth == 0) hasValue = true
+                        depth++
+                    }
+                    '}', ']' -> {
+                        if (ch == ']' && depth == 0) {
+                            if (hasValue) count++
+                            break
+                        }
+                        if (depth > 0) depth--
+                    }
+                    ',' -> if (depth == 0) {
+                        if (hasValue) count++
+                        hasValue = false
+                    }
+                    else -> if (depth == 0 && !ch.isWhitespace()) hasValue = true
+                }
+                index++
+            }
+            total = (total + count).coerceAtMost(100_000)
+        }
+        return total
     }
 
     private fun summarizeValue(value: Any?, key: String, depth: Int): Any? {

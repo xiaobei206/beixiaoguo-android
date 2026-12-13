@@ -51,7 +51,7 @@ class CoreBridgeTest {
         val summary = DiagnosticPayloadSummary.summarizeJson(raw)
         assertTrue(raw.length > 128 * 1024)
         assertTrue(summary.contains("largePayload=true"))
-        assertTrue(summary.contains("video_list"))
+        assertTrue(summary.contains("video_list=60"))
         assertFalse(summary.contains(largeValue))
         assertTrue(summary.length < 2_000)
     }
