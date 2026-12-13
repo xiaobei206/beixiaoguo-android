@@ -3,7 +3,12 @@ package com.beixiaoguo.domain
 import android.content.Context
 import com.beixiaoguo.core.BeixiaoguoClient
 import com.beixiaoguo.core.CoreException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -11,6 +16,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.text.Normalizer
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
 data class WorkCard(
@@ -71,10 +77,10 @@ internal object EpisodeCountResolution {
 data class CatalogPage(val items: List<WorkCard>, val cursor: String, val hasMore: Boolean)
 data class RankGroup(val id: String, val name: String, val isFallback: Boolean = false)
 
-/** Bounded fallback for the known Core v1.0.0 rank-groups tree preflight error. */
+/** A selector-backed short-drama fallback, never an ebook/classic tab. */
 internal object RankGroupFallbackPolicy {
     private val defaults = listOf(
-        RankGroup("7224069876808155173", "经典榜（临时入口）", isFallback = true)
+        RankGroup(ShortRankGroupId.encode("all", "all_hot"), "短剧热搜榜", isFallback = true)
     )
 
     fun fallbackGroups(): List<RankGroup> = defaults
@@ -130,6 +136,85 @@ object ContentIdentity {
         val normalized = Normalizer.normalize(title, Normalizer.Form.NFKC)
             .lowercase(Locale.ROOT).filter { it.isLetterOrDigit() }
         return if (normalized.isBlank() || episodeCount <= 0) "" else normalized + "#" + episodeCount
+    }
+}
+
+/**
+ * Shares one independent in-flight loader per key and caches successful values briefly.
+ * Awaiter cancellation must not cancel a request shared by another UI effect.
+ */
+internal class DetailLoadCoordinator<T>(
+    private val ttlMs: Long = 30_000L,
+    private val maxEntries: Int = 64,
+    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+) {
+    private data class Entry<T>(val value: T, val fetchedAtMs: Long)
+
+    private val lock = Any()
+    private val cache = LinkedHashMap<String, Entry<T>>()
+    private val inFlight = HashMap<String, Deferred<T>>()
+
+    init {
+        require(ttlMs > 0L)
+        require(maxEntries > 0)
+    }
+
+    suspend fun load(key: String, cacheable: (T) -> Boolean = { true }, loader: suspend () -> T): T {
+        require(key.isNotBlank())
+        val pending = synchronized(lock) {
+            val now = clockMs()
+            val cached = cache[key]
+            if (cached != null) {
+                if (now >= cached.fetchedAtMs && now - cached.fetchedAtMs < ttlMs) {
+                    return cached.value
+                }
+                cache.remove(key)
+            }
+            inFlight[key] ?: run {
+                lateinit var created: Deferred<T>
+                created = scope.async(start = CoroutineStart.LAZY) {
+                    try {
+                        val value = loader()
+                        if (cacheable(value)) {
+                            synchronized(lock) {
+                                cache[key] = Entry(value, clockMs())
+                                while (cache.size > maxEntries) {
+                                    val oldest = cache.entries.firstOrNull()?.key ?: break
+                                    cache.remove(oldest)
+                                }
+                            }
+                        }
+                        value
+                    } finally {
+                        synchronized(lock) {
+                            if (inFlight[key] === created) inFlight.remove(key)
+                        }
+                    }
+                }
+                inFlight[key] = created
+                created
+            }
+        }
+        pending.start()
+        return pending.await()
+    }
+}
+
+internal data class ShortRankGroupSelection(val content: String, val board: String)
+
+internal object ShortRankGroupId {
+    private const val SEPARATOR = "::"
+
+    fun encode(content: String, board: String): String = content + SEPARATOR + board
+
+    fun decode(value: String): ShortRankGroupSelection? {
+        val separator = value.indexOf(SEPARATOR)
+        if (separator <= 0) return null
+        val content = value.substring(0, separator)
+        val board = value.substring(separator + SEPARATOR.length)
+        if (content.isBlank() || board.contains(SEPARATOR)) return null
+        return ShortRankGroupSelection(content, board)
     }
 }
 
@@ -295,6 +380,8 @@ class CoreCatalogRepository(
     private val deviceReady = AtomicBoolean(false)
     private val readinessLock = Any()
     private val followUpScanMutex = Mutex()
+    private val detailLoadCoordinator = DetailLoadCoordinator<WorkDetail>()
+    private val shortRankCursors = ConcurrentHashMap<String, String>()
 
     suspend fun discover(channel: String = "推荐"): List<WorkCard> = discoverPage(channel, "").items
 
@@ -342,21 +429,27 @@ class CoreCatalogRepository(
     }
 
     suspend fun detail(card: WorkCard): WorkDetail = detail(card.id, card)
+
     suspend fun detail(workId: String, fallback: WorkCard? = null): WorkDetail = withContext(Dispatchers.IO) {
-        val started = android.os.SystemClock.elapsedRealtime()
-        diagnostic("CATALOG_DETAIL_START workId=" + workId)
-        try {
-            ensureReady()
-            val raw = core.getSeriesDetail(workId)
-            diagnostic("CATALOG_DETAIL_RAW bytes=" + raw.toByteArray(Charsets.UTF_8).size + "; json=" + raw)
-            parseDetail(raw, fallback).also { detail ->
-                diagnostic("CATALOG_DETAIL_DONE elapsedMs=" +
-                    (android.os.SystemClock.elapsedRealtime() - started) +
-                    "; episodeCount=" + detail.episodes.size + "; title=" + detail.card.title)
+        detailLoadCoordinator.load(
+            key = workId,
+            cacheable = { it.episodes.isNotEmpty() }
+        ) {
+            val started = android.os.SystemClock.elapsedRealtime()
+            diagnostic("CATALOG_DETAIL_START workId=" + workId)
+            try {
+                ensureReady()
+                val raw = core.getSeriesDetail(workId)
+                diagnostic("CATALOG_DETAIL_RAW bytes=" + raw.toByteArray(Charsets.UTF_8).size + "; json=" + raw)
+                parseDetail(raw, fallback).also { detail ->
+                    diagnostic("CATALOG_DETAIL_DONE elapsedMs=" +
+                        (android.os.SystemClock.elapsedRealtime() - started) +
+                        "; episodeCount=" + detail.episodes.size + "; title=" + detail.card.title)
+                }
+            } catch (error: Throwable) {
+                diagnosticError("CATALOG_DETAIL_FAILED workId=" + workId, error)
+                throw error
             }
-        } catch (error: Throwable) {
-            diagnosticError("CATALOG_DETAIL_FAILED workId=" + workId, error)
-            throw error
         }
     }
 
@@ -421,78 +514,122 @@ class CoreCatalogRepository(
 
     suspend fun rankGroups(): List<RankGroup> = withContext(Dispatchers.IO) {
         val started = android.os.SystemClock.elapsedRealtime()
-        diagnostic("CATALOG_RANK_GROUPS_START")
-        ensureReady()
-        val raw = try {
-            core.catalogRankGroups().also { value ->
-                throwIfExplicitCoreFailure(safeObject(value), "catalog.rank_groups")
+        diagnostic("CATALOG_RANK_GROUPS_START source=ShortRank")
+        try {
+            ensureReady()
+            shortRankCursors.clear()
+            val raw = core.shortRank("all", "", "")
+            diagnostic("CATALOG_RANK_GROUPS_RAW bytes=" + raw.toByteArray(Charsets.UTF_8).size + "; json=" + raw)
+            val root = safeObject(raw)
+            throwIfExplicitCoreFailure(root, "catalog.short_rank")
+            val outerData = root.optJSONObject("data")
+            val data = outerData?.optJSONObject("data") ?: outerData ?: root
+            val contents = data.optJSONArray("contents") ?: JSONArray()
+            val groups = buildList {
+                for (index in 0 until contents.length()) {
+                    val content = contents.optJSONObject(index) ?: continue
+                    val contentId = firstText(listOf(content), "id", "selector_item_id")
+                    val contentName = firstText(listOf(content), "name", "show_name", "title")
+                    if (contentId.isBlank() || contentName.isBlank()) continue
+                    val boards = content.optJSONArray("boards") ?: JSONArray()
+                    if (boards.length() == 0) {
+                        add(RankGroup(ShortRankGroupId.encode(contentId, ""), contentName))
+                    } else {
+                        for (boardIndex in 0 until boards.length()) {
+                            val board = boards.optJSONObject(boardIndex) ?: continue
+                            val boardId = firstText(listOf(board), "id", "selector_item_id")
+                            val boardName = firstText(listOf(board), "name", "show_name", "title")
+                            if (boardId.isBlank() || boardName.isBlank()) continue
+                            add(
+                                RankGroup(
+                                    ShortRankGroupId.encode(contentId, boardId),
+                                    contentName + " · " + boardName
+                                )
+                            )
+                        }
+                    }
+                }
+            }.ifEmpty {
+                diagnostic("CATALOG_RANK_GROUPS_USING_SELECTOR_FALLBACK")
+                RankGroupFallbackPolicy.fallbackGroups()
             }
-        } catch (error: Throwable) {
-            val coreCode = (error as? CoreException)?.code.orEmpty()
-            val diagnosticText = coreCode + ":" + error.message.orEmpty()
-            diagnosticError("CATALOG_RANK_GROUPS_FAILED; coreCode=" + coreCode, error)
-            if (RankGroupFallbackPolicy.shouldFallback(diagnosticText) ||
-                RankGroupFallbackPolicy.shouldFallback(error.message.orEmpty())) {
-                diagnostic("CATALOG_RANK_GROUPS_USING_STATIC_FALLBACK; elapsedMs=" +
-                    (android.os.SystemClock.elapsedRealtime() - started))
-                return@withContext RankGroupFallbackPolicy.fallbackGroups()
+            groups.forEach { group ->
+                if (ShortRankGroupId.decode(group.id) == null) {
+                    throw IllegalStateException("Core short-rank selector produced an invalid group id")
+                }
             }
-            throw error
-        }
-        diagnostic("CATALOG_RANK_GROUPS_RAW bytes=" + raw.toByteArray(Charsets.UTF_8).size + "; json=" + raw)
-        val root = safeObject(raw)
-        val outerData = root.optJSONObject("data")
-        val data = outerData?.optJSONObject("data") ?: outerData ?: root
-        val array = runCatching { JSONArray(raw) }.getOrNull()
-            ?: root.optJSONArray("data")
-            ?: outerData?.optJSONArray("data")
-            ?: firstArray(listOfNotNull(data, outerData, root), "items", "groups", "rank_groups", "rankGroups")
-            ?: JSONArray()
-        (0 until array.length()).mapNotNull { index ->
-            val item = array.optJSONObject(index) ?: return@mapNotNull null
-            val id = firstText(listOf(item), "id", "cell_id", "cellId", "rank_algo", "rankAlgo")
-            val name = firstText(listOf(item), "name", "title", "rank_name", "rankName")
-            if (id.isBlank() || name.isBlank()) null else RankGroup(id, name)
-        }.also { groups ->
             diagnostic("CATALOG_RANK_GROUPS_DONE elapsedMs=" +
                 (android.os.SystemClock.elapsedRealtime() - started) + "; count=" + groups.size +
                 "; names=" + groups.joinToString("|") { it.name })
+            groups
+        } catch (error: Throwable) {
+            diagnosticError("CATALOG_RANK_GROUPS_FAILED; elapsedMs=" +
+                (android.os.SystemClock.elapsedRealtime() - started), error)
+            throw error
         }
     }
 
     suspend fun rankRows(groupId: String, offset: Int = 0): RankPage = withContext(Dispatchers.IO) {
         val started = android.os.SystemClock.elapsedRealtime()
-        diagnostic("CATALOG_RANK_ROWS_START groupId=" + groupId + "; offset=" + offset)
-        ensureReady()
-        val raw = core.catalogRankRows(groupId, offset.coerceAtLeast(0))
-        diagnostic("CATALOG_RANK_ROWS_RAW bytes=" + raw.toByteArray(Charsets.UTF_8).size + "; json=" + raw)
-        val root = safeObject(raw)
-        throwIfExplicitCoreFailure(root, "catalog.rank_rows")
-        val data = root.optJSONObject("data") ?: root
-        val array = data.optJSONArray("items") ?: data.optJSONArray("list") ?: JSONArray()
-        val items = (0 until array.length()).mapNotNull { index ->
-            val item = array.optJSONObject(index) ?: return@mapNotNull null
-            val id = firstText(listOf(item), "id", "series_id", "seriesId")
-            val title = firstText(listOf(item), "title", "name")
-            if (id.isBlank() || title.isBlank()) return@mapNotNull null
-            val card = WorkCard(
-                id = id,
-                title = title,
-                description = firstText(listOf(item), "description", "intro"),
-                coverUrl = firstText(listOf(item), "cover_url", "cover"),
-                episodeCount = firstInt(listOf(item), "episode_count", "episodeCount"),
-                sourceId = "beixiaoguo-core",
-                rawJson = item.toString()
-            )
-            RankedWork(card, firstInt(listOf(item), "rank", "position").coerceAtLeast(index + 1),
-                firstText(listOf(item), "rank_score", "score", "heat"), firstText(listOf(item), "author", "actor"))
-        }
-        RankPage(items, data.optBoolean("has_more"), data.optInt("next_offset", offset + items.size))
-            .also { page ->
+        val requestedOffset = offset.coerceAtLeast(0)
+        diagnostic("CATALOG_RANK_ROWS_START groupId=" + groupId + "; offset=" + requestedOffset)
+        try {
+            ensureReady()
+            val selection = ShortRankGroupId.decode(groupId)
+                ?: throw IllegalArgumentException("Invalid short-rank group selector")
+            val cursor = if (requestedOffset == 0) "" else
+                shortRankCursors["$groupId|$requestedOffset"].orEmpty()
+            if (requestedOffset > 0 && cursor.isBlank()) {
+                throw CoreException("invalid_cursor", "Short-rank continuation cursor is missing; reload the rank groups.")
+            }
+            val raw = core.shortRank(selection.content, selection.board, cursor)
+            diagnostic("CATALOG_RANK_ROWS_RAW bytes=" + raw.toByteArray(Charsets.UTF_8).size + "; json=" + raw)
+            val root = safeObject(raw)
+            throwIfExplicitCoreFailure(root, "catalog.short_rank")
+            val outerData = root.optJSONObject("data")
+            val data = outerData?.optJSONObject("data") ?: outerData ?: root
+            val array = data.optJSONArray("items") ?: JSONArray()
+            val items = (0 until array.length()).mapNotNull { index ->
+                val item = array.optJSONObject(index) ?: return@mapNotNull null
+                val id = firstText(listOf(item), "series_id", "id", "seriesId")
+                val title = firstText(listOf(item), "title", "series_title", "name")
+                if (id.isBlank() || title.isBlank()) return@mapNotNull null
+                val card = WorkCard(
+                    id = id,
+                    title = title,
+                    description = firstText(listOf(item), "description", "intro", "synopsis"),
+                    coverUrl = firstText(listOf(item), "cover_url", "coverUrl", "cover"),
+                    episodeCount = firstInt(listOf(item), "episode_count", "episodeCount", "episode_cnt"),
+                    sourceId = "beixiaoguo-core",
+                    rawJson = item.toString()
+                )
+                RankedWork(
+                    card,
+                    firstInt(listOf(item), "rank", "position").coerceAtLeast(index + 1),
+                    firstText(listOf(item), "score", "rank_score", "heat"),
+                    firstText(listOf(item), "author", "actor")
+                )
+            }
+            val hasMore = data.optBoolean("has_more")
+            val nextCursor = firstText(listOf(data), "cursor")
+            if (hasMore) {
+                if (items.isEmpty() || nextCursor.isBlank()) {
+                    throw IllegalStateException("Short-rank response has_more without rows or a continuation cursor")
+                }
+                shortRankCursors["$groupId|${requestedOffset + items.size}"] = nextCursor
+            }
+            RankPage(items, hasMore, requestedOffset + items.size).also { page ->
                 diagnostic("CATALOG_RANK_ROWS_DONE elapsedMs=" +
                     (android.os.SystemClock.elapsedRealtime() - started) + "; rows=" +
-                    page.items.size + "; hasMore=" + page.hasMore + "; nextOffset=" + page.nextOffset)
+                    page.items.size + "; firstTitle=" + (page.items.firstOrNull()?.card?.title ?: "") +
+                    "; hasMore=" + page.hasMore + "; nextOffset=" + page.nextOffset)
             }
+        } catch (error: Throwable) {
+            diagnosticError("CATALOG_RANK_ROWS_FAILED groupId=" + groupId +
+                "; offset=" + requestedOffset + "; elapsedMs=" +
+                (android.os.SystemClock.elapsedRealtime() - started), error)
+            throw error
+        }
     }
 
     /** Loads one bounded time-window of comments; Core binds continuation cursors to this work/episode. */

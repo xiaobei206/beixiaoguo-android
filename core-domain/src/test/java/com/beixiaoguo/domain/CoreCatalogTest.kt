@@ -5,6 +5,13 @@ import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import java.util.concurrent.atomic.AtomicInteger
 
 class CoreCatalogTest {
     @Test fun hardKeysAreSourceScoped() {
@@ -25,11 +32,58 @@ class CoreCatalogTest {
         assertEquals(0, EpisodeCountResolution.resolve(reported = 0, parsedPlayableEpisodes = 0, fallback = 0))
     }
 
-    @Test fun rankGroupFallbackIsOnlyForTheKnownCoreTreeParserError() {
-        assertTrue(RankGroupFallbackPolicy.shouldFallback("beixiaoguo:catalog.rank_groups.tree:protocol"))
+    @Test fun shortRankGroupIdsKeepContentAndBoardBoundTogether() {
+        val id = ShortRankGroupId.encode("human", "human_hot_play")
+        assertEquals(ShortRankGroupSelection("human", "human_hot_play"), ShortRankGroupId.decode(id))
+        assertEquals(ShortRankGroupSelection("all", ""), ShortRankGroupId.decode(ShortRankGroupId.encode("all", "")))
+        assertEquals(null, ShortRankGroupId.decode("7224069876808155173"))
+    }
+
+    @Test fun detailLoadCoordinatorDeduplicatesCachesAndSurvivesWaiterCancellation() = runBlocking {
+        var now = 1_000L
+        val requests = AtomicInteger()
+        val release = CompletableDeferred<String>()
+        val coordinator = DetailLoadCoordinator<String>(
+            ttlMs = 30_000L,
+            maxEntries = 4,
+            clockMs = { now }
+        )
+        val first = async {
+            coordinator.load("work-1", cacheable = { it.isNotBlank() }) {
+                requests.incrementAndGet()
+                release.await()
+            }
+        }
+        val second = async {
+            coordinator.load("work-1", cacheable = { it.isNotBlank() }) {
+                requests.incrementAndGet()
+                "unexpected second request"
+            }
+        }
+        withTimeout(3_000L) {
+            while (requests.get() == 0) delay(5L)
+        }
+        assertEquals(1, requests.get())
+        first.cancelAndJoin()
+        release.complete("loaded-detail")
+        assertEquals("loaded-detail", second.await())
+        assertEquals("loaded-detail", coordinator.load("work-1") {
+            requests.incrementAndGet()
+            "cached-detail-miss"
+        })
+        assertEquals(1, requests.get())
+        now += 30_001L
+        assertEquals("fresh-detail", coordinator.load("work-1") {
+            requests.incrementAndGet()
+            "fresh-detail"
+        })
+        assertEquals(2, requests.get())
+    }
+
+    @Test fun rankGroupFallbackIsOnlyForTheKnownCoreTreeParserError() {        assertTrue(RankGroupFallbackPolicy.shouldFallback("beixiaoguo:catalog.rank_groups.tree:protocol"))
         assertTrue(RankGroupFallbackPolicy.shouldFallback("beixiaoguo:catalog.rank_groups.tress:protocol"))
         assertFalse(RankGroupFallbackPolicy.shouldFallback("HTTP timeout while loading catalog.rank_groups"))
-        assertEquals(listOf("7224069876808155173"), RankGroupFallbackPolicy.fallbackGroups().map { it.id })
+        assertEquals(listOf(ShortRankGroupId.encode("all", "all_hot")), RankGroupFallbackPolicy.fallbackGroups().map { it.id })
         assertTrue(RankGroupFallbackPolicy.fallbackGroups().all { it.isFallback })
     }
 }
