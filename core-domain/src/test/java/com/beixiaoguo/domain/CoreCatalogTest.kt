@@ -200,4 +200,17 @@ class CoreCatalogTest {
         assertEquals("12.3万", boards.single().items.single().score)
     }
 
+    @Test fun searchPageParserTraversesPageAndSearchWrappersAndNestedBookInfo() {
+        val page = CatalogSearchPayloadParser.parsePage(
+            """{"data":{"search":{"page":{"book_data":[{"book_info":{"book_id":"47","book_name":"嵌套书目结果","cover_url":"https://img.invalid/47.jpg","episode_count":18}}],"cursor":"next-1","has_more":true}}}}"""
+        )
+        assertEquals(1, page.items.size)
+        assertEquals("47", page.items.single().id)
+        assertEquals("嵌套书目结果", page.items.single().title)
+        assertEquals("https://img.invalid/47.jpg", page.items.single().coverUrl)
+        assertEquals(18, page.items.single().episodeCount)
+        assertEquals("next-1", page.cursor)
+        assertTrue(page.hasMore)
+    }
+
 }

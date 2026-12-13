@@ -537,7 +537,9 @@ internal object CatalogSearchPayloadParser {
         "series_list", "seriesList", "series_items", "seriesItems",
         "video_list", "videoList", "video_data", "videoData",
         "short_plays", "shortPlays", "short_play_list", "shortPlayList",
-        "search_items", "searchItems", "search_result_list", "searchResultList"
+        "search_items", "searchItems", "search_result_list", "searchResultList",
+        "search_results", "searchResults", "book_list", "bookList", "book_data", "bookData",
+        "cell_data", "cellData", "data_list", "dataList", "short_drama_list", "shortDramaList"
     )
     private val termKeys = listOf(
         "suggestions", "items", "words", "query_result", "query_result_v2", "suggest_result",
@@ -566,27 +568,42 @@ internal object CatalogSearchPayloadParser {
                     val rows = container.optJSONArray(key) ?: continue
                     val cards = (0 until rows.length()).mapNotNull { index ->
                         val item = rows.optJSONObject(index) ?: return@mapNotNull null
+                        val itemRows = listOfNotNull(
+                            item,
+                            item.optJSONObject("series"),
+                            item.optJSONObject("series_info"),
+                            item.optJSONObject("seriesInfo"),
+                            item.optJSONObject("book"),
+                            item.optJSONObject("book_info"),
+                            item.optJSONObject("bookInfo"),
+                            item.optJSONObject("video_detail"),
+                            item.optJSONObject("videoDetail"),
+                            item.optJSONObject("detail"),
+                            item.optJSONObject("work"),
+                            item.optJSONObject("card"),
+                            item.optJSONObject("item")
+                        )
                         val id = firstText(
-                            item, "id", "series_id", "seriesId", "series_id_str",
+                            itemRows, "id", "series_id", "seriesId", "series_id_str",
                             "book_id", "bookId", "short_id", "vid", "video_id",
                             "videoId", "item_id", "itemId", "id_str"
                         )
                         val title = firstText(
-                            item, "title", "series_title", "name", "seriesName",
+                            itemRows, "title", "series_title", "seriesTitle", "name", "seriesName",
                             "book_name", "bookName", "video_title", "videoTitle"
                         )
                         if (id.isBlank() || title.isBlank()) return@mapNotNull null
                         WorkCard(
                             id = id,
                             title = title,
-                            description = firstText(item, "description", "intro", "series_intro", "synopsis"),
+                            description = firstText(itemRows, "description", "intro", "series_intro", "abstract", "synopsis"),
                             coverUrl = firstText(
-                                item, "cover_url", "cover_uri", "cover", "coverUrl",
+                                itemRows, "cover_url", "cover_uri", "cover", "coverUrl",
                                 "series_cover", "image_url", "thumb", "thumb_url"
                             ),
                             episodeCount = firstInt(
-                                item, "episode_count", "episodeCount", "episode_cnt",
-                                "episodes_count", "total_episodes"
+                                itemRows, "episode_count", "episodeCount", "episode_cnt",
+                                "episodes_count", "total_episodes", "serial_count"
                             ),
                             sourceId = "beixiaoguo-core",
                             rawJson = item.toString()
@@ -783,7 +800,11 @@ internal object CatalogSearchPayloadParser {
         add(root.optJSONObject("payload"))
         add(root)
         var index = 0
-        val nestedKeys = listOf("data", "result", "payload", "search_result", "searchResult", "hot_search", "hotSearch")
+        val nestedKeys = listOf(
+            "data", "result", "payload", "search_result", "searchResult", "hot_search", "hotSearch",
+            "page", "search", "catalog", "tab_data", "tabData", "book_data", "bookData",
+            "cell_data", "cellData", "search_response", "searchResponse", "result_data", "resultData"
+        )
         while (index < result.size && index < 32) {
             val container = result[index++]
             nestedKeys.forEach { key -> add(container.optJSONObject(key)) }
@@ -921,12 +942,28 @@ class CoreCatalogRepository(
                     "; filter=content_type_short_play")
                 val raw = core.searchCatalogWithOptions(options.toString())
                 diagnostic("CATALOG_SEARCH_RAW " + DiagnosticPayloadSummary.summarizeJson(raw))
-                CatalogSearchPayloadParser.parsePage(raw).also { page ->
-                    diagnostic("CATALOG_SEARCH_DONE elapsedMs=" +
-                        (android.os.SystemClock.elapsedRealtime() - started) +
-                        "; items=" + page.items.size + "; hasMore=" + page.hasMore +
-                        "; nextCursorLength=" + page.cursor.length)
+                val filteredPage = runCatching { CatalogSearchPayloadParser.parsePage(raw) }
+                    .onFailure { diagnosticError("CATALOG_SEARCH_FILTERED_PARSE_FAILED", it) }
+                    .getOrNull()
+                val page = if (filteredPage == null || filteredPage.items.isEmpty()) {
+                    diagnostic("CATALOG_SEARCH_FILTERED_EMPTY; trying unfiltered Core search")
+                    runCatching {
+                        val fallbackRaw = core.searchCatalog(q, cursor, pageSize)
+                        diagnostic("CATALOG_SEARCH_UNFILTERED_RAW " + DiagnosticPayloadSummary.summarizeJson(fallbackRaw))
+                        CatalogSearchPayloadParser.parsePage(fallbackRaw)
+                    }.onFailure {
+                        diagnosticError("CATALOG_SEARCH_UNFILTERED_FALLBACK_FAILED", it)
+                    }.getOrNull()?.takeIf { it.items.isNotEmpty() } ?: filteredPage
+                        ?: throw IllegalStateException("Both filtered and unfiltered Core search responses were unrecognized")
+                } else {
+                    filteredPage
                 }
+                diagnostic("CATALOG_SEARCH_DONE elapsedMs=" +
+                    (android.os.SystemClock.elapsedRealtime() - started) +
+                    "; items=" + page.items.size + "; hasMore=" + page.hasMore +
+                    "; fallback=" + (filteredPage == null || filteredPage.items.isEmpty()) +
+                    "; nextCursorLength=" + page.cursor.length)
+                page
             } catch (error: Throwable) {
                 diagnosticError("CATALOG_SEARCH_FAILED queryChars=" + q.length +
                     "; cursorLength=" + cursor.length, error)
