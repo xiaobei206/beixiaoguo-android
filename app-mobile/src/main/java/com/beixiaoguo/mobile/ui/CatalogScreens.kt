@@ -55,6 +55,7 @@ import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -83,6 +84,7 @@ import com.beixiaoguo.domain.RankedWork
 import com.beixiaoguo.domain.ReleaseEntry
 import com.beixiaoguo.domain.WorkCard
 import com.beixiaoguo.mobile.capturePlaybackSnapshotThenExport
+import com.beixiaoguo.mobile.cast.TvHandoffResultRecord
 import com.beixiaoguo.player.CorePlaybackEngine
 import com.beixiaoguo.player.DecoderCapabilities
 import com.beixiaoguo.player.PlaybackDiagnostics
@@ -622,6 +624,9 @@ fun MineScreen(
     onOpenAbout: () -> Unit = {},
     receivingHandoff: Boolean = false,
     onToggleReceivingHandoff: (Boolean) -> Unit = {},
+    receivingDiagnostics: Boolean = false,
+    onToggleReceivingDiagnostics: (Boolean) -> Unit = {},
+    onOpenDiagnosticsInbox: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -629,12 +634,11 @@ fun MineScreen(
     val followUps = remember(libraryRevision) { library.followUps() }
     val saved = remember(libraryRevision) { library.favorites() }
     val favoriteKeys = remember(saved) { saved.map { it.hardKey }.toSet() }
+    val lastTvHandoff by remember(context) { TvHandoffResultRecord.observe(context) }.collectAsState()
 
     var menuExpanded by remember { mutableStateOf(false) }
     var showDecoderDialog by remember { mutableStateOf(false) }
     var decoderReport by remember { mutableStateOf("") }
-    var showLicenseDialog by remember { mutableStateOf(false) }
-    var licenseText by remember { mutableStateOf("") }
     var exportStatus by remember { mutableStateOf("") }
     var exportBusy by remember { mutableStateOf(false) }
 
@@ -666,6 +670,19 @@ fun MineScreen(
                             }
                         },
                         onClick = { menuExpanded = false; onToggleReceivingHandoff(!receivingHandoff) },
+                    )
+                    DropdownMenuItem(
+                        text = {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text("诊断接收", modifier = Modifier.weight(1f))
+                                Switch(checked = receivingDiagnostics, onCheckedChange = null)
+                            }
+                        },
+                        onClick = { menuExpanded = false; onToggleReceivingDiagnostics(!receivingDiagnostics) },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("诊断收件箱") },
+                        onClick = { menuExpanded = false; onOpenDiagnosticsInbox() },
                     )
                     DropdownMenuItem(
                         text = { Text("关于贝小果") },
@@ -704,17 +721,6 @@ fun MineScreen(
                             }
                         },
                     )
-                    DropdownMenuItem(
-                        text = { Text("第三方许可证与声明") },
-                        onClick = {
-                            menuExpanded = false
-                            licenseText = runCatching {
-                                context.assets.open("licenses/CORE_THIRD_PARTY_LICENSES_AND_NOTICES.md")
-                                    .bufferedReader().use { it.readText() }
-                            }.getOrElse { "第三方许可清单尚未打包：${it.message}" }
-                            showLicenseDialog = true
-                        },
-                    )
                 }
             }
         },
@@ -728,6 +734,24 @@ fun MineScreen(
                         color = MaterialTheme.colorScheme.primary,
                         modifier = Modifier.padding(bottom = 4.dp),
                     )
+                }
+            }
+            lastTvHandoff?.let { result ->
+                fullLine("tv-handoff-status") {
+                    Column(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("最近一次设备接力", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            when {
+                                result.success -> "接力成功 · 目标设备已确认"
+                                result.outcomeUnknown -> "接力状态未知 · 尚未收到确认"
+                                else -> "接力未成功"
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = if (result.success) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Text("${result.deviceName} · 第 ${result.episode} 集 · ${result.seriesId}", style = MaterialTheme.typography.bodySmall)
+                        if (result.message.isNotBlank()) Text(result.message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                 }
             }
             if (watched.isNotEmpty()) {
@@ -806,14 +830,6 @@ fun MineScreen(
             title = { Text("本机视频解码器 · Core Rust") },
             text = { Text(decoderReport, Modifier.heightIn(max = 460.dp).verticalScroll(rememberScrollState()), style = MaterialTheme.typography.bodySmall) },
             confirmButton = { TextButton(onClick = { showDecoderDialog = false }) { Text("关闭") } },
-        )
-    }
-    if (showLicenseDialog) {
-        AlertDialog(
-            onDismissRequest = { showLicenseDialog = false },
-            title = { Text("第三方许可证与声明") },
-            text = { Text(licenseText, Modifier.heightIn(max = 480.dp).verticalScroll(rememberScrollState()), style = MaterialTheme.typography.bodySmall) },
-            confirmButton = { TextButton(onClick = { showLicenseDialog = false }) { Text("关闭") } },
         )
     }
 }

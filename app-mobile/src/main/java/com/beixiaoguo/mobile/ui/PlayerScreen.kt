@@ -178,6 +178,8 @@ fun PlayerScreen(
     playback: PlaybackSnapshot,
     danmakuComments: List<DanmakuComment>,
     danmakuEnabled: Boolean,
+    receivingDiagnostics: Boolean = false,
+    onToggleReceivingDiagnostics: (Boolean) -> Unit = {},
     library: LocalLibraryStore,
     libraryRevision: Int,
     onToggleDanmaku: () -> Unit,
@@ -614,6 +616,8 @@ private fun PlayerVideoStage(
                     tabletEpisodesVisible = tabletEpisodesVisible,
                     isFav = remember(detail.card.hardKey, libraryRevision) { library.isFavorite(detail.card) },
                     danmakuEnabled = danmakuEnabled,
+                receivingDiagnostics = receivingDiagnostics,
+                onToggleReceivingDiagnostics = onToggleReceivingDiagnostics,
                     onSpeedChange = { engine.setSpeed(it) },
                     onSelectVariant = { engine.selectVariant(it) },
                     onToggleAutoPlayNext = { engine.setAutoPlayNext(!playback.autoPlayNext) },
@@ -690,6 +694,8 @@ private fun PlayerTopBar(
     tabletEpisodesVisible: Boolean,
     isFav: Boolean,
     danmakuEnabled: Boolean,
+    receivingDiagnostics: Boolean = false,
+    onToggleReceivingDiagnostics: (Boolean) -> Unit = {},
     onSpeedChange: (Float) -> Unit,
     onSelectVariant: (Int) -> Unit,
     onToggleAutoPlayNext: () -> Unit,
@@ -761,6 +767,8 @@ private fun PlayerTopBar(
                 hud = hud,
                 isFav = isFav,
                 danmakuEnabled = danmakuEnabled,
+                receivingDiagnostics = receivingDiagnostics,
+                onToggleReceivingDiagnostics = onToggleReceivingDiagnostics,
                 onSpeedChange = onSpeedChange,
                 onSelectVariant = onSelectVariant,
                 onToggleAutoPlayNext = onToggleAutoPlayNext,
@@ -912,7 +920,7 @@ private fun SpeedPickerBody(currentSpeed: Float, onSpeedChange: (Float) -> Unit,
     }
 }
 
-enum class PlayerToolAction { SLEEP_TIMER, PLAYBACK_LAB, CAST_HANDOFF, IN_PLAYER_SEARCH, UPDATE, RESET_ANONYMOUS_DEVICE, LICENSES, ABOUT, STATS }
+enum class PlayerToolAction { SLEEP_TIMER, PLAYBACK_LAB, CAST_HANDOFF, IN_PLAYER_SEARCH, DIAGNOSTIC_INBOX, UPDATE, RESET_ANONYMOUS_DEVICE, ABOUT, STATS }
 
 private enum class MorePage { MAIN, SPEED, QUALITY }
 
@@ -922,6 +930,8 @@ private fun PlayerMoreMenu(
     hud: PlayerHudState,
     isFav: Boolean,
     danmakuEnabled: Boolean,
+    receivingDiagnostics: Boolean = false,
+    onToggleReceivingDiagnostics: (Boolean) -> Unit = {},
     onSpeedChange: (Float) -> Unit,
     onSelectVariant: (Int) -> Unit,
     onToggleAutoPlayNext: () -> Unit,
@@ -983,8 +993,18 @@ private fun PlayerMoreMenu(
                         onClick = { close(); onOpenTool(PlayerToolAction.SLEEP_TIMER) },
                     )
                     DropdownMenuItem(
-                        text = { Text("播放诊断") },
+                        text = { Text("播放诊断信息") },
+                        trailingIcon = { Switch(checked = hud.diagnosticsVisible, onCheckedChange = null) },
                         onClick = { hud.diagnosticsVisible = !hud.diagnosticsVisible; close() },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("接收诊断") },
+                        trailingIcon = { Switch(checked = receivingDiagnostics, onCheckedChange = null) },
+                        onClick = { onToggleReceivingDiagnostics(!receivingDiagnostics) },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("诊断收件箱") },
+                        onClick = { close(); onOpenTool(PlayerToolAction.DIAGNOSTIC_INBOX) },
                     )
                 }
                 MorePage.SPEED -> {
