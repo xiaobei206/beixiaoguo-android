@@ -21,7 +21,9 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -33,6 +35,7 @@ import com.beixiaoguo.player.CorePlaybackEngine
 import com.beixiaoguo.player.PlaybackLabConfig
 import com.beixiaoguo.player.PlaybackLabPreset
 import com.beixiaoguo.player.PlaybackLabStore
+import kotlinx.coroutines.delay
 
 @Composable
 internal fun PlaybackLabDialog(
@@ -42,6 +45,13 @@ internal fun PlaybackLabDialog(
     onDismiss: () -> Unit
 ) {
     val state by store.state.collectAsState()
+    var statsRefreshKey by remember { mutableIntStateOf(0) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(1_000L)
+            statsRefreshKey++
+        }
+    }
     val currentNetworkIsWifi = remember(context) {
         runCatching {
             val manager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
@@ -130,7 +140,7 @@ internal fun PlaybackLabDialog(
                     style = MaterialTheme.typography.bodySmall
                 )
 
-                Text("闪存策略（用于后续接入）", style = MaterialTheme.typography.titleSmall)
+                Text("视频闪存策略", style = MaterialTheme.typography.titleSmall)
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     OutlinedButton(onClick = {
                         draft = draft.copy(profileId = PlaybackLabPreset.CUSTOM.id, diskModeId = "off", diskLimitMiB = 0)
@@ -143,21 +153,34 @@ internal fun PlaybackLabDialog(
                     }) { Text("主动") }
                 }
                 Text(
-                    "重要：视频正文的 RAM/磁盘字节缓存还没有连入当前 Rust Core 代理链路；上面的闪存选项仅保存配置，尚不改变流式读取。受保护流不会被本层缓存，避免泄露能力头或错误复用加密数据。",
+                    "安全边界：视频闪存缓存只作用于非受保护 HTTPS 直连媒体；Rust Core 受保护流、本地代理和带认证头的请求始终旁路。内存视频字节缓存和整集正文预取仍未接入，RAM 预算目前只是目标值，不会伪报 RAM 命中。",
                     color = MaterialTheme.colorScheme.error,
                     style = MaterialTheme.typography.bodySmall
                 )
 
-                val stats = engine.playbackLabStats()
+                val stats = remember(statsRefreshKey, draft.diskModeId, draft.diskLimitMiB) {
+                    engine.playbackLabStats()
+                }
                 Text("实时状态", style = MaterialTheme.typography.titleMedium)
                 Text("预热状态： " + engine.state.value.prewarmStatus, style = MaterialTheme.typography.bodySmall)
-                Text("已缓存资源条目： " + stats.resourceCacheEntries, style = MaterialTheme.typography.bodySmall)
+                Text("资源预热条目： " + stats.resourceCacheEntries, style = MaterialTheme.typography.bodySmall)
                 Text("资源元数据估算： " + stats.resourceCacheBytesEstimate + " B", style = MaterialTheme.typography.bodySmall)
+                Text("闪存占用： " + (stats.diskUsedBytes / (1024L * 1024L)) + " / " +
+                    (stats.diskLimitBytes / (1024L * 1024L)) + " MiB", style = MaterialTheme.typography.bodySmall)
+                Text("闪存命中： " + stats.diskHitBytes + " B · 网络： " + stats.networkBytes + " B",
+                    style = MaterialTheme.typography.bodySmall)
                 Text(stats.diskStatus, style = MaterialTheme.typography.bodySmall)
+                if (stats.diskError.isNotBlank()) {
+                    Text(stats.diskError, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
                 OutlinedButton(onClick = {
                     engine.clearPrewarmCache()
                     appliedNote = "已清除资源预热条目。"
-                }, modifier = Modifier.fillMaxWidth()) { Text("清除预热缓存") }
+                }, modifier = Modifier.fillMaxWidth()) { Text("清除资源预热缓存") }
+                OutlinedButton(onClick = {
+                    engine.clearMediaDiskCache()
+                    appliedNote = "已请求清除视频闪存缓存；正在使用的缓存片段可能因系统锁定而保留。"
+                }, modifier = Modifier.fillMaxWidth()) { Text("清除视频闪存缓存") }
                 if (appliedNote.isNotBlank()) Text(appliedNote, style = MaterialTheme.typography.bodySmall)
             }
         },

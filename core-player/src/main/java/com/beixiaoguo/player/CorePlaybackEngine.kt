@@ -267,6 +267,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
     private var sleepJob: Job? = null
     private var prewarmJob: Job? = null
     @Volatile private var labConfig = PlaybackLabConfig()
+    private val mediaDiskCache = PlaybackMediaCache(appContext)
     private val prewarmedVariants = object : LinkedHashMap<String, Pair<Long, List<PlaybackVariant>>>(8, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<Long, List<PlaybackVariant>>>?): Boolean =
             size > 12
@@ -590,6 +591,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
 
     fun configurePlaybackLab(config: PlaybackLabConfig) {
         labConfig = config.normalized()
+        mediaDiskCache.configure(labConfig)
         if (!labConfig.prewarmEnabled) {
             pausePrewarm()
             update { it.copy(prewarmStatus = "自动预热已关闭", prewarmEpisodes = emptyList()) }
@@ -605,20 +607,17 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
                 entry.second.sumOf { variant -> variant.url.length.toLong() * 2L }
             }
         }
-        return PlaybackLabStats(
-            resourceCacheEntries = entries,
-            resourceCacheBytesEstimate = estimated,
-            memoryTargetBytes = labConfig.ramLimitMiB.toLong() * 1024L * 1024L,
-            memoryCachedEpisodes = entries,
-            diskLimitBytes = labConfig.diskLimitMiB.toLong() * 1024L * 1024L,
-            diskStatus = "视频正文缓存尚未接入；受保护流保持 Rust Core 代理直通"
-        )
+        return mediaDiskCache.snapshot(entries, estimated)
     }
 
     fun clearPrewarmCache() {
         pausePrewarm()
         synchronized(prewarmedVariants) { prewarmedVariants.clear() }
         update { it.copy(prewarmStatus = "已清除资源预热缓存", prewarmEpisodes = emptyList()) }
+    }
+
+    fun clearMediaDiskCache() {
+        mediaDiskCache.clear()
     }
 
     private fun pausePrewarm() {
@@ -784,6 +783,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
         activeJob?.cancel()
         runCatching { player.stop() }
         player.release()
+        runCatching { mediaDiskCache.release() }
         scope.cancel()
         coreControlScope.launch {
             runCatching { core.cancel() }
@@ -857,9 +857,16 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
         val httpFactory = DefaultHttpDataSource.Factory().setConnectTimeoutMs(12_000).setReadTimeoutMs(20_000)
             .setAllowCrossProtocolRedirects(false).setDefaultRequestProperties(prepared.headers)
             .setTransferListener(LivePlaybackMetrics)
-        val dataFactory = DefaultDataSource.Factory(appContext, httpFactory)
+        val upstreamFactory = DefaultDataSource.Factory(appContext, httpFactory)
+        val dataFactory = mediaDiskCache.wrap(
+            upstream = upstreamFactory,
+            sourceUrl = prepared.url,
+            protected = variant.protected,
+            headers = prepared.headers
+        )
         diagnosticStage = "media_source_create"
-        PlaybackDiagnostics.record("Stage=media_source_create")
+        PlaybackDiagnostics.record("Stage=media_source_create; diskCacheCandidate=" +
+            (!variant.protected && prepared.url.startsWith("https://", true)))
         val mediaSource = DefaultMediaSourceFactory(dataFactory).createMediaSource(MediaItem.fromUri(prepared.url))
         if (resumePosition > 0L) pendingStartPositionMs = resumePosition
         diagnosticStage = "player_set_media_source"
@@ -999,6 +1006,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
 
     private fun handlePlaybackError(error: PlaybackException) {
         val layer = PlaybackRecoveryPolicy.classify(error)
+        if (layer == PlaybackFailureLayer.RESOURCE) mediaDiskCache.noteNetworkTrouble()
         PlaybackDiagnostics.recordThrowable("Playback error; stage=exo_player_error; layer=" + layer + "; type=" + error.javaClass.simpleName + "; code=" + error.errorCode + "; msg=" + (error.message ?: ""), error)
         runCatching { core.mediaProxyStatus() }.getOrNull()?.let { raw ->
             PlaybackDiagnostics.record("CORE_MEDIA_PROXY_STATUS " + DiagnosticPayloadSummary.summarizeJson(raw))

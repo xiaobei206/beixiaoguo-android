@@ -2,7 +2,11 @@ package com.beixiaoguo.mobile
 
 import android.os.Bundle
 import android.os.Build
+import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.view.TextureView
 import androidx.activity.ComponentActivity
@@ -173,6 +177,40 @@ private fun MobileRoot(lifecycleOwner: LifecycleOwner) {
 
     LaunchedEffect(playbackLabState.activeConfig) {
         engine.configurePlaybackLab(playbackLabState.activeConfig)
+    }
+
+    DisposableEffect(context.applicationContext, playbackLabStore) {
+        val connectivity = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        fun updateNetworkMode(network: Network?) {
+            val capabilities = if (network == null) null else connectivity.getNetworkCapabilities(network)
+            playbackLabStore.setNetworkMode(
+                capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+            )
+        }
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                updateNetworkMode(network)
+            }
+            override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                playbackLabStore.setNetworkMode(
+                    networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                )
+            }
+            override fun onLost(network: Network) {
+                updateNetworkMode(connectivity.activeNetwork)
+            }
+        }
+        updateNetworkMode(connectivity.activeNetwork)
+        val registered = runCatching {
+            connectivity.registerDefaultNetworkCallback(callback)
+            true
+        }.getOrElse {
+            PlaybackDiagnostics.record("PLAYBACK_LAB_NETWORK_CALLBACK_FAILED; " + (it.message ?: it.javaClass.simpleName))
+            false
+        }
+        onDispose {
+            if (registered) runCatching { connectivity.unregisterNetworkCallback(callback) }
+        }
     }
 
     fun showLicensePanel() {
