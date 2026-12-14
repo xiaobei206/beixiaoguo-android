@@ -172,7 +172,7 @@ fun SeekPreviewOverlay(
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             Text(
-                (if (delta >= 0L) "快进 " else "后退 ") + formatClockMs(abs(delta)),
+                (if (delta >= 0L) "快进 " else "后退 ") + formatPreviewClockMs(abs(delta)),
                 color = Color.White,
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold,
@@ -222,8 +222,8 @@ fun SeekPreviewOverlay(
                 Modifier.fillMaxWidth().padding(top = 6.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Text(formatClockMs(position), color = Color.White, style = MaterialTheme.typography.labelSmall)
-                Text(formatClockMs(duration), color = Color.White.copy(alpha = 0.75f), style = MaterialTheme.typography.labelSmall)
+                Text(formatPreviewClockMs(position), color = Color.White, style = MaterialTheme.typography.labelSmall)
+                Text(formatPreviewClockMs(duration), color = Color.White.copy(alpha = 0.75f), style = MaterialTheme.typography.labelSmall)
             }
         }
     }
@@ -671,5 +671,17 @@ private fun StatsGraphRow(
             )
         }
         Text(value, color = Color.White, fontSize = 9.sp, modifier = Modifier.width(62.dp).padding(start = 4.dp), textAlign = TextAlign.End, maxLines = 1)
+    }
+}
+
+private fun formatPreviewClockMs(milliseconds: Long): String {
+    val totalSeconds = (milliseconds.coerceAtLeast(0L) / 1000L)
+    val hours = totalSeconds / 3600L
+    val minutes = (totalSeconds % 3600L) / 60L
+    val seconds = totalSeconds % 60L
+    return if (hours > 0L) {
+        "%d:%02d:%02d".format(Locale.ROOT, hours, minutes, seconds)
+    } else {
+        "%d:%02d".format(Locale.ROOT, minutes, seconds)
     }
 }
