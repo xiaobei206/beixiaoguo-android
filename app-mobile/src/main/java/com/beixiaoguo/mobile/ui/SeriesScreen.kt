@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
@@ -100,11 +101,13 @@ fun SeriesScreen(
     onPlayEpisode: (WorkDetail, Int, Long) -> Unit,
     onToggleFavorite: (WorkCard) -> Unit,
     onToggleFollowUp: (WorkCard) -> Unit,
+    onOpenSeason: (WorkCard) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     var detail by remember(card.hardKey) { mutableStateOf<WorkDetail?>(null) }
     var loading by remember(card.hardKey) { mutableStateOf(true) }
     var error by remember(card.hardKey) { mutableStateOf("") }
+    var seasons by remember(card.hardKey) { mutableStateOf<List<WorkCard>>(emptyList()) }
     var part by rememberSaveable(card.hardKey) { mutableIntStateOf(0) }
 
     fun load() {
@@ -119,6 +122,7 @@ fun SeriesScreen(
     }
 
     LaunchedEffect(card.hardKey) { load() }
+    LaunchedEffect(card.hardKey) { seasons = repository.seriesSeasons(card) }
 
     val loaded = detail
     if (loaded == null) {
@@ -240,6 +244,21 @@ fun SeriesScreen(
                 Modifier.padding(horizontal = side).padding(top = 10.dp, bottom = 40.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
+                if (seasons.size > 1) {
+                    Text("其他季", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    Row(
+                        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        seasons.forEach { season ->
+                            val selectedSeason = season.id == loaded.card.id
+                            val label = season.title.ifBlank { "剧集" }
+                            if (selectedSeason) Button(onClick = {}, enabled = false) { Text(label) }
+                            else OutlinedButton(onClick = { onOpenSeason(season) }, enabled = season.episodeCount != 0) { Text(label) }
+                        }
+                    }
+                }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("选集", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
                     Spacer(Modifier.width(8.dp))

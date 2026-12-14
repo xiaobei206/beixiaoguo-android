@@ -283,6 +283,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
     private var requestStartedAt = 0L
     private var pendingStartPositionMs = 0L
     private var autoPlayNextEnabled = true
+    private var endedHandledGeneration = -1L
 
     init {
         player.addListener(object : Player.Listener {
@@ -300,18 +301,24 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
                 }
                 update { it.copy(status = next, positionMs = player.currentPosition.coerceAtLeast(0L), durationMs = player.duration.takeIf { d -> d > 0 } ?: it.durationMs) }
                 PlaybackDiagnostics.record("Player state=" + next)
-                if (playbackState == Player.STATE_ENDED && mutableState.value.sleepTimer == SleepTimer.EndOfEpisode) {
-                    setSleepTimer(SleepTimer.Off)
-                    return
-                }
-                if (playbackState == Player.STATE_ENDED && autoPlayNextEnabled) {
-                    val detail = activeDetail
-                    val nextIndex = activeEpisodeIndex + 1
+                if (playbackState == Player.STATE_ENDED) {
+                    // Guard against duplicate ENDED callbacks cascading through many episodes.
                     val token = generation.get()
-                    if (detail != null && nextIndex < detail.episodes.size) {
+                    if (endedHandledGeneration == token) return
+                    endedHandledGeneration = token
+                    if (mutableState.value.sleepTimer == SleepTimer.EndOfEpisode) {
+                        setSleepTimer(SleepTimer.Off)
+                        return
+                    }
+                    if (!autoPlayNextEnabled) return
+                    val detail = activeDetail ?: return
+                    val endedIndex = activeEpisodeIndex
+                    val nextIndex = endedIndex + 1
+                    if (nextIndex < detail.episodes.size) {
                         scope.launch {
                             delay(250)
-                            if (token == generation.get() && player.playbackState == Player.STATE_ENDED) {
+                            if (token == generation.get() && activeEpisodeIndex == endedIndex &&
+                                autoPlayNextEnabled && player.playbackState == Player.STATE_ENDED) {
                                 play(detail, nextIndex)
                             }
                         }
@@ -396,6 +403,8 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
         pendingStartPositionMs = startPositionMs.coerceAtLeast(0L)
         player.playWhenReady = false
         player.stop()
+        // Clear the prior episode timeline so its end position cannot seek the next episode.
+        player.clearMediaItems()
         requestStartedAt = SystemClock.elapsedRealtime()
         val episode = detail.episodes.getOrNull(activeEpisodeIndex)
         LivePlaybackMetrics.beginEpisode(episode?.id.orEmpty())

@@ -29,7 +29,6 @@ import com.beixiaoguo.mobile.BuildConfig
 
 @Composable
 fun AboutDialog(
-    onOpenLicenses: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -85,6 +84,7 @@ fun AboutDialog(
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 AboutInfoRow("应用名称", "贝小果")
                 AboutInfoRow("版本号", "$versionName ($versionCode)")
+                AboutInfoRow("开发者", "Edison")
                 AboutInfoRow("核心引擎", "beixiaoguo-core-rust")
                 Text(
                     "基于自有 Rust Core 的短剧客户端。投屏与接力需处于可互相发现的同一局域网。",
@@ -97,9 +97,6 @@ fun AboutDialog(
         },
         confirmButton = {
             TextButton(onClick = onDismiss) { Text("关闭") }
-        },
-        dismissButton = {
-            TextButton(onClick = { onDismiss(); onOpenLicenses() }) { Text("第三方许可证") }
         },
     )
 }
