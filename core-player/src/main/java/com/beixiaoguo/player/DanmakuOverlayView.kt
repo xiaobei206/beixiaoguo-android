@@ -33,7 +33,7 @@ class DanmakuOverlayView @JvmOverloads constructor(
 
     private val density = resources.displayMetrics.density
     private val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-        textSize = (if (resources.configuration.smallestScreenWidthDp >= 600) 32f else 25f) * density
+        textSize = (if (resources.configuration.smallestScreenWidthDp >= 600) 34f else 30f) * density
         color = Color.WHITE
         style = Paint.Style.FILL
         isSubpixelText = true
@@ -42,14 +42,11 @@ class DanmakuOverlayView @JvmOverloads constructor(
         textSize = textPaint.textSize
         color = Color.BLACK
         style = Paint.Style.STROKE
-        strokeWidth = 4.2f * density
+        strokeWidth = 4.8f * density
         strokeJoin = Paint.Join.ROUND
         isSubpixelText = true
     }
-    private val palette = intArrayOf(
-        Color.WHITE, Color.YELLOW, Color.CYAN, Color.rgb(255, 211, 170),
-        Color.rgb(205, 255, 154), Color.rgb(255, 178, 220)
-    )
+    private val palette = intArrayOf(Color.WHITE)
     private var sourceComments: List<DanmakuComment> = emptyList()
     private var positioned: List<PositionedComment> = emptyList()
     private var playheadBaseMs = 0L
@@ -186,8 +183,8 @@ class DanmakuOverlayView @JvmOverloads constructor(
         }
         laneHeightPx = max(textPaint.textSize * 1.55f, 30f * density)
         topMarginPx = max(24f * density, height * 0.08f)
-        val laneCount = ((height - topMarginPx - 110f * density) / laneHeightPx)
-            .toInt().coerceIn(1, 12)
+        val laneCount = ((height - topMarginPx - 150f * density) / laneHeightPx)
+            .toInt().coerceIn(1, 6)
         val busyUntil = LongArray(laneCount) { Long.MIN_VALUE }
         val output = ArrayList<PositionedComment>(minOf(sourceComments.size, MAX_COMMENTS))
 
@@ -197,7 +194,7 @@ class DanmakuOverlayView @JvmOverloads constructor(
             .take(MAX_COMMENTS)
             .forEach { comment ->
                 val textWidth = textPaint.measureText(comment.text)
-                val durationMs = (((width + textWidth) / (110f * density)) * 1000f)
+                val durationMs = (((width + textWidth) / (92f * density)) * 1000f)
                     .toLong().coerceIn(2_800L, MAX_DURATION_MS)
                 var lane = busyUntil.indexOfFirst { it <= comment.offsetMs }
                 if (lane < 0) {
@@ -213,7 +210,7 @@ class DanmakuOverlayView @JvmOverloads constructor(
     }
 
     private companion object {
-        const val MAX_COMMENTS = 2_000
+        const val MAX_COMMENTS = 900
         const val MAX_DURATION_MS = 18_000L
     }
 }
