@@ -80,6 +80,7 @@ internal fun ImmersivePlayerScreen(
     var showStats by rememberSaveable { mutableStateOf(false) }
     var showSeriesInfo by rememberSaveable { mutableStateOf(false) }
     var landscape by rememberSaveable { mutableStateOf(false) }
+    var touchLocked by rememberSaveable { mutableStateOf(false) }
     var holdingSpeed by remember { mutableStateOf(false) }
     var restoreSpeed by remember { mutableFloatStateOf(playback.speed) }
     var toastText by remember { mutableStateOf("") }
@@ -91,8 +92,8 @@ internal fun ImmersivePlayerScreen(
     val view = LocalView.current
 
 
-    LaunchedEffect(controlsVisible, playback.isPlaying, showMore, showSleepTimer, showStats) {
-        if (!controlsVisible || !playback.isPlaying || showMore || showSleepTimer || showStats) return@LaunchedEffect
+    LaunchedEffect(controlsVisible, touchLocked, playback.isPlaying, showMore, showSleepTimer, showStats) {
+        if (!controlsVisible || touchLocked || !playback.isPlaying || showMore || showSleepTimer || showStats) return@LaunchedEffect
         delay(3_000L)
         controlsVisible = false
     }
@@ -139,20 +140,28 @@ internal fun ImmersivePlayerScreen(
         Box(Modifier.fillMaxSize().pointerInput(playback.workId, playback.episodeId) {
             detectTapGestures(
                 onTap = {
-                    if (!holdingSpeed) controlsVisible = !controlsVisible
+                    if (touchLocked) {
+                        toastText = "触摸已锁定，请点击顶部解锁按钮"
+                    } else if (!holdingSpeed) {
+                        controlsVisible = !controlsVisible
+                    }
                 },
                 onDoubleTap = { offset ->
-                    val duration = latestDuration
-                    if (duration > 0L) {
-                        val delta = if (offset.x < size.width / 2f) -10_000L else 10_000L
-                        val target = (latestPosition + delta).coerceIn(0L, duration)
-                        engine.seekTo(target)
-                        toastText = if (delta < 0L) "快退 10 秒" else "快进 10 秒"
-                        controlsVisible = true
+                    if (touchLocked) {
+                        toastText = "触摸已锁定"
+                    } else {
+                        val duration = latestDuration
+                        if (duration > 0L) {
+                            val delta = if (offset.x < size.width / 2f) -10_000L else 10_000L
+                            val target = (latestPosition + delta).coerceIn(0L, duration)
+                            engine.seekTo(target)
+                            toastText = if (delta < 0L) "快退 10 秒" else "快进 10 秒"
+                            controlsVisible = true
+                        }
                     }
                 },
                 onLongPress = {
-                    if (!holdingSpeed) {
+                    if (!touchLocked && !holdingSpeed) {
                         restoreSpeed = latestSpeed
                         holdingSpeed = true
                         engine.setSpeed(2f)
@@ -169,6 +178,17 @@ internal fun ImmersivePlayerScreen(
                 }
             )
         })
+
+        if (toastText.isNotBlank()) {
+            Surface(
+                modifier = Modifier.align(Alignment.TopCenter).padding(top = 78.dp),
+                color = Color.Black.copy(alpha = 0.72f),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Text(toastText, color = Color.White, style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp))
+            }
+        }
 
         if (controlsVisible) {
             Column(Modifier.fillMaxSize()) {
@@ -191,9 +211,24 @@ internal fun ImmersivePlayerScreen(
                             maxLines = 1
                         )
                     }
-                    TextButton(onClick = { showMore = true }) { Text("⋯ 更多", color = Color.White) }
+                    TextButton(onClick = {
+                        touchLocked = !touchLocked
+                        if (activity != null) {
+                            activity.requestedOrientation = if (touchLocked) {
+                                ActivityInfo.SCREEN_ORIENTATION_LOCKED
+                            } else if (landscape) {
+                                ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+                            } else {
+                                ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                            }
+                        }
+                        controlsVisible = true
+                        toastText = if (touchLocked) "已锁定触摸与自动旋转" else "已解除触摸与自动旋转锁"
+                    }) { Text(if (touchLocked) "🔓 解锁" else "🔒 锁定", color = Color.White) }
+                    TextButton(onClick = { if (!touchLocked) showMore = true }) { Text("⋯ 更多", color = Color.White) }
                 }
 
+                if (!touchLocked) {
                 Spacer(Modifier.weight(1f))
                 Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                     Row(horizontalArrangement = Arrangement.spacedBy(28.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -268,15 +303,13 @@ internal fun ImmersivePlayerScreen(
                             Text(if (playback.autoPlayNext) "连播开" else "连播关", color = Color.White)
                         }
                     }
-                    if (toastText.isNotBlank() && !controlsVisible) {
-                        Text(toastText, color = Color.White, style = MaterialTheme.typography.bodySmall)
-                    }
                     if (playback.status == "failed") {
                         Text(playback.message.ifBlank { "播放失败" }, color = Color(0xFFFFB4AB), style = MaterialTheme.typography.bodySmall)
                         TextButton(onClick = { engine.play(activeDetail, playback.episodeIndex, playback.positionMs) }) { Text("重试", color = Color.White) }
                     } else if (playback.status == "buffering" || playback.status == "loading") {
                         Text(playback.message, color = Color.White.copy(alpha = 0.82f), style = MaterialTheme.typography.bodySmall)
                     }
+                }
                 }
             }
         }
