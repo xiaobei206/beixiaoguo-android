@@ -51,6 +51,21 @@ class RamByteCacheTest {
     }
 
     @Test
+    fun zeroPreviousRetentionKeepsHistoryUntilLruAndSwitchingWorkClearsIt() {
+        val cache = RamByteCache(chunkBytes = 8)
+        cache.configure(128)
+        val data = byteArrayOf(1, 2, 3, 4)
+        cache.put("r", "series#0", 0L, data, 0, data.size)
+        cache.setActiveEpisode("series", 1, 0)
+        assertEquals(1, cache.snapshot().cachedEpisodes)
+        cache.put("r", "series#1", 0L, data, 0, data.size)
+        assertEquals(2, cache.snapshot().cachedEpisodes)
+        cache.setActiveEpisode("another-series", 0, 0)
+        assertEquals(0L, cache.snapshot().cachedBytes)
+        assertEquals(0, cache.snapshot().cachedEpisodes)
+    }
+
+    @Test
     fun episodeRetentionDropsOldScopesAndSwitchingWorkClearsOtherWork() {
         val cache = RamByteCache(chunkBytes = 8)
         cache.configure(128)

@@ -52,17 +52,18 @@ internal class RamByteCache(private val chunkBytes: Int = DEFAULT_CHUNK_BYTES) {
     @Synchronized fun resourceLength(resourceKey: String, scopeKey: String): Long? =
         resourceLengths[ResourceKey(scopeKey, resourceKey)]
 
-    /** Keep current episode and the configured number of earlier episode scopes only. */
+    /** Keep current plus configured earlier episodes; zero delegates history retention to RAM LRU. */
     @Synchronized fun setActiveEpisode(workId: String, episodeIndex: Int, backCacheEpisodes: Int) {
         if (workId.isBlank() || episodeIndex < 0) {
             clearLocked(resetCounters = false)
             return
         }
         val prefix = "$workId#"
-        val minEpisode = (episodeIndex - backCacheEpisodes.coerceIn(0, 50)).coerceAtLeast(0)
+        val keep = backCacheEpisodes.coerceIn(0, 50)
+        val minEpisode = (episodeIndex - keep).coerceAtLeast(0)
         val retain: (String) -> Boolean = { scope ->
             val index = scope.takeIf { it.startsWith(prefix) }?.substringAfterLast('#')?.toIntOrNull()
-            index != null && index in minEpisode..episodeIndex
+            index != null && index <= episodeIndex && (keep == 0 || index >= minEpisode)
         }
         val chunkIterator = chunks.entries.iterator()
         while (chunkIterator.hasNext()) {

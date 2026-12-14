@@ -329,9 +329,9 @@ internal fun PlaybackLabDialog(
                         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text("保留前序剧集", modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, color = LabText)
-                                Text("${draft.backCacheEpisodes} 集", style = MaterialTheme.typography.titleMedium, color = LabGold, fontWeight = FontWeight.SemiBold)
+                                Text(if (draft.backCacheEpisodes == 0) "不限集数" else "${draft.backCacheEpisodes} 集", style = MaterialTheme.typography.titleMedium, color = LabGold, fontWeight = FontWeight.SemiBold)
                             }
-                            Text("切换剧集时保留当前集和指定数量的前序集；超出窗口的旧 RAM 字节会被删除。", style = MaterialTheme.typography.bodySmall, color = LabMuted)
+                            Text("0 表示不限历史集数，由 RAM LRU 在预算满时淘汰；其他值保留当前集和指定数量的前序集。", style = MaterialTheme.typography.bodySmall, color = LabMuted)
                             Slider(
                                 value = draft.backCacheEpisodes.toFloat(),
                                 onValueChange = { draft = draft.copy(profileId = PlaybackLabPreset.CUSTOM.id, backCacheEpisodes = it.roundToInt().coerceIn(0, 10)) },
