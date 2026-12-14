@@ -1,6 +1,9 @@
 package com.beixiaoguo.mobile
 
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.widget.Toast
 import android.content.Context
 import android.content.Intent
 import android.net.ConnectivityManager
@@ -78,10 +81,12 @@ import com.beixiaoguo.mobile.ui.AppTab
 import com.beixiaoguo.mobile.ui.BeixiaoguoTheme
 import com.beixiaoguo.mobile.ui.FeedScreen
 import com.beixiaoguo.mobile.ui.CastHandoffDialog
+import com.beixiaoguo.mobile.ui.DiagnosticsInboxDialog
 import com.beixiaoguo.mobile.ui.PlaybackLabDialog
 import com.beixiaoguo.mobile.ui.PlayerToolAction
 import com.beixiaoguo.mobile.ui.SearchInPlayerDialog
 import com.beixiaoguo.mobile.cast.PhoneHandoffReceiver
+import com.beixiaoguo.mobile.cast.PhoneDiagnosticReceiver
 import com.beixiaoguo.mobile.ui.MineScreen
 import com.beixiaoguo.mobile.ui.NewReleasesScreen
 import com.beixiaoguo.mobile.ui.PlayerScreen
@@ -162,8 +167,7 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
     var updateUrl by remember { mutableStateOf("https://github.com/xiaobei206/beixiaoguo-android/releases/latest") }
     var showResetResult by rememberSaveable { mutableStateOf(false) }
     var resetMessage by remember { mutableStateOf("") }
-    var showLicense by rememberSaveable { mutableStateOf(false) }
-    var licenseText by remember { mutableStateOf("") }
+    var showDiagnosticsInbox by rememberSaveable { mutableStateOf(false) }
     var showAbout by rememberSaveable { mutableStateOf(false) }
     var showStats by rememberSaveable { mutableStateOf(false) }
     var showSleepTimer by rememberSaveable { mutableStateOf(false) }
@@ -172,6 +176,10 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
         context.applicationContext.getSharedPreferences("phone_handoff_receiver", Context.MODE_PRIVATE)
     }
     var receivingHandoff by remember { mutableStateOf(handoffPrefs.getBoolean("enabled", false)) }
+    val diagnosticPrefs = remember(context.applicationContext) {
+        context.applicationContext.getSharedPreferences("phone_diagnostic_receiver", Context.MODE_PRIVATE)
+    }
+    var receivingDiagnostics by remember { mutableStateOf(diagnosticPrefs.getBoolean("enabled", false)) }
     val playbackLabStore = remember { PlaybackLabStore(context) }
     val playbackLabState by playbackLabStore.state.collectAsState()
 
@@ -274,15 +282,6 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
         }
     }
 
-    fun showLicensePanel() {
-        licenseText = runCatching {
-            context.assets.open("licenses/CORE_THIRD_PARTY_LICENSES_AND_NOTICES.md").bufferedReader().use { it.readText() }
-        }.getOrElse {
-            "未找到内置第三方许可证清单。请查看仓库中的许可证与依赖声明。\n\n" + (it.message ?: it.javaClass.simpleName)
-        }
-        showLicense = true
-    }
-
     fun checkForUpdates() {
         updateBusy = true
         updateMessage = "正在检查 GitHub Release…"
@@ -349,7 +348,11 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
                             formalPlayerDetail = detail
                             playerPresented = true
                             engine.play(detail, episodeIndex, payload.positionMs.coerceAtLeast(0L))
-                            handoffNotice = "已接收来自其他设备的接力：" + detail.card.title + " · 第 " + (episodeIndex + 1) + " 集"
+                            Toast.makeText(
+                                context,
+                                "已接收接力：" + detail.card.title + " · 第 " + (episodeIndex + 1) + " 集",
+                                Toast.LENGTH_LONG,
+                            ).show()
                         } catch (cancelled: CancellationException) {
                             throw cancelled
                         } catch (error: Throwable) {
@@ -365,6 +368,40 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
             receiver = null
         }
         if (receivingHandoff && lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+            startReceiver()
+        }
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> startReceiver()
+                Lifecycle.Event.ON_STOP -> stopReceiver()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            stopReceiver()
+        }
+    }
+
+    // Diagnostics receive is opt-in and advertised only while the application is foregrounded.
+    DisposableEffect(lifecycleOwner, receivingDiagnostics) {
+        var receiver: PhoneDiagnosticReceiver? = null
+        fun startReceiver() {
+            if (!receivingDiagnostics || receiver != null) return
+            val created = PhoneDiagnosticReceiver(context)
+            receiver = created
+            created.start { report ->
+                Handler(Looper.getMainLooper()).post {
+                    Toast.makeText(context, "已收到诊断信息：" + report.sourceName, Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+        fun stopReceiver() {
+            receiver?.stop()
+            receiver = null
+        }
+        if (receivingDiagnostics && lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
             startReceiver()
         }
         val observer = LifecycleEventObserver { _, event ->
@@ -511,6 +548,7 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
                         onPlayEpisode = ::launchFormalPlayer,
                         onToggleFavorite = { library.toggleFavorite(it); libraryRevision++ },
                         onToggleFollowUp = { library.toggleFollowUp(it); libraryRevision++ },
+                        onOpenSeason = { router.openSeries(it) },
                     )
                     null -> when (router.tab) {
                         AppTab.FEED -> FeedScreen(
@@ -574,6 +612,12 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
                                 receivingHandoff = enabled
                                 handoffPrefs.edit().putBoolean("enabled", enabled).apply()
                             },
+                            receivingDiagnostics = receivingDiagnostics,
+                            onToggleReceivingDiagnostics = { enabled ->
+                                receivingDiagnostics = enabled
+                                diagnosticPrefs.edit().putBoolean("enabled", enabled).apply()
+                            },
+                            onOpenDiagnosticsInbox = { showDiagnosticsInbox = true },
                         )
                     }
                 }
@@ -593,6 +637,11 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
                     playback = playback,
                     danmakuComments = danmakuComments,
                     danmakuEnabled = danmakuEnabled,
+                    receivingDiagnostics = receivingDiagnostics,
+                    onToggleReceivingDiagnostics = { enabled ->
+                        receivingDiagnostics = enabled
+                        diagnosticPrefs.edit().putBoolean("enabled", enabled).apply()
+                    },
                     library = library,
                     libraryRevision = libraryRevision,
                     onToggleDanmaku = {
@@ -612,7 +661,7 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
                             PlayerToolAction.IN_PLAYER_SEARCH -> showPlayerSearch = true
                             PlayerToolAction.UPDATE -> checkForUpdates()
                             PlayerToolAction.RESET_ANONYMOUS_DEVICE -> resetAnonymousDevice()
-                            PlayerToolAction.LICENSES -> showLicensePanel()
+                            PlayerToolAction.DIAGNOSTIC_INBOX -> showDiagnosticsInbox = true
                             PlayerToolAction.ABOUT -> showAbout = true
                             PlayerToolAction.STATS -> showStats = true
                         }
@@ -749,22 +798,11 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
     }
 
     if (showAbout) {
-        AboutDialog(
-            onOpenLicenses = {
-                showAbout = false
-                showLicensePanel()
-            },
-            onDismiss = { showAbout = false },
-        )
+        AboutDialog(onDismiss = { showAbout = false })
     }
 
-    if (showLicense) {
-        AlertDialog(
-            onDismissRequest = { showLicense = false },
-            title = { Text("第三方许可证与声明") },
-            text = { Text(licenseText, Modifier.heightIn(max = 480.dp).verticalScroll(rememberScrollState())) },
-            confirmButton = { TextButton(onClick = { showLicense = false }) { Text("关闭") } }
-        )
+    if (showDiagnosticsInbox) {
+        DiagnosticsInboxDialog(onDismiss = { showDiagnosticsInbox = false })
     }
 
     if (handoffNotice.isNotBlank()) {
