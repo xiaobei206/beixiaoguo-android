@@ -778,7 +778,7 @@ private fun PlayerTopBar(
                     .height(48.dp),
                 contentAlignment = Alignment.Center,
             ) {
-                ClockBatteryBadge()
+                ClockBatteryPill()
             }
         }
     }
