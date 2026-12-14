@@ -103,7 +103,7 @@ class RamByteCacheTest {
             openCount.incrementAndGet()
             spec = dataSpec
             position = dataSpec.position
-            end = if (dataSpec.length == C.LENGTH_UNSET) bytes.size.toLong()
+            end = if (dataSpec.length == C.LENGTH_UNSET.toLong()) bytes.size.toLong()
             else minOf(bytes.size.toLong(), dataSpec.position + dataSpec.length)
             return (end - position).coerceAtLeast(0L)
         }
