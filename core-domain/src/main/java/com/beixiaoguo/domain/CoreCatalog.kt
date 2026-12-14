@@ -978,9 +978,12 @@ class CoreCatalogRepository(
                 var bestPage: CatalogPage? = null
                 var bestScore = -1
                 for (strategy in orderedStrategies) {
-                    val candidate = callStrategy(strategy) ?: continue
-                    val score = CatalogSearchRelevance.matchCount(candidate.items, q)
-                    diagnostic("CATALOG_SEARCH_CANDIDATE strategy=$strategy; items=${candidate.items.size}; relevantMatches=$score")
+                    val rawCandidate = callStrategy(strategy) ?: continue
+                    val candidate = rawCandidate.copy(
+                        items = CatalogSearchRelevance.filterRelevant(rawCandidate.items, q)
+                    )
+                    val score = candidate.items.size
+                    diagnostic("CATALOG_SEARCH_CANDIDATE strategy=$strategy; rawItems=${rawCandidate.items.size}; relevantItems=$score")
                     if (cursor.isNotBlank()) {
                         bestStrategy = strategy
                         bestPage = candidate
@@ -1478,15 +1481,21 @@ internal object CatalogSearchRelevance {
     private val numerals = "[0-9一二两三四五六七八九十百零〇]+"
     private val seasonSuffixPattern = Regex("^(.*?)第($numerals)季$")
 
-    fun matchCount(cards: List<WorkCard>, rawQuery: String): Int {
+    fun isRelevant(card: WorkCard, rawQuery: String): Boolean {
         val q = rawQuery.trim().lowercase(Locale.ROOT)
-        if (q.isEmpty() || cards.isEmpty()) return 0
+        if (q.isEmpty()) return false
         val tokens = q.split(Regex("\\s+")).filter { it.length >= 2 }.ifEmpty { listOf(q) }
-        return cards.count { card ->
-            val haystack = (card.title + " " + card.description).lowercase(Locale.ROOT)
-            haystack.contains(q) || tokens.any { haystack.contains(it) }
-        }
+        val title = card.title.lowercase(Locale.ROOT)
+        val description = card.description.lowercase(Locale.ROOT)
+        return title.contains(q) || description.contains(q) ||
+            tokens.any { title.contains(it) || description.contains(it) }
     }
+
+    fun filterRelevant(cards: List<WorkCard>, rawQuery: String): List<WorkCard> =
+        cards.filter { isRelevant(it, rawQuery) }
+
+    fun matchCount(cards: List<WorkCard>, rawQuery: String): Int =
+        filterRelevant(cards, rawQuery).size
 
     fun orderSeasons(cards: List<WorkCard>): List<WorkCard> {
         if (cards.size <= 1) return cards
