@@ -61,6 +61,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Fill
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextStyle
@@ -242,7 +243,7 @@ fun DanmakuLayer(
     modifier: Modifier = Modifier,
 ) {
     if (!enabled || comments.isEmpty()) return
-    val wide = isWideScreen()
+    val wide = LocalConfiguration.current.smallestScreenWidthDp >= 600
     val style = remember(wide) {
         TextStyle(
             color = Color.White.copy(alpha = 0.80f),
