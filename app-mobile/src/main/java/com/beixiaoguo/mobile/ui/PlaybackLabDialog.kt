@@ -229,7 +229,7 @@ internal fun PlaybackLabDialog(
                                         color = if (selected) LabGold else LabText,
                                     )
                                     Text(
-                                        "RAM 目标 ${preset.ramLimitMiB} MiB  ·  闪存：${DiskCacheMode.fromId(preset.diskModeId).title}",
+                                        "RAM 字节缓存：${if (preset.ramCacheEnabled) "开启" else "关闭"}  ·  目标 ${preset.ramLimitMiB} MiB  ·  闪存：${DiskCacheMode.fromId(preset.diskModeId).title}",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = if (selected) LabGold else LabMuted,
                                     )
@@ -282,12 +282,12 @@ internal fun PlaybackLabDialog(
                             Text("资源预热深度", modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, color = LabText)
                             Text("${draft.resourceDepth} 集", style = MaterialTheme.typography.titleMedium, color = LabGold, fontWeight = FontWeight.SemiBold)
                         }
-                        Text("范围 1–5 集。提前向 Rust Core 解析后续剧集的可用流信息。", style = MaterialTheme.typography.bodySmall, color = LabMuted)
+                        Text("范围 1–10 集。提前向 Rust Core 解析后续剧集的可用流信息；这是资源解析预热，不会自动下载整集视频。", style = MaterialTheme.typography.bodySmall, color = LabMuted)
                         Slider(
                             value = draft.resourceDepth.toFloat(),
-                            onValueChange = { draft = draft.copy(profileId = PlaybackLabPreset.CUSTOM.id, resourceDepth = it.roundToInt().coerceIn(1, 5)) },
-                            valueRange = 1f..5f,
-                            steps = 3,
+                            onValueChange = { draft = draft.copy(profileId = PlaybackLabPreset.CUSTOM.id, resourceDepth = it.roundToInt().coerceIn(1, 10)) },
+                            valueRange = 1f..10f,
+                            steps = 8,
                             colors = SliderDefaults.colors(
                                 thumbColor = LabGold,
                                 activeTrackColor = LabGold,
@@ -296,6 +296,51 @@ internal fun PlaybackLabDialog(
                                 inactiveTickColor = Color(0xFF686868),
                             ),
                         )
+                    }
+
+                    HorizontalDivider(color = LabDivider)
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text("RAM 视频字节缓存", style = MaterialTheme.typography.titleLarge, color = LabGold, fontWeight = FontWeight.SemiBold)
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Text("启用 RAM 缓存", style = MaterialTheme.typography.titleMedium, color = LabText)
+                                Text("缓存播放时实际读取的明文 HTTPS 字节；关闭闪存策略即可使用纯 RAM 模式。", style = MaterialTheme.typography.bodySmall, color = LabMuted)
+                            }
+                            Switch(checked = draft.ramCacheEnabled, onCheckedChange = {
+                                draft = draft.copy(profileId = PlaybackLabPreset.CUSTOM.id, ramCacheEnabled = it)
+                            })
+                        }
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text("RAM 目标容量", modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, color = LabText)
+                                Text("${draft.ramLimitMiB} MiB", style = MaterialTheme.typography.titleMedium, color = LabGold, fontWeight = FontWeight.SemiBold)
+                            }
+                            Text("这是容量上限；实际生效值会保留应用堆内存余量，并在状态区显示。", style = MaterialTheme.typography.bodySmall, color = LabMuted)
+                            Slider(
+                                value = draft.ramLimitMiB.toFloat(),
+                                onValueChange = {
+                                    val next = if (it <= 16f) 16 else (it / 64f).roundToInt().times(64).coerceIn(16, 4096)
+                                    draft = draft.copy(profileId = PlaybackLabPreset.CUSTOM.id, ramLimitMiB = next)
+                                },
+                                valueRange = 16f..4096f,
+                                colors = SliderDefaults.colors(thumbColor = LabGold, activeTrackColor = LabGold, inactiveTrackColor = Color(0xFF484848)),
+                            )
+                        }
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text("保留前序剧集", modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, color = LabText)
+                                Text("${draft.backCacheEpisodes} 集", style = MaterialTheme.typography.titleMedium, color = LabGold, fontWeight = FontWeight.SemiBold)
+                            }
+                            Text("切换剧集时保留当前集和指定数量的前序集；超出窗口的旧 RAM 字节会被删除。", style = MaterialTheme.typography.bodySmall, color = LabMuted)
+                            Slider(
+                                value = draft.backCacheEpisodes.toFloat(),
+                                onValueChange = { draft = draft.copy(profileId = PlaybackLabPreset.CUSTOM.id, backCacheEpisodes = it.roundToInt().coerceIn(0, 10)) },
+                                valueRange = 0f..10f,
+                                steps = 9,
+                                colors = SliderDefaults.colors(thumbColor = LabGold, activeTrackColor = LabGold, inactiveTrackColor = Color(0xFF484848)),
+                            )
+                        }
+                        Text("安全边界：RAM 与闪存缓存均只对符合条件的非受保护 HTTPS 直连媒体生效；受保护流、带凭证请求与本机 loopback 代理都会旁路。", style = MaterialTheme.typography.bodySmall, color = Color(0xFFD6C7A3))
                     }
 
                     HorizontalDivider(color = LabDivider)
@@ -349,7 +394,7 @@ internal fun PlaybackLabDialog(
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Text(
-                                "Rust Core 安全边界：闪存缓存仅作用于非受保护 HTTPS 直连媒体；受保护 CENC 流与本机 loopback 代理始终旁路，不将敏感流写入明文缓存。",
+                                "Rust Core 安全边界：RAM/闪存缓存仅作用于非受保护 HTTPS 直连媒体；受保护 CENC 流、带凭证请求与本机 loopback 代理始终旁路。",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = Color(0xFFD6C7A3),
                                 modifier = Modifier.padding(10.dp),
@@ -385,6 +430,16 @@ internal fun PlaybackLabDialog(
                             color = LabText,
                         )
                         Text("闪存状态：${stats.diskStatus}", style = MaterialTheme.typography.bodySmall, color = LabMuted)
+                        Text(
+                            "RAM：${if (draft.ramCacheEnabled) "启用" else "关闭"} · 实际预算 ${labBytes(stats.memoryEffectiveBudgetBytes)} / 目标 ${labBytes(stats.memoryTargetBytes)}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = LabText,
+                        )
+                        Text(
+                            "RAM 已分配 ${labBytes(stats.memoryAllocatedBytes)} · 有效数据 ${labBytes(stats.memoryCachedBytes)} · 命中 ${labBytes(stats.memoryHitBytes)} · ${stats.memoryCachedEpisodes} 集",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = LabMuted,
+                        )
                         Text("闪存命中：${labBytes(stats.diskHitBytes)} · 网络读取：${labBytes(stats.networkBytes)}", style = MaterialTheme.typography.bodySmall, color = LabMuted)
                         if (stats.diskError.isNotBlank()) {
                             Text("闪存异常，已回退直读：${stats.diskError}", style = MaterialTheme.typography.bodySmall, color = Color(0xFFE5A190))
@@ -411,6 +466,15 @@ internal fun PlaybackLabDialog(
                                 border = BorderStroke(1.dp, Color(0xFF474137)),
                                 colors = ButtonDefaults.outlinedButtonColors(contentColor = LabText),
                             ) { Text("清闪存缓存", maxLines = 1) }
+                            OutlinedButton(
+                                onClick = {
+                                    engine.clearMediaRamCache()
+                                    actionNote = "已清除 RAM 视频字节缓存"
+                                },
+                                modifier = Modifier.weight(1f),
+                                border = BorderStroke(1.dp, Color(0xFF474137)),
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = LabText),
+                            ) { Text("清 RAM", maxLines = 1) }
                         }
                         if (actionNote.isNotBlank()) {
                             Text(actionNote, style = MaterialTheme.typography.labelSmall, color = LabGold)

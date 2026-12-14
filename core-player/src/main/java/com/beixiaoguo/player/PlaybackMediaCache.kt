@@ -57,6 +57,9 @@ internal class PlaybackMediaCache(context: Context) {
     @Volatile private var diskError = ""
     private val diskHitBytes = AtomicLong()
     private val networkBytes = AtomicLong()
+    private val ramCache = RamByteCache()
+    @Volatile private var activeScopeWorkId = ""
+    @Volatile private var activeScopeIndex = -1
     private val evictor = AdaptiveCacheEvictor(config.diskLimitMiB.toLong() * MIB)
     private val cacheDelegate = lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         directory.mkdirs()
@@ -75,10 +78,24 @@ internal class PlaybackMediaCache(context: Context) {
     fun configure(next: PlaybackLabConfig) {
         config = next.normalized()
         evictor.updateMaxBytes(config.diskLimitMiB.toLong() * MIB)
+        val targetBytes = config.ramLimitMiB.toLong() * MIB
+        val effectiveBudget = if (config.ramCacheEnabled) {
+            minOf(targetBytes, Runtime.getRuntime().maxMemory() / 5L)
+        } else 0L
+        ramCache.configure(effectiveBudget)
+        if (activeScopeWorkId.isNotBlank() && activeScopeIndex >= 0) {
+            ramCache.setActiveEpisode(activeScopeWorkId, activeScopeIndex, config.backCacheEpisodes)
+        }
         diskError = ""
         if (config.diskMode == DiskCacheMode.OFF || config.diskLimitMiB <= 0) {
             diskWriteUntilElapsedMs = 0L
         }
+    }
+
+    fun setActiveEpisode(workId: String, episodeIndex: Int, backCacheEpisodes: Int) {
+        activeScopeWorkId = workId
+        activeScopeIndex = episodeIndex
+        ramCache.setActiveEpisode(workId, episodeIndex, backCacheEpisodes)
     }
 
     fun noteNetworkTrouble() {
@@ -109,7 +126,8 @@ internal class PlaybackMediaCache(context: Context) {
         upstream: DataSource.Factory,
         sourceUrl: String,
         protected: Boolean,
-        headers: Map<String, String>
+        headers: Map<String, String>,
+        episodeScopeKey: String = "",
     ): DataSource.Factory {
         val measuredUpstream = object : DataSource.Factory {
             override fun createDataSource(): DataSource = upstream.createDataSource().apply {
@@ -117,10 +135,18 @@ internal class PlaybackMediaCache(context: Context) {
             }
         }
         if (!eligible(sourceUrl, protected, headers)) return measuredUpstream
+        val resourceKey = canonicalCacheKey(sourceUrl)
+        val scopeKey = episodeScopeKey.takeIf { it.isNotBlank() } ?: "resource#$resourceKey"
+        val ramAwareUpstream = object : DataSource.Factory {
+            override fun createDataSource(): DataSource =
+                if (config.ramCacheEnabled && ramCache.snapshot().effectiveBudgetBytes > 0L) {
+                    RamCachingDataSource(measuredUpstream, ramCache, resourceKey, scopeKey)
+                } else measuredUpstream.createDataSource()
+        }
 
         return object : DataSource.Factory {
             override fun createDataSource(): DataSource {
-                if (!shouldUseDisk()) return measuredUpstream.createDataSource()
+                if (!shouldUseDisk()) return ramAwareUpstream.createDataSource()
                 return try {
                     val cache = cacheDelegate.value
                     CacheDataSource.Factory()
@@ -129,7 +155,7 @@ internal class PlaybackMediaCache(context: Context) {
                             dataSpec.key ?: canonicalCacheKey(dataSpec.uri.toString())
                         })
                         .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
-                        .setUpstreamDataSourceFactory(measuredUpstream)
+                        .setUpstreamDataSourceFactory(ramAwareUpstream)
                         .setCacheWriteDataSinkFactory(
                             CacheDataSink.Factory()
                                 .setCache(cache)
@@ -149,7 +175,7 @@ internal class PlaybackMediaCache(context: Context) {
                         .createDataSource()
                 } catch (error: Exception) {
                     diskError = error.message ?: error.javaClass.simpleName
-                    measuredUpstream.createDataSource()
+                    ramAwareUpstream.createDataSource()
                 }
             }
         }
@@ -166,15 +192,16 @@ internal class PlaybackMediaCache(context: Context) {
             SystemClock.elapsedRealtime() < diskWriteUntilElapsedMs -> "按需介入：网络异常恢复窗口已开启"
             else -> "按需待命：网络异常后才启用，受保护流始终旁路"
         }
+        val memory = ramCache.snapshot()
         return PlaybackLabStats(
             resourceCacheEntries = resourceEntries,
             resourceCacheBytesEstimate = resourceBytesEstimate,
             memoryTargetBytes = config.ramLimitMiB.toLong() * MIB,
-            memoryEffectiveBudgetBytes = 0L,
-            memoryAllocatedBytes = 0L,
-            memoryCachedBytes = 0L,
-            memoryCachedEpisodes = 0,
-            memoryHitBytes = 0L,
+            memoryEffectiveBudgetBytes = memory.effectiveBudgetBytes,
+            memoryAllocatedBytes = memory.allocatedBytes,
+            memoryCachedBytes = memory.cachedBytes,
+            memoryCachedEpisodes = memory.cachedEpisodes,
+            memoryHitBytes = memory.hitBytes,
             diskCacheInitialized = initialized,
             diskUsedBytes = diskUsed,
             diskLimitBytes = config.diskLimitMiB.toLong() * MIB,
@@ -200,8 +227,11 @@ internal class PlaybackMediaCache(context: Context) {
         networkBytes.set(0L)
     }
 
+    fun clearRam() = ramCache.clear()
+
     fun release() {
         if (cacheDelegate.isInitialized()) runCatching { cacheDelegate.value.release() }
+        ramCache.clear()
     }
 
     private fun canonicalCacheKey(raw: String): String {

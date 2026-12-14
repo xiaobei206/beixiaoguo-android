@@ -396,6 +396,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
 
         activeDetail = detail
         activeEpisodeIndex = episodeIndex.coerceIn(0, (detail.episodes.size - 1).coerceAtLeast(0))
+        mediaDiskCache.setActiveEpisode(detail.card.id, activeEpisodeIndex, labConfig.backCacheEpisodes)
         variants = emptyList()
         activeVariantIndex = 0
         decoderFallbacks = 0
@@ -574,6 +575,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
     fun configurePlaybackLab(config: PlaybackLabConfig) {
         labConfig = config.normalized()
         mediaDiskCache.configure(labConfig)
+        mediaDiskCache.setActiveEpisode(activeDetail?.card?.id.orEmpty(), activeEpisodeIndex, labConfig.backCacheEpisodes)
         if (!labConfig.prewarmEnabled) {
             pausePrewarm()
             update { it.copy(prewarmStatus = "自动预热已关闭", prewarmEpisodes = emptyList()) }
@@ -600,6 +602,10 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
 
     fun clearMediaDiskCache() {
         scope.launch(Dispatchers.IO) { mediaDiskCache.clear() }
+    }
+
+    fun clearMediaRamCache() {
+        mediaDiskCache.clearRam()
     }
 
     fun playbackMetricsSnapshot(): LivePlaybackMetrics.Snapshot = LivePlaybackMetrics.snapshot()
@@ -831,7 +837,10 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
             .setAllowCrossProtocolRedirects(false).setDefaultRequestProperties(prepared.headers)
             .setTransferListener(LivePlaybackMetrics)
         val upstreamFactory = DefaultDataSource.Factory(appContext, httpFactory)
-        val dataFactory = mediaDiskCache.wrap(upstreamFactory, prepared.url, variant.protected, prepared.headers)
+        val episodeScopeKey = "${activeDetail?.card?.id.orEmpty()}#$activeEpisodeIndex"
+        val dataFactory = mediaDiskCache.wrap(
+            upstreamFactory, prepared.url, variant.protected, prepared.headers, episodeScopeKey
+        )
         diagnosticStage = "media_source_create"
         PlaybackDiagnostics.record("Stage=media_source_create")
         val mediaSource = DefaultMediaSourceFactory(dataFactory).createMediaSource(MediaItem.fromUri(prepared.url))
