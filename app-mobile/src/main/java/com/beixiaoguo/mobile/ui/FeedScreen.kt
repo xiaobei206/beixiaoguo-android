@@ -239,7 +239,7 @@ fun FeedScreen(
                         Text(
                             buildString {
                                 if (card.episodeCount > 0) append("全 ${card.episodeCount} 集 · ")
-                                append("进入正文 ›")
+                                append("点击进入正文 ›")
                             },
                             color = Color.White,
                             fontSize = 12.sp,
