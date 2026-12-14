@@ -983,14 +983,6 @@ private fun PlayerMoreMenu(
                         onClick = { close(); onOpenTool(PlayerToolAction.SLEEP_TIMER) },
                     )
                     DropdownMenuItem(
-                        text = { Text("自建投屏 / 接力播放") },
-                        onClick = { close(); onOpenTool(PlayerToolAction.CAST_HANDOFF) },
-                    )
-                    DropdownMenuItem(
-                        text = { Text("播放中搜索") },
-                        onClick = { close(); onOpenTool(PlayerToolAction.IN_PLAYER_SEARCH) },
-                    )
-                    DropdownMenuItem(
                         text = { Text("播放诊断") },
                         onClick = { hud.diagnosticsVisible = !hud.diagnosticsVisible; close() },
                     )
