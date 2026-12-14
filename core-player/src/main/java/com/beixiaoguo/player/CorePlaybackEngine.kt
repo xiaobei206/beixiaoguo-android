@@ -617,7 +617,9 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
     }
 
     fun clearMediaDiskCache() {
-        mediaDiskCache.clear()
+        scope.launch(Dispatchers.IO) {
+            mediaDiskCache.clear()
+        }
     }
 
     private fun pausePrewarm() {
@@ -783,9 +785,9 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
         activeJob?.cancel()
         runCatching { player.stop() }
         player.release()
-        runCatching { mediaDiskCache.release() }
         scope.cancel()
         coreControlScope.launch {
+            runCatching { mediaDiskCache.release() }
             runCatching { core.cancel() }
             runCatching { proxyMutex.withLock { core.stopMediaProxy() } }
             coreControlScope.cancel()
