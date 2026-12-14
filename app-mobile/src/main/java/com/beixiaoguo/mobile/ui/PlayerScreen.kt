@@ -514,20 +514,39 @@ private fun PlayerVideoStage(
                                 if (duration <= 0L) {
                                     waitUntilPointerUp(down)
                                 } else {
-                                    val startPos = playback.positionMs.coerceIn(0L, duration)
+                                    val startPos = engine.player.currentPosition.coerceIn(0L, duration)
+                                    val wasPlaying = engine.player.playWhenReady && engine.player.isPlaying
                                     var target = startPos
+                                    var lifted = false
+                                    var lastSeekAt = Long.MIN_VALUE
                                     hud.scrubbing = true
                                     hud.scrubPositionMs = startPos
-                                    while (true) {
-                                        val c = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
-                                        if (!c.pressed) break
-                                        c.consume()
-                                        val delta = ((c.position.x - down.position.x) / size.width.toFloat().coerceAtLeast(1f) * duration).toLong()
-                                        target = (startPos + delta).coerceIn(0L, duration)
-                                        hud.scrubPositionMs = target
+                                    hud.seekPreview.begin(startPos, startPos, duration)
+                                    engine.pause()
+                                    try {
+                                        while (true) {
+                                            val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
+                                            if (!change.pressed) {
+                                                lifted = true
+                                                break
+                                            }
+                                            change.consume()
+                                            val delta = ((change.position.x - down.position.x) / size.width.toFloat().coerceAtLeast(1f) * duration).toLong()
+                                            target = (startPos + delta).coerceIn(0L, duration)
+                                            hud.scrubPositionMs = target
+                                            hud.seekPreview.positionMs = target
+                                            if (lastSeekAt == Long.MIN_VALUE || change.uptimeMillis - lastSeekAt >= 140L) {
+                                                engine.seekTo(target)
+                                                lastSeekAt = change.uptimeMillis
+                                                requestSeekPreviewFrame(hud.seekPreview, scope)
+                                            }
+                                        }
+                                    } finally {
+                                        engine.seekTo(if (lifted) target else startPos)
+                                        hud.seekPreview.end()
+                                        hud.scrubbing = false
+                                        if (wasPlaying) engine.player.play()
                                     }
-                                    engine.seekTo(target)
-                                    hud.scrubbing = false
                                 }
                             }
                         }
