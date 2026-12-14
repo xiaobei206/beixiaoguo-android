@@ -49,7 +49,7 @@ enum class PlaybackLabPreset(
     CUSTOM(
         "custom", "自定义",
         "手动调整 RAM、资源预热与闪存缓存参数。",
-        9, 1, 128, false, DiskCacheMode.ON_DEMAND.id, 1024, false, 128
+        9, 1, 3, 128, false, DiskCacheMode.ON_DEMAND.id, 1024, false, 128
     );
 
     companion object {
