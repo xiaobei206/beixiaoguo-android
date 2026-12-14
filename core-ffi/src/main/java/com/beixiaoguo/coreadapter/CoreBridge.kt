@@ -16,6 +16,12 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.Locale
 
+internal data class CompactMediaRequestLogInfo(
+    val host: String,
+    val pathSha256: String,
+    val range: String?
+)
+
 /**
  * Bounded diagnostic formatting. Media bytes and large catalogs are summarized rather than
  * decoded or copied into the persistent TXT journal.
@@ -23,12 +29,12 @@ import java.util.Locale
 object DiagnosticPayloadSummary {
     private const val MAX_JSON_CHARS = 12_000
     private val querySecrets = Regex(
-        """(?i)([?&](?:access_token|refresh_token|token|sign|sig|signature|x-signature|x-oss-signature|x-tos-signature|n80[_-]?tk|klink[_-]?egdi|x-argus|x-ladon|x-gorgon|x-khronos|x-ss-stub|x-bogus|authorization|cookie|password|passwd|secret|api[_-]?key|gear[_-]?des[_-]?key|spade_a|kid|device[_-]?id|install[_-]?id|device[_-]?id[_-]?str|install[_-]?id[_-]?str|iid|session[_-]?id|request[_-]?id|request[_-]?ip|passport|auth)=)[^&#\s,;\x22'<>}\]]+"""
+        """(?i)([?&](?:access_token|refresh_token|token|sign|sig|signature|x-signature|x-oss-signature|x-tos-signature|n80[_-]?tk|klink[_-]?egdi|x-argus|x-ladon|x-gorgon|x-khronos|x-ss-stub|x-bogus|authorization|cookie|password|passwd|secret|api[_-]?key|gear[_-]?des[_-]?key|spade_a|kid|device[_-]?id|install[_-]?id|device[_-]?id[_-]?str|install[_-]?id[_-]?str|iid|session[_-]?id|request[_-]?id|request[_-]?ip|passport|auth)=)(?!\[REDACTED\])[^&#\s,;\x22'<>}\]]+"""
     )
     private val headerSecrets = Regex(
         """(?im)(^|[;\n]\s*)(authorization|proxy-authorization|cookie|set-cookie|x-bxg-capability|x-argus|x-ladon|x-gorgon|x-khronos|x-ss-stub|x-helios|x-medusa|x-request-ip|x-response-cinfo)\s*:\s*([^\r\n;]+)"""
     )
-    private val urls = Regex("""https?://[^\s"'<>]+""")
+    private val urls = Regex("""https?://[^\s;"'<>]+""")
     private val sensitiveKeys = setOf(
         "authorization", "proxyauthorization", "cookie", "setcookie", "token", "accesstoken",
         "refreshtoken", "sign", "sig", "signature", "xsignature", "xosssignature", "xtossignature",
@@ -62,6 +68,32 @@ object DiagnosticPayloadSummary {
                 (if (isSensitiveKey(key)) "[REDACTED]" else value.take(128))
         }.joinToString("&")
         return (base.take(1_024) + "?" + query).take(2_048)
+    }
+
+    internal fun compactMediaRequestInfo(rawUrl: String, headers: JSONArray): CompactMediaRequestLogInfo? {
+        val parsed = runCatching { URL(rawUrl) }.getOrNull() ?: return null
+        var range: String? = null
+        for (index in 0 until headers.length()) {
+            val pair = headers.optJSONArray(index) ?: continue
+            if (pair.length() < 2 || !pair.optString(0).equals("range", ignoreCase = true)) continue
+            range = pair.optString(1).take(128).takeIf { it.isNotBlank() }
+            break
+        }
+        val path = parsed.path.orEmpty()
+        val queryMime = parsed.query.orEmpty().split('&').any { part ->
+            part.substringBefore('=').equals("mime_type", ignoreCase = true) &&
+                part.substringAfter('=', "").contains("video", ignoreCase = true)
+        }
+        val extension = path.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        val mediaPath = path.contains("/video/", ignoreCase = true) ||
+            path.contains("/audio/", ignoreCase = true) ||
+            extension in setOf("mp4", "m4v", "m4s", "m3u8", "mpd", "ts", "aac", "webm")
+        if (range.isNullOrBlank() && !queryMime && !mediaPath) return null
+        return CompactMediaRequestLogInfo(
+            host = parsed.host.lowercase(Locale.ROOT).take(128),
+            pathSha256 = sha256(path.toByteArray(Charsets.UTF_8)).take(16),
+            range = range
+        )
     }
 
     fun sanitizeText(raw: String): String {
@@ -265,14 +297,19 @@ class AndroidHttpHostCallbacks(private val diagnosticSink: ((String) -> Unit)? =
             useCaches = false
         }
         active.add(connection)
+        var mediaRequestInfo: CompactMediaRequestLogInfo? = null
         try {
             val requestHeadersForLog = request.optJSONArray("headers") ?: JSONArray()
+            val mediaInfo = DiagnosticPayloadSummary.compactMediaRequestInfo(rawUrl, requestHeadersForLog)
+            mediaRequestInfo = mediaInfo
             val safeHeaders = JSONArray()
-            for (i in 0 until requestHeadersForLog.length()) {
-                val pair = requestHeadersForLog.optJSONArray(i) ?: continue
-                if (pair.length() < 2) continue
-                val headerName = pair.optString(0)
-                safeHeaders.put(JSONArray().put(headerName).put(redactHeaderValue(headerName, pair.optString(1))))
+            if (mediaInfo == null) {
+                for (i in 0 until requestHeadersForLog.length()) {
+                    val pair = requestHeadersForLog.optJSONArray(i) ?: continue
+                    if (pair.length() < 2) continue
+                    val headerName = pair.optString(0)
+                    safeHeaders.put(JSONArray().put(headerName).put(redactHeaderValue(headerName, pair.optString(1))))
+                }
             }
             val bodyValue = request.opt("body_base64")
             val requestBodyForLog = decodeRequestBody(
@@ -280,12 +317,20 @@ class AndroidHttpHostCallbacks(private val diagnosticSink: ((String) -> Unit)? =
                 encodedBody = bodyValue as? String,
                 bodyIsJsonNull = request.isNull("body_base64")
             )
-            diagnosticSink?.invoke("HTTP_REQUEST method=" + connection.requestMethod +
-                "; url=" + DiagnosticPayloadSummary.safeUrl(rawUrl) + "; timeoutMs=" + timeout + "; maxResponseBytes=" + maxResponse +
-                "; headers=" + safeHeaders + "; bodyBytes=" + requestBodyForLog.size +
-                "; bodySha256=" + sha256(requestBodyForLog) +
-                "; body=" + if (requestBodyForLog.isEmpty()) "<empty>" else
-                    DiagnosticPayloadSummary.summarizeHttpBody(requestBodyForLog, "application/json"))
+            if (mediaInfo != null) {
+                diagnosticSink?.invoke("MEDIA_HTTP_REQUEST method=" + connection.requestMethod +
+                    "; host=" + mediaInfo.host + "; pathSha256=" + mediaInfo.pathSha256 +
+                    "; rangeRequest=" + mediaInfo.range.orEmpty().ifBlank { "none" } +
+                    "; timeoutMs=" + timeout + "; maxResponseBytes=" + maxResponse +
+                    "; headerCount=" + requestHeadersForLog.length() + "; bodyBytes=" + requestBodyForLog.size)
+            } else {
+                diagnosticSink?.invoke("HTTP_REQUEST method=" + connection.requestMethod +
+                    "; url=" + DiagnosticPayloadSummary.safeUrl(rawUrl) + "; timeoutMs=" + timeout + "; maxResponseBytes=" + maxResponse +
+                    "; headers=" + safeHeaders + "; bodyBytes=" + requestBodyForLog.size +
+                    "; bodySha256=" + sha256(requestBodyForLog) +
+                    "; body=" + if (requestBodyForLog.isEmpty()) "<empty>" else
+                        DiagnosticPayloadSummary.summarizeHttpBody(requestBodyForLog, "application/json"))
+            }
             val requestHeaders = request.optJSONArray("headers") ?: JSONArray()
             for (i in 0 until requestHeaders.length()) {
                 val pair = requestHeaders.optJSONArray(i) ?: continue
@@ -314,19 +359,36 @@ class AndroidHttpHostCallbacks(private val diagnosticSink: ((String) -> Unit)? =
                     responseHeaders.put(JSONArray().put(name).put(value))
                 }
             }
-            val safeResponseHeaders = JSONArray()
-            connection.headerFields.forEach { (name, values) ->
-                if (name != null && values != null) values.filterNotNull().forEach { value ->
-                    safeResponseHeaders.put(JSONArray().put(name).put(redactHeaderValue(name, value)))
-                }
-            }
             val contentType = connection.contentType.orEmpty()
-            val responseBodyLog = DiagnosticPayloadSummary.summarizeHttpBody(body, contentType)
-            diagnosticSink?.invoke("HTTP_RESPONSE status=" + status +
-                "; elapsedMs=" + (android.os.SystemClock.elapsedRealtime() - startedAt) +
-                "; url=" + DiagnosticPayloadSummary.safeUrl(rawUrl) + "; contentType=" + contentType +
-                "; bytes=" + body.size + "; bodySha256=" + sha256(body) +
-                "; headers=" + safeResponseHeaders + "; body=" + responseBodyLog)
+            val responseMediaInfo = mediaRequestInfo
+            if (responseMediaInfo != null) {
+                val cacheStatus = listOf("X-Bdcdn-Cache-Status", "X-Response-Cache", "X-Cache")
+                    .mapNotNull { name -> connection.getHeaderField(name)?.takeIf { it.isNotBlank() } }
+                    .firstOrNull().orEmpty()
+                diagnosticSink?.invoke("MEDIA_HTTP_RESPONSE status=" + status +
+                    "; elapsedMs=" + (android.os.SystemClock.elapsedRealtime() - startedAt) +
+                    "; host=" + responseMediaInfo.host + "; pathSha256=" + responseMediaInfo.pathSha256 +
+                    "; rangeRequest=" + responseMediaInfo.range.orEmpty().ifBlank { "none" } +
+                    "; contentType=" + contentType.take(100) +
+                    "; contentLength=" + connection.getHeaderField("Content-Length").orEmpty().take(32) +
+                    "; contentRange=" + connection.getHeaderField("Content-Range").orEmpty().take(128) +
+                    "; acceptRanges=" + connection.getHeaderField("Accept-Ranges").orEmpty().take(32) +
+                    "; cache=" + DiagnosticPayloadSummary.sanitizeText(cacheStatus).take(128) +
+                    "; bytes=" + body.size)
+            } else {
+                val safeResponseHeaders = JSONArray()
+                connection.headerFields.forEach { (name, values) ->
+                    if (name != null && values != null) values.filterNotNull().forEach { value ->
+                        safeResponseHeaders.put(JSONArray().put(name).put(redactHeaderValue(name, value)))
+                    }
+                }
+                val responseBodyLog = DiagnosticPayloadSummary.summarizeHttpBody(body, contentType)
+                diagnosticSink?.invoke("HTTP_RESPONSE status=" + status +
+                    "; elapsedMs=" + (android.os.SystemClock.elapsedRealtime() - startedAt) +
+                    "; url=" + DiagnosticPayloadSummary.safeUrl(rawUrl) + "; contentType=" + contentType +
+                    "; bytes=" + body.size + "; bodySha256=" + sha256(body) +
+                    "; headers=" + safeResponseHeaders + "; body=" + responseBodyLog)
+            }
             return JSONObject()
                 .put("status", status)
                 // Redirects are disabled; Core independently rejects a changed final URL.
@@ -335,10 +397,21 @@ class AndroidHttpHostCallbacks(private val diagnosticSink: ((String) -> Unit)? =
                 .put("body_base64", Base64.encodeToString(body, Base64.NO_WRAP))
                 .toString()
         } catch (error: Throwable) {
-            diagnosticSink?.invoke("HTTP_EXCEPTION url=" + DiagnosticPayloadSummary.safeUrl(rawUrl) +
-                "; elapsedMs=" + (android.os.SystemClock.elapsedRealtime() - startedAt) +
-                "; type=" + error.javaClass.name + "; message=" + error.message +
-                "\n" + android.util.Log.getStackTraceString(error))
+            val elapsedMs = android.os.SystemClock.elapsedRealtime() - startedAt
+            val mediaInfo = mediaRequestInfo
+            if (mediaInfo != null) {
+                diagnosticSink?.invoke("MEDIA_HTTP_EXCEPTION method=" + connection.requestMethod +
+                    "; host=" + mediaInfo.host + "; pathSha256=" + mediaInfo.pathSha256 +
+                    "; rangeRequest=" + mediaInfo.range.orEmpty().ifBlank { "none" } +
+                    "; elapsedMs=" + elapsedMs + "; type=" + error.javaClass.name +
+                    "; message=" + DiagnosticPayloadSummary.sanitizeText(error.message.orEmpty()).take(512) +
+                    "\\n" + DiagnosticPayloadSummary.boundText(DiagnosticPayloadSummary.sanitizeText(android.util.Log.getStackTraceString(error)), 3_000))
+            } else {
+                diagnosticSink?.invoke("HTTP_EXCEPTION url=" + DiagnosticPayloadSummary.safeUrl(rawUrl) +
+                    "; elapsedMs=" + elapsedMs +
+                    "; type=" + error.javaClass.name + "; message=" + error.message +
+                    "\\n" + android.util.Log.getStackTraceString(error))
+            }
             throw error
         } finally {
             active.remove(connection)
@@ -413,6 +486,22 @@ object CoreClientProvider {
             .put("channel", "beixiaoguo-android")
         // The second argument is initial profile JSON (not a filesystem path); blank selects Core defaults.
         return BeixiaoguoClient.newClient(device.toString(), "", AndroidHttpHostCallbacks { message -> diagnosticSink?.invoke(message) })
+    }
+
+    /**
+     * Rotate the anonymous device profile in-place while keeping the process-wide
+     * Rust client handle valid for repositories and the playback engine.
+     */
+    fun resetAnonymousDevice(context: Context): Result<Unit> = runCatching {
+        val client = get(context.applicationContext)
+        diagnosticSink?.invoke("ANONYMOUS_DEVICE_RESET_BEGIN")
+        client.replaceDeviceProfile()
+        client.ensureActiveDevice()
+        diagnosticSink?.invoke("ANONYMOUS_DEVICE_RESET_DONE")
+        Unit
+    }.onFailure { error ->
+        diagnosticSink?.invoke("ANONYMOUS_DEVICE_RESET_FAILED type=" + error.javaClass.simpleName +
+            "; message=" + (error.message ?: ""))
     }
 
     fun closeForTests() {

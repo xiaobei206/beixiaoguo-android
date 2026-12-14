@@ -3,8 +3,8 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CORE_REPO="https://github.com/xiaobei206/beixiaoguo-core-rust.git"
-CORE_REF="main"
-CORE_SHA="2216bd5608a73a3053ba78b948cbf7fa9a32bc8a"
+CORE_REF="fix/spade-openhongguo-parity-diagnostics-20261213"
+CORE_SHA="94346ae598d6dd9cae32d4a6b4c53cff14a5660c"
 NDK_VERSION="27.2.12479018"
 AAR_NAME="beixiaoguo-core-android.aar"
 
@@ -22,8 +22,8 @@ if [[ ! -d "$SDK_ROOT/ndk/$NDK_VERSION" ]]; then
 fi
 
 BUILD_ROOT="$ROOT/.build"
-CORE_SOURCE_DIR="$BUILD_ROOT/core-main-source"
-CORE_PACKAGE_DIR="$BUILD_ROOT/core-main-sdk-package"
+CORE_SOURCE_DIR="$BUILD_ROOT/core-spade-source"
+CORE_PACKAGE_DIR="$BUILD_ROOT/core-spade-sdk-package"
 AAR_DEST="$ROOT/core-ffi/libs/$AAR_NAME"
 NOTICE_DEST="$BUILD_ROOT/core-notices/THIRD_PARTY_LICENSES_AND_NOTICES.md"
 PROVENANCE="$BUILD_ROOT/core-build-provenance.txt"
@@ -46,7 +46,7 @@ export ANDROID_HOME="$SDK_ROOT"
 export ANDROID_SDK_ROOT="$SDK_ROOT"
 export ANDROID_NDK_VERSION="$NDK_VERSION"
 
-echo "Building the Android AAR from Core main source $CORE_SHA..."
+echo "Building the Android AAR for Debug Build 16 from Core PR #20 candidate source $CORE_SHA..."
 bash "$CORE_SOURCE_DIR/bindings/android/build-aar.sh"
 
 AAR_SOURCE="$CORE_SOURCE_DIR/bindings/android/beixiaoguo-core/build/outputs/aar/beixiaoguo-core-release.aar"
@@ -98,6 +98,8 @@ AAR_SHA256="$(sha256sum "$AAR_DEST" | awk '{print $1}')"
   echo "purpose=ANDROID_DEBUG_TEST_BUILD_ONLY"
   echo "core_repository=$CORE_REPO"
   echo "core_source_ref=$CORE_REF"
+  echo "android_debug_test_build=16"
+  echo "core_debug_validation_pr=20"
   echo "core_source_sha=$CORE_SHA"
   echo "core_android_aar_sha256=$AAR_SHA256"
   echo "core_third_party_notice_sha256=$NOTICE_SHA256"
@@ -127,7 +129,7 @@ for APP in app-mobile app-tv; do
   cp "$PROVENANCE" "$ROOT/$APP/src/main/assets/CORE_BUILD_PROVENANCE.txt"
 done
 
-echo "Core main AAR built and verified."
+echo "Core PR #20 candidate AAR built and verified."
 echo "Core source SHA: $CORE_SHA"
 echo "AAR SHA-256: $AAR_SHA256"
 echo "NOTICE SHA-256: $NOTICE_SHA256"

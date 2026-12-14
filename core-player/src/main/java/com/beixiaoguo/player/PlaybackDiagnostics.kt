@@ -30,10 +30,8 @@ import com.beixiaoguo.coreadapter.DiagnosticPayloadSummary
 /**
  * Verbose local-only diagnostic journal.
  *
- * Each event is appended and closed on a serial IO executor. Large events are never
- * substring-truncated: a record may occupy its own segment when it exceeds the
- * normal segment size. Export streams segment files directly to avoid building a
- * potentially very large String in memory.
+ * Each event is sanitized and bounded before persistence. Export streams segment
+ * files directly to avoid building a potentially very large String in memory.
  */
 object PlaybackDiagnostics {
     private const val SEGMENT_LIMIT_BYTES = 2L * 1024L * 1024L
@@ -148,7 +146,7 @@ object PlaybackDiagnostics {
             """(?im)(^|[;\n]\s*)(authorization|proxy-authorization|cookie|set-cookie|x-bxg-capability|x-argus|x-ladon|x-gorgon|x-khronos|x-ss-stub|x-helios|x-medusa|x-request-ip|x-response-cinfo)\s*:\s*([^\r\n;]+)"""
         )
         val querySecret = Regex(
-            """(?i)([?&](?:access_token|refresh_token|token|password|passwd|secret|api[_-]?key|sign|sig|signature|x-signature|x-oss-signature|x-tos-signature|n80[_-]?tk|klink[_-]?egdi|x-argus|x-ladon|x-gorgon|x-khronos|x-ss-stub|x-bogus|gear[_-]?des[_-]?key|spade_a|kid|authorization|cookie|session[_-]?id|device[_-]?id|install[_-]?id|device[_-]?id[_-]?str|install[_-]?id[_-]?str|request[_-]?id|request[_-]?ip|passport|auth)=)[^&#\s,;\x22'<>}\]]+"""
+            """(?i)([?&](?:access_token|refresh_token|token|password|passwd|secret|api[_-]?key|sign|sig|signature|x-signature|x-oss-signature|x-tos-signature|n80[_-]?tk|klink[_-]?egdi|x-argus|x-ladon|x-gorgon|x-khronos|x-ss-stub|x-bogus|gear[_-]?des[_-]?key|spade_a|kid|authorization|cookie|session[_-]?id|device[_-]?id|install[_-]?id|device[_-]?id[_-]?str|install[_-]?id[_-]?str|request[_-]?id|request[_-]?ip|passport|auth)=)(?!\[REDACTED\])[^&#\s,;\x22'<>}\]]+"""
         )
         return querySecret.replace(
             headerSecret.replace(
@@ -162,6 +160,12 @@ object PlaybackDiagnostics {
             match.groupValues[1] + "[REDACTED]"
         }
     }
+
+    internal fun sanitizePlaybackSnapshot(snapshot: String): String =
+        DiagnosticPayloadSummary.boundText(
+            DiagnosticPayloadSummary.sanitizeText(sanitizeDiagnosticMessage(snapshot)),
+            8 * 1024
+        )
 
     /** Emits bounded, redacted JSON summaries; never writes raw large payloads. */
     fun formatJsonForLog(raw: String): String = DiagnosticPayloadSummary.summarizeJson(raw)
@@ -355,7 +359,7 @@ object PlaybackDiagnostics {
             appendLine("RetainedSegments=" + files.size)
             files.forEach { appendLine("Segment=" + it.name + "; bytes=" + it.length()) }
             appendLine("PlaybackSnapshot_BEGIN")
-            appendLine(DiagnosticPayloadSummary.boundText(playbackSnapshot, 8 * 1024))
+            appendLine(sanitizePlaybackSnapshot(playbackSnapshot))
             appendLine("PlaybackSnapshot_END")
             appendLine()
             appendLine("PRIVACY / HANDLING")

@@ -20,7 +20,7 @@
 - 最低 Android API 24，打包 ABI 仅 arm64-v8a 和 x86_64。
 - 不同时嵌入 Go Core。Core 通过 AAR 提供 Rust runtime。
 - lvguo-core 标注 GPL-3.0；本仓库只参考公开的高层架构思路，不复制其 Java/Kotlin 源文件。
-- DEBUG 诊断按项目主人的要求不做脱敏：原样保留 URL、query、Core JSON 与异常消息。
+- DEBUG TXT 对签名参数、身份标识、Cookie、token 和密钥必须脱敏。媒体 Range/206 日志保留 Host、路径哈希、Range、状态、字节数、Content-Range、缓存状态和时延；大详情 JSON 只记录字节数与 SHA-256，禁止输出原始详情 JSON。
 - 不将标题软去重用作收藏、历史或剧集进度主键。
 - Core v1.0.0 代理只支持其文档声明的部分 ISO CENC `cenc` 布局，不能宣称支持所有 DRM/加密视频。
 - 外部明文 HTTP 视频 URL 默认拒绝；仅允许 HTTPS 媒体与本机 loopback 代理，不要为了兼容 CDN 全局开启 cleartext。
@@ -103,3 +103,33 @@
 导出失败 `Player is accessed on the wrong thread` 的根因是 UI 导出回调先切到 `Dispatchers.IO`，然后才求值 `engine.diagnosticsSnapshot()`；该函数访问 Media3 Player 与 TrackGroup，必须运行在应用主线程。
 
 现在先用 `Dispatchers.Main.immediate` 捕获快照字符串，再调用负责 IO 文件写入的 `PlaybackDiagnostics.exportToDownloads`。`CorePlaybackEngine.diagnosticsSnapshot()` 有 `@MainThread` 标注，新增 dispatcher 边界单元测试。Mobile/TV 测试包版本升级到 0.1.3 / versionCode 4。真机导出仍需用本次 APK 实测。
+
+
+## 2026-12-13 Build 9 — superseded candidate (do not use for P0 validation)
+
+- Android test branch: `fix/spade-openhongguo-build9-20261213`; app version `0.1.8`, versionCode `9` for both mobile and TV.
+- Superseded: an APK was built from the pre-final Clippy-clean Core pin `23acc11c34fe3859392fe355bb26d2f761dc6240`; do not use that artifact for P0 playback validation.
+- Core validation PR: [#20](https://github.com/xiaobei206/beixiaoguo-core-rust/pull/20), exact source SHA `23acc11c34fe3859392fe355bb26d2f761dc6240`, source branch `fix/spade-openhongguo-parity-diagnostics-20261213`. The Android CI fetches this immutable SHA and embeds it in `CORE_BUILD_PROVENANCE.txt`.
+- The Core patch adds the live Spade regression vector from `xiaobei206/openhongguo/internal/drm/spade_test.go`, aligns Base64 behavior with that SDK, and logs only failure-stage codes and encoded/derived character counts. It never logs wrapped Spade material or derived key contents.
+- Build 9 also makes diagnostic redaction idempotent: placeholders no longer acquire extra closing brackets, and URL sanitization preserves semicolon-separated fields such as `timeoutMs=15000`.
+- Build 8's fail-closed behavior remains in place. Build 9 is not considered playback-fixed until an authorized stream yields `cenc_proxy_decryption_armed=true`, `cenc_registered_url_count > 0`, and the player renders its first frame.
+- Official Android Release remains pinned to Core `v1.0.0`; this is a debug-only test APK. Do not infer real-device success from CI.
+
+
+## 2026-12-13 Build 10 — Openhongguo Spade arithmetic fix + diagnostics (current candidate)
+
+- Android app version: `0.1.9`, versionCode `10` for both mobile and TV. The Android branch keeps its historical name `fix/spade-openhongguo-build9-20261213`; the uploaded artifact is Build 10.
+- Exact Core source pin: [Core PR #20](https://github.com/xiaobei206/beixiaoguo-core-rust/pull/20), SHA `94346ae598d6dd9cae32d4a6b4c53cff14a5660c`, branch `fix/spade-openhongguo-parity-diagnostics-20261213`. Android CI fetches this immutable SHA and embeds it in `CORE_BUILD_PROVENANCE.txt`.
+- Confirmed P0 fix: Rust now calculates Spade output length using `raw.len() + 0x2f - marker` with checked addition/subtraction, matching the expression in our maintained `xiaobei206/openhongguo/internal/drm/spade.go`. The prior Rust order tried `raw.len() - marker` first and underflowed for the live vector (`37 - 50 + 47 = 34`).
+- Live regression vector matches the openhongguo expectation: derived hex `1be760855c48a8c86000eeb8c5bb1010`, version `1`, AES-128 length 16 bytes. Core Rust Fast CI and Rust 1.85 MSRV build/tests passed for this exact source. The mobile-bindings build and release-package verifiers are still tracked separately.
+- Safe diagnostics distinguish Spade decoding/marker/output failures from final AES-128 length mismatch; only failure-stage labels and encoded/derived character counts are logged. Wrapped key material and derived key contents are never logged.
+- Build 10 includes the repeat-redaction fix and semicolon-preserving URL sanitization tests. Official Android Release remains pinned to Core `v1.0.0`; this is a debug-only test package.
+- Device acceptance remains pending: require `cenc_proxy_decryption_armed=true`, `cenc_registered_url_count > 0`, proxy Range activity, and a rendered first frame. CI success alone does not prove a live stream plays.
+
+
+## 2026-12-13 Build 11 — compact DEBUG TXT (candidate)
+
+- App mobile/TV version `0.1.10 / versionCode 11`; debug CI artifact name `beixiaoguo-android-build11-debug-test-build`.
+- Keeps the same pinned Rust Core candidate SHA `94346ae598d6dd9cae32d4a6b4c53cff14a5660c`; official Release remains pinned to Core v1.0.0.
+- Media HTTP diagnostics now avoid repeating signed URLs and full CDN response header arrays for each Range request, while recording Range/status/content-length/content-range/elapsed/cache/received-byte evidence. PlaybackSnapshot Variant URLs are sanitized, and play-start logs store detail JSON size+digest only.
+- Exact-source CI passed on SHA `e5aaafdd5f5184fa246c29587443f192cd85a58f`: [Android CI run #49101510252](https://github.com/xiaobei206/beixiaoguo-android/actions/runs/49101510252). The Core AAR build, unit tests, mobile/TV APK builds and artifact upload all succeeded. Artifact #16671440595 SHA-256 is `1b0cc2b80a23f84646b9dd83a5ff8a5d4f11b7ae68c2ec8d97602d7f3cbe50e0`. Live playback and a new TXT size comparison remain pending.

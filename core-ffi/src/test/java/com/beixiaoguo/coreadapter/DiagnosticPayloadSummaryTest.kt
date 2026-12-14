@@ -26,6 +26,19 @@ class DiagnosticPayloadSummaryTest {
     }
 
     @Test
+    fun repeatedSanitizationPreservesPlaceholderAndSemicolonBoundary() {
+        val raw = "url=https://api.example.invalid/video?x-signature=sig-secret&klink_egdi=egdi-secret; timeoutMs=15000; contentType=application/json"
+        val once = DiagnosticPayloadSummary.sanitizeText(raw)
+        val twice = DiagnosticPayloadSummary.sanitizeText(once)
+
+        assertTrue(twice.contains("x-signature=[REDACTED]"))
+        assertTrue(twice.contains("klink_egdi=[REDACTED]; timeoutMs=15000; contentType=application/json"))
+        assertFalse(twice.contains("[REDACTED]]]"))
+        assertFalse(twice.contains("sig-secret"))
+        assertFalse(twice.contains("egdi-secret"))
+    }
+
+    @Test
     fun sensitiveSdkHeadersAndEgressIpAreRecognized() {
         for (name in listOf("x-helios", "x-medusa", "x-request-ip", "X-Response-Cinfo")) {
             assertTrue("expected sensitive header: $name", DiagnosticPayloadSummary.isSensitiveKey(name))

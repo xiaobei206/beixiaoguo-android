@@ -9,6 +9,7 @@ import android.text.TextPaint
 import android.util.AttributeSet
 import android.view.View
 import com.beixiaoguo.domain.DanmakuComment
+import kotlin.math.abs
 import kotlin.math.max
 
 /**
@@ -32,7 +33,7 @@ class DanmakuOverlayView @JvmOverloads constructor(
 
     private val density = resources.displayMetrics.density
     private val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-        textSize = (if (resources.configuration.smallestScreenWidthDp >= 600) 27f else 20f) * density
+        textSize = (if (resources.configuration.smallestScreenWidthDp >= 600) 32f else 25f) * density
         color = Color.WHITE
         style = Paint.Style.FILL
         isSubpixelText = true
@@ -41,7 +42,7 @@ class DanmakuOverlayView @JvmOverloads constructor(
         textSize = textPaint.textSize
         color = Color.BLACK
         style = Paint.Style.STROKE
-        strokeWidth = 3.2f * density
+        strokeWidth = 4.2f * density
         strokeJoin = Paint.Join.ROUND
         isSubpixelText = true
     }
@@ -58,8 +59,12 @@ class DanmakuOverlayView @JvmOverloads constructor(
     private var overlayEnabled = true
     private var laneHeightPx = 0f
     private var topMarginPx = 0f
+    private var frameScheduled = false
 
-    private val frameTicker = Runnable { invalidate() }
+    private val frameTicker = Runnable {
+        frameScheduled = false
+        invalidate()
+    }
 
     init {
         setWillNotDraw(false)
@@ -76,19 +81,54 @@ class DanmakuOverlayView @JvmOverloads constructor(
     }
 
     fun updatePlayback(positionMs: Long, isPlaying: Boolean, enabled: Boolean, speed: Float = 1.0f) {
-        playheadBaseMs = positionMs.coerceAtLeast(0L)
-        playheadUpdatedAtMs = SystemClock.elapsedRealtime()
-        playbackSpeed = speed.coerceIn(0.5f, 5.0f)
+        val now = SystemClock.elapsedRealtime()
+        val target = positionMs.coerceAtLeast(0L)
+        val nextSpeed = speed.coerceIn(0.5f, 5.0f)
+        val predicted = if (playing) {
+            playheadBaseMs + ((now - playheadUpdatedAtMs).coerceAtLeast(0L) * playbackSpeed).toLong()
+        } else {
+            playheadBaseMs
+        }
+        val drift = target - predicted
+        val modeChanged = playing != isPlaying
+        val speedChanged = abs(nextSpeed - playbackSpeed) > 0.001f
+        val visibilityChanged = overlayEnabled != enabled
+        val hardResync = !playing || modeChanged || speedChanged || visibilityChanged || abs(drift) > 1_200L
+
+        when {
+            hardResync -> {
+                playheadBaseMs = target
+                playheadUpdatedAtMs = now
+            }
+            abs(drift) > 80L -> {
+                // Apply only a small correction to the prediction. Replacing the clock anchor
+                // with every sampled player position makes scrolling text visibly jump.
+                playheadBaseMs = predicted + (drift * 0.14f).toLong()
+                playheadUpdatedAtMs = now
+            }
+        }
+
+        playbackSpeed = nextSpeed
         playing = isPlaying
         overlayEnabled = enabled
-        removeCallbacks(frameTicker)
-        if (playing && overlayEnabled && positioned.isNotEmpty()) postDelayed(frameTicker, FRAME_MS)
+        if (playing && overlayEnabled && positioned.isNotEmpty()) {
+            scheduleNextFrame()
+        } else {
+            removeCallbacks(frameTicker)
+            frameScheduled = false
+        }
         invalidate()
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        if (playing && overlayEnabled && positioned.isNotEmpty()) scheduleNextFrame()
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         rebuildLanes()
+        if (playing && overlayEnabled && positioned.isNotEmpty()) scheduleNextFrame()
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -114,15 +154,19 @@ class DanmakuOverlayView @JvmOverloads constructor(
             canvas.drawText(item.comment.text, x, y, outlinePaint)
             canvas.drawText(item.comment.text, x, y, textPaint)
         }
-        if (playing && overlayEnabled) {
-            removeCallbacks(frameTicker)
-            postDelayed(frameTicker, FRAME_MS)
-        }
+        if (playing && overlayEnabled) scheduleNextFrame()
     }
 
     override fun onDetachedFromWindow() {
         removeCallbacks(frameTicker)
+        frameScheduled = false
         super.onDetachedFromWindow()
+    }
+
+    private fun scheduleNextFrame() {
+        if (frameScheduled || !isAttachedToWindow) return
+        frameScheduled = true
+        postOnAnimation(frameTicker)
     }
 
     private fun firstIndexAtOrAfter(targetOffsetMs: Long): Int {
@@ -169,7 +213,6 @@ class DanmakuOverlayView @JvmOverloads constructor(
     }
 
     private companion object {
-        const val FRAME_MS = 33L
         const val MAX_COMMENTS = 2_000
         const val MAX_DURATION_MS = 18_000L
     }

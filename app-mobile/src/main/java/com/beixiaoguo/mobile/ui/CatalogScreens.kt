@@ -1,0 +1,806 @@
+@file:OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
+
+package com.beixiaoguo.mobile.ui
+
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.outlined.RemoveCircleOutline
+import androidx.compose.material.icons.outlined.StarOutline
+import androidx.compose.material.icons.outlined.Theaters
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.beixiaoguo.domain.CoreCatalogRepository
+import com.beixiaoguo.domain.HotBoard
+import com.beixiaoguo.domain.LocalLibraryStore
+import com.beixiaoguo.domain.RankContentTab
+import com.beixiaoguo.domain.RankedWork
+import com.beixiaoguo.domain.ReleaseEntry
+import com.beixiaoguo.domain.WorkCard
+import com.beixiaoguo.mobile.capturePlaybackSnapshotThenExport
+import com.beixiaoguo.player.CorePlaybackEngine
+import com.beixiaoguo.player.DecoderCapabilities
+import com.beixiaoguo.player.PlaybackDiagnostics
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+@Composable
+fun RankScreen(
+    repository: CoreCatalogRepository,
+    library: LocalLibraryStore,
+    libraryRevision: Int,
+    onOpenSeries: (WorkCard) -> Unit,
+    onToggleFavorite: (WorkCard) -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    val favoriteKeys = remember(libraryRevision) { library.favorites().map { it.hardKey }.toSet() }
+    var contentTabs by remember { mutableStateOf<List<RankContentTab>>(emptyList()) }
+    var selectedContentId by rememberSaveable { mutableStateOf("") }
+    var selectedGroupId by rememberSaveable { mutableStateOf("") }
+    var rankReloadKey by remember { mutableIntStateOf(0) }
+    var rows by remember { mutableStateOf<List<RankedWork>>(emptyList()) }
+    var nextOffset by remember { mutableIntStateOf(0) }
+    var hasMore by remember { mutableStateOf(false) }
+    var loading by remember { mutableStateOf(false) }
+    var loadingMore by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf("") }
+
+    fun loadTabs() {
+        scope.launch {
+            loading = true
+            error = ""
+            runCatching { repository.rankContentTabs() }
+                .onSuccess { tabs ->
+                    contentTabs = tabs
+                    val pickedContent = tabs.firstOrNull { it.id == selectedContentId }
+                        ?: tabs.firstOrNull { it.selected }
+                        ?: tabs.firstOrNull()
+                    if (pickedContent != null) {
+                        selectedContentId = pickedContent.id
+                        val pickedBoard = pickedContent.boards.firstOrNull { it.groupId == selectedGroupId }
+                            ?: pickedContent.boards.firstOrNull { it.selected }
+                            ?: pickedContent.boards.firstOrNull()
+                        selectedGroupId = pickedBoard?.groupId.orEmpty()
+                    }
+                }
+                .onFailure { error = it.message ?: "榜单加载失败" }
+            loading = false
+        }
+    }
+
+    LaunchedEffect(Unit) { if (contentTabs.isEmpty()) loadTabs() }
+
+    LaunchedEffect(selectedGroupId, rankReloadKey) {
+        if (selectedGroupId.isBlank()) return@LaunchedEffect
+        loading = true
+        error = ""
+        rows = emptyList()
+        nextOffset = 0
+        hasMore = false
+        runCatching { repository.rankRows(selectedGroupId, 0) }
+            .onSuccess { page ->
+                rows = page.items
+                nextOffset = page.nextOffset
+                hasMore = page.hasMore
+            }
+            .onFailure { error = it.message ?: "榜单内容加载失败" }
+        loading = false
+    }
+
+    val gridState = rememberLazyGridState()
+    LaunchedEffect(gridState, selectedGroupId, hasMore, nextOffset) {
+        snapshotFlow {
+            val info = gridState.layoutInfo
+            (info.visibleItemsInfo.lastOrNull()?.index ?: -1) to info.totalItemsCount
+        }.collect { (last, total) ->
+            if (!loading && !loadingMore && hasMore && rows.isNotEmpty() && last >= total - 8) {
+                loadingMore = true
+                runCatching { repository.rankRows(selectedGroupId, nextOffset) }
+                    .onSuccess { page ->
+                        rows = (rows + page.items).distinctBy { it.card.hardKey }
+                        nextOffset = page.nextOffset
+                        hasMore = page.hasMore
+                    }
+                    .onFailure { hasMore = false }
+                loadingMore = false
+            }
+        }
+    }
+
+    val activeContent = contentTabs.firstOrNull { it.id == selectedContentId } ?: contentTabs.firstOrNull()
+    val boards = activeContent?.boards.orEmpty()
+
+    PageScaffold("排行榜") {
+        PosterGrid(gridState) {
+            if (contentTabs.isNotEmpty()) {
+                fullLine("rank-controls") {
+                    Column(Modifier.padding(bottom = 4.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        if (contentTabs.size > 1) {
+                            SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                                contentTabs.forEachIndexed { idx, tab ->
+                                    SegmentedButton(
+                                        selected = tab.id == activeContent?.id,
+                                        onClick = {
+                                            selectedContentId = tab.id
+                                            selectedGroupId = tab.boards.firstOrNull { it.selected }?.groupId
+                                                ?: tab.boards.firstOrNull()?.groupId.orEmpty()
+                                        },
+                                        shape = SegmentedButtonDefaults.itemShape(idx, contentTabs.size),
+                                        icon = {},
+                                    ) { Text(tab.name, maxLines = 1) }
+                                }
+                            }
+                        }
+                        if (boards.isNotEmpty()) {
+                            FilterChipRow(
+                                selectedIndex = boards.indexOfFirst { it.groupId == selectedGroupId }.coerceAtLeast(0),
+                                horizontalPadding = 0.dp,
+                            ) {
+                                items(boards, key = { it.groupId }) { b ->
+                                    FilterChipPill(b.name, selected = b.groupId == selectedGroupId) {
+                                        selectedGroupId = b.groupId
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            when {
+                loading && rows.isEmpty() -> fullLine("loading") {
+                    Box(Modifier.fillMaxWidth().height(320.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+                }
+                error.isNotBlank() && rows.isEmpty() -> fullLine("err") {
+                    ErrorView(error) { if (contentTabs.isEmpty()) loadTabs() else rankReloadKey++ }
+                }
+                rows.isEmpty() -> fullLine("empty") { EmptyView(Icons.Outlined.Theaters, "这个榜单暂时是空的") }
+                else -> {
+                    items(rows, key = { it.card.hardKey }) { item ->
+                        DramaGridCard(
+                            card = item.card,
+                            subtitle = item.score.ifBlank { if (item.card.episodeCount > 0) "${item.card.episodeCount} 集" else "" },
+                            rank = item.rank,
+                            isFavorite = item.card.hardKey in favoriteKeys,
+                            onClick = { onOpenSeries(item.card) },
+                            onToggleFavorite = { onToggleFavorite(item.card) },
+                        )
+                    }
+                    if (loadingMore) {
+                        fullLine("more") {
+                            Box(Modifier.fillMaxWidth().padding(vertical = 18.dp), contentAlignment = Alignment.Center) {
+                                CircularProgressIndicator(Modifier.size(26.dp))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun NewReleasesScreen(
+    repository: CoreCatalogRepository,
+    library: LocalLibraryStore,
+    libraryRevision: Int,
+    onOpenSeries: (WorkCard) -> Unit,
+    onToggleFavorite: (WorkCard) -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    val favoriteKeys = remember(libraryRevision) { library.favorites().map { it.hardKey }.toSet() }
+    var entries by remember { mutableStateOf<List<ReleaseEntry>>(emptyList()) }
+    var dates by remember { mutableStateOf<List<String>>(emptyList()) }
+    var selectedDate by rememberSaveable { mutableStateOf("") }
+    var cursor by remember { mutableStateOf("") }
+    var hasMore by remember { mutableStateOf(false) }
+    var loading by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf("") }
+
+    fun load(date: String, reset: Boolean) {
+        if (loading) return
+        scope.launch {
+            loading = true
+            error = ""
+            runCatching { repository.newReleasePage(date, if (reset) "" else cursor) }
+                .onSuccess { page ->
+                    entries = if (reset) page.items else (entries + page.items).distinctBy { it.card.hardKey }
+                    if (dates.isEmpty() && page.dates.isNotEmpty()) dates = page.dates
+                    if (selectedDate.isBlank()) selectedDate = page.date
+                    cursor = page.cursor
+                    hasMore = page.hasMore && page.cursor.isNotBlank()
+                }
+                .onFailure { error = it.message ?: "新剧日历加载失败" }
+            loading = false
+        }
+    }
+
+    LaunchedEffect(Unit) { if (entries.isEmpty()) load(selectedDate, true) }
+
+    val gridState = rememberLazyGridState()
+    LaunchedEffect(gridState, hasMore, selectedDate, cursor) {
+        snapshotFlow {
+            val info = gridState.layoutInfo
+            (info.visibleItemsInfo.lastOrNull()?.index ?: -1) to info.totalItemsCount
+        }.collect { (last, total) ->
+            if (!loading && hasMore && entries.isNotEmpty() && last >= total - 8) {
+                load(selectedDate, false)
+            }
+        }
+    }
+
+    PageScaffold("新剧上线") {
+        PosterGrid(gridState) {
+            if (dates.isNotEmpty()) {
+                fullLine("dates") {
+                    FilterChipRow(
+                        selectedIndex = dates.indexOf(selectedDate).coerceAtLeast(0),
+                        horizontalPadding = 0.dp,
+                        modifier = Modifier.padding(bottom = 4.dp),
+                    ) {
+                        items(dates.take(15), key = { it }) { d ->
+                            FilterChipPill(formatReleaseDayLabel(d), selected = d == selectedDate) {
+                                selectedDate = d
+                                cursor = ""
+                                entries = emptyList()
+                                load(d, true)
+                            }
+                        }
+                    }
+                }
+            }
+            when {
+                loading && entries.isEmpty() -> fullLine("loading") {
+                    Box(Modifier.fillMaxWidth().height(320.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+                }
+                error.isNotBlank() && entries.isEmpty() -> fullLine("err") {
+                    ErrorView(error) { load(selectedDate, true) }
+                }
+                entries.isEmpty() -> fullLine("empty") { EmptyView(Icons.Outlined.Theaters, "这一天没有新剧") }
+                else -> {
+                    items(entries, key = { it.card.hardKey }) { entry ->
+                        val sub = when {
+                            !entry.online && entry.note.isNotBlank() -> entry.note
+                            !entry.online && entry.publishAt.isNotBlank() -> entry.publishAt
+                            entry.heat.isNotBlank() -> entry.heat
+                            entry.card.episodeCount > 0 -> "${entry.card.episodeCount} 集"
+                            else -> if (entry.online) "已上线" else "待上线"
+                        }
+                        DramaGridCard(
+                            card = entry.card,
+                            subtitle = sub,
+                            isFavorite = entry.card.hardKey in favoriteKeys,
+                            onClick = { onOpenSeries(entry.card) },
+                            onToggleFavorite = { onToggleFavorite(entry.card) },
+                        )
+                    }
+                    if (loading && entries.isNotEmpty()) {
+                        fullLine("more") {
+                            Box(Modifier.fillMaxWidth().padding(vertical = 18.dp), contentAlignment = Alignment.Center) {
+                                CircularProgressIndicator(Modifier.size(26.dp))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun SearchScreen(
+    router: AppRouter,
+    repository: CoreCatalogRepository,
+    library: LocalLibraryStore,
+    libraryRevision: Int,
+    onOpenSeries: (WorkCard) -> Unit,
+    onToggleFavorite: (WorkCard) -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    val focusManager = LocalFocusManager.current
+    val favoriteKeys = remember(libraryRevision) { library.favorites().map { it.hardKey }.toSet() }
+    var focused by remember { mutableStateOf(false) }
+    var suggestions by remember { mutableStateOf<List<String>>(emptyList()) }
+    var hotBoards by remember { mutableStateOf<List<HotBoard>>(emptyList()) }
+    var hotKeywords by remember { mutableStateOf<List<String>>(emptyList()) }
+    var hotLoading by remember { mutableStateOf(false) }
+    var results by remember { mutableStateOf<List<WorkCard>>(emptyList()) }
+    var searchCursor by remember { mutableStateOf("") }
+    var searchHasMore by remember { mutableStateOf(false) }
+    var searching by remember { mutableStateOf(false) }
+    var searchError by remember { mutableStateOf("") }
+
+    fun executeSearch(term: String, reset: Boolean = true) {
+        val q = term.trim()
+        if (q.isEmpty() || searching) return
+        if (reset) {
+            router.submitSearch(q)
+            suggestions = emptyList()
+            focusManager.clearFocus()
+            results = emptyList()
+            searchCursor = ""
+            searchHasMore = false
+        }
+        searching = true
+        scope.launch {
+            searchError = ""
+            runCatching { repository.searchPage(q, if (reset) "" else searchCursor, 20) }
+                .onSuccess { page ->
+                    results = if (reset) page.items else (results + page.items).distinctBy { it.hardKey }
+                    searchCursor = page.cursor
+                    searchHasMore = page.hasMore
+                }
+                .onFailure { searchError = it.message ?: "搜索请求失败" }
+            searching = false
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        hotLoading = true
+        hotBoards = runCatching { repository.hotSearchBoards() }.getOrDefault(emptyList())
+        if (hotBoards.isEmpty()) {
+            hotKeywords = runCatching { repository.hotSearch() }.getOrDefault(emptyList())
+        }
+        hotLoading = false
+        if (router.searchQuery.isNotBlank() && results.isEmpty()) {
+            executeSearch(router.searchQuery, reset = true)
+        }
+    }
+
+    LaunchedEffect(router.searchText) {
+        val text = router.searchText
+        if (text.isEmpty()) {
+            router.searchQuery = ""
+            results = emptyList()
+            searchError = ""
+            suggestions = emptyList()
+            return@LaunchedEffect
+        }
+        if (text == router.searchQuery) {
+            suggestions = emptyList()
+            return@LaunchedEffect
+        }
+        delay(280)
+        suggestions = runCatching { repository.suggestions(text) }.getOrDefault(emptyList())
+    }
+
+    val gridState = rememberLazyGridState()
+    LaunchedEffect(gridState, searchHasMore, router.searchQuery, searchCursor) {
+        snapshotFlow {
+            val info = gridState.layoutInfo
+            (info.visibleItemsInfo.lastOrNull()?.index ?: -1) to info.totalItemsCount
+        }.collect { (last, total) ->
+            if (!searching && searchHasMore && results.isNotEmpty() && last >= total - 8) {
+                executeSearch(router.searchQuery, reset = false)
+            }
+        }
+    }
+
+    Scaffold(
+        topBar = {
+            Row(
+                Modifier.statusBarsPadding().padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                CapsuleSearchField(
+                    value = router.searchText,
+                    onValueChange = { router.searchText = it },
+                    onSubmit = { executeSearch(router.searchText, reset = true) },
+                    modifier = Modifier.weight(1f).onFocusChanged { focused = it.isFocused },
+                )
+            }
+        },
+        contentWindowInsets = WindowInsets(0),
+    ) { padding ->
+        Box(Modifier.padding(padding).fillMaxSize()) {
+            when {
+                suggestions.isNotEmpty() && router.searchText != router.searchQuery && focused -> {
+                    LazyColumn(Modifier.fillMaxSize()) {
+                        items(suggestions, key = { it }) { item ->
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clickable { executeSearch(item, reset = true) }
+                                    .height(48.dp)
+                                    .padding(horizontal = 16.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(Icons.Filled.Search, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(12.dp))
+                                Text(item, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                    }
+                }
+                router.searchQuery.isEmpty() -> {
+                    when {
+                        hotLoading && hotBoards.isEmpty() && hotKeywords.isEmpty() -> CenterSpinner()
+                        hotBoards.isNotEmpty() -> PosterGrid {
+                            hotBoards.forEachIndexed { bIdx, board ->
+                                fullLine("hb-$bIdx") {
+                                    Text(
+                                        board.name,
+                                        style = MaterialTheme.typography.titleLarge,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.padding(top = 10.dp),
+                                    )
+                                }
+                                itemsIndexed(board.items, key = { i, item -> "hb-$bIdx-$i-${item.card.hardKey}" }) { _, item ->
+                                    DramaGridCard(
+                                        card = item.card,
+                                        subtitle = item.score.ifBlank { if (item.card.episodeCount > 0) "${item.card.episodeCount} 集" else "" },
+                                        rank = item.rank,
+                                        isFavorite = item.card.hardKey in favoriteKeys,
+                                        onClick = { onOpenSeries(item.card) },
+                                        onToggleFavorite = { onToggleFavorite(item.card) },
+                                    )
+                                }
+                            }
+                        }
+                        else -> {
+                            val historyWords = remember(libraryRevision) { library.searchHistory() }
+                            Column(
+                                Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(14.dp),
+                            ) {
+                                if (historyWords.isNotEmpty()) {
+                                    Text("搜索历史", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                                    FilterChipRow(selectedIndex = 0, horizontalPadding = 0.dp) {
+                                        items(historyWords.take(12), key = { it }) { word ->
+                                            FilterChipPill(word, selected = false) { executeSearch(word, reset = true) }
+                                        }
+                                    }
+                                }
+                                if (hotKeywords.isNotEmpty()) {
+                                    Text("大家在搜", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        hotKeywords.take(20).forEachIndexed { idx, word ->
+                                            Row(
+                                                Modifier
+                                                    .fillMaxWidth()
+                                                    .clickable { executeSearch(word, reset = true) }
+                                                    .padding(vertical = 10.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                            ) {
+                                                RankBadge(idx + 1)
+                                                Spacer(Modifier.width(12.dp))
+                                                Text(word, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    EmptyView(Icons.Outlined.Theaters, "输入剧名或关键词开始搜索")
+                                }
+                            }
+                        }
+                    }
+                }
+                searching && results.isEmpty() -> CenterSpinner()
+                searchError.isNotBlank() && results.isEmpty() -> ErrorView(searchError) { executeSearch(router.searchQuery, reset = true) }
+                results.isEmpty() -> {
+                    Column(
+                        Modifier.fillMaxSize(),
+                        verticalArrangement = Arrangement.Center,
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        EmptyView(Icons.Outlined.Theaters, "没有找到“${router.searchQuery}”相关的短剧", "换个关键词试试，或点击下方重新请求。")
+                        OutlinedButton(onClick = { executeSearch(router.searchQuery, reset = true) }) { Text("重新搜索") }
+                    }
+                }
+                else -> {
+                    PosterGrid(gridState) {
+                        items(results, key = { it.hardKey }) { card ->
+                            DramaGridCard(
+                                card = card,
+                                isFavorite = card.hardKey in favoriteKeys,
+                                onClick = { onOpenSeries(card) },
+                                onToggleFavorite = { onToggleFavorite(card) },
+                            )
+                        }
+                        if (searching) {
+                            fullLine("more") {
+                                Box(Modifier.fillMaxWidth().padding(vertical = 18.dp), contentAlignment = Alignment.Center) {
+                                    CircularProgressIndicator(Modifier.size(26.dp))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun MineScreen(
+    library: LocalLibraryStore,
+    libraryRevision: Int,
+    engine: CorePlaybackEngine,
+    onOpenSeries: (WorkCard) -> Unit,
+    onPlayDirect: (WorkCard) -> Unit,
+    onRefreshLibrary: () -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val watched = remember(libraryRevision) { library.history().take(30) }
+    val followUps = remember(libraryRevision) { library.followUps() }
+    val saved = remember(libraryRevision) { library.favorites() }
+    val favoriteKeys = remember(saved) { saved.map { it.hardKey }.toSet() }
+
+    var menuExpanded by remember { mutableStateOf(false) }
+    var showDecoderDialog by remember { mutableStateOf(false) }
+    var decoderReport by remember { mutableStateOf("") }
+    var showLicenseDialog by remember { mutableStateOf(false) }
+    var licenseText by remember { mutableStateOf("") }
+    var exportStatus by remember { mutableStateOf("") }
+    var exportBusy by remember { mutableStateOf(false) }
+
+    PageScaffold(
+        title = "我的",
+        actions = {
+            Box {
+                IconButton(onClick = { menuExpanded = true }) {
+                    Icon(Icons.Filled.MoreVert, contentDescription = "更多")
+                }
+                DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
+                    DropdownMenuItem(
+                        text = { Text("检测本机视频解码器") },
+                        onClick = {
+                            menuExpanded = false
+                            decoderReport = DecoderCapabilities.report()
+                            showDecoderDialog = true
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text(if (exportBusy) "正在导出 DEBUG TXT…" else "导出完整 DEBUG TXT") },
+                        enabled = !exportBusy,
+                        onClick = {
+                            menuExpanded = false
+                            exportBusy = true
+                            exportStatus = "正在收集日志并写入 Downloads…"
+                            scope.launch {
+                                val result = runCatching {
+                                    capturePlaybackSnapshotThenExport(
+                                        snapshotDispatcher = Dispatchers.Main.immediate,
+                                        captureSnapshot = engine::diagnosticsSnapshot,
+                                    ) { snapshot ->
+                                        PlaybackDiagnostics.exportToDownloads(context, snapshot)
+                                    }
+                                }
+                                exportBusy = false
+                                exportStatus = result.fold(
+                                    { if (it.publicDownloads) "已导出：${it.displayLocation}" else "已保存到应用目录：${it.displayLocation}" },
+                                    { "导出失败：${it.message ?: it.javaClass.simpleName}" },
+                                )
+                            }
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("第三方许可证与声明") },
+                        onClick = {
+                            menuExpanded = false
+                            licenseText = runCatching {
+                                context.assets.open("licenses/CORE_THIRD_PARTY_LICENSES_AND_NOTICES.md")
+                                    .bufferedReader().use { it.readText() }
+                            }.getOrElse { "第三方许可清单尚未打包：${it.message}" }
+                            showLicenseDialog = true
+                        },
+                    )
+                }
+            }
+        },
+    ) {
+        PosterGrid {
+            if (exportStatus.isNotBlank()) {
+                fullLine("export-status") {
+                    Text(
+                        exportStatus,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(bottom = 4.dp),
+                    )
+                }
+            }
+            if (watched.isNotEmpty()) {
+                fullLine("watched-title") {
+                    Text("最近观看", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 6.dp))
+                }
+                fullLine("watched-row") {
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        contentPadding = PaddingValues(vertical = 2.dp),
+                    ) {
+                        items(watched, key = { it.hardKey }) { card ->
+                            val prog = remember(card.hardKey, libraryRevision) { library.progress(card) }
+                            HistoryWatchCard(
+                                card = card,
+                                episodeLabel = prog?.let { "看到第 ${it.episodeIndex + 1} 集" } ?: "最近观看",
+                                onClick = { onOpenSeries(card) },
+                                onContinue = { onPlayDirect(card) },
+                                onRemove = { library.removeHistory(card); onRefreshLibrary() },
+                            )
+                        }
+                    }
+                }
+            }
+            fullLine("follow-title") {
+                Text("追更预约（${followUps.size}）", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 8.dp))
+            }
+            if (followUps.isEmpty()) {
+                fullLine("follow-empty") {
+                    Text(
+                        "在剧集详情页或推荐页点「追更」即可关注剧集更新。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            } else {
+                items(followUps, key = { "fu-${it.hardKey}" }) { card ->
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        DramaGridCard(
+                            card = card,
+                            subtitle = if (card.episodeCount > 0) "共 ${card.episodeCount} 集 · 追更中" else "追更中",
+                            isFavorite = card.hardKey in favoriteKeys,
+                            onClick = { onOpenSeries(card) },
+                            onToggleFavorite = { library.toggleFavorite(card); onRefreshLibrary() },
+                        )
+                        TextButton(
+                            onClick = { library.toggleFollowUp(card); onRefreshLibrary() },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { Text("取消追更", color = MaterialTheme.colorScheme.error) }
+                    }
+                }
+            }
+            fullLine("fav-title") {
+                Text("收藏", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 8.dp))
+            }
+            if (saved.isEmpty()) {
+                fullLine("fav-empty") {
+                    EmptyView(Icons.Outlined.StarOutline, "还没有收藏", "在剧集页点「收藏」，或长按海报就能存下来。")
+                }
+            } else {
+                items(saved, key = { "fav-${it.hardKey}" }) { card ->
+                    DramaGridCard(
+                        card = card,
+                        isFavorite = true,
+                        onClick = { onOpenSeries(card) },
+                        onToggleFavorite = { library.toggleFavorite(card); onRefreshLibrary() },
+                    )
+                }
+            }
+        }
+    }
+
+    if (showDecoderDialog) {
+        AlertDialog(
+            onDismissRequest = { showDecoderDialog = false },
+            title = { Text("本机视频解码器 · Core Rust") },
+            text = { Text(decoderReport, Modifier.heightIn(max = 460.dp).verticalScroll(rememberScrollState()), style = MaterialTheme.typography.bodySmall) },
+            confirmButton = { TextButton(onClick = { showDecoderDialog = false }) { Text("关闭") } },
+        )
+    }
+    if (showLicenseDialog) {
+        AlertDialog(
+            onDismissRequest = { showLicenseDialog = false },
+            title = { Text("第三方许可证与声明") },
+            text = { Text(licenseText, Modifier.heightIn(max = 480.dp).verticalScroll(rememberScrollState()), style = MaterialTheme.typography.bodySmall) },
+            confirmButton = { TextButton(onClick = { showLicenseDialog = false }) { Text("关闭") } },
+        )
+    }
+}
+
+@Composable
+private fun HistoryWatchCard(
+    card: WorkCard,
+    episodeLabel: String,
+    onClick: () -> Unit,
+    onContinue: () -> Unit,
+    onRemove: () -> Unit,
+) {
+    val haptic = LocalHapticFeedback.current
+    var menu by remember { mutableStateOf(false) }
+    Box {
+        Column(
+            Modifier
+                .width(96.dp)
+                .clip(MaterialTheme.shapes.medium)
+                .combinedClickable(
+                    onClick = onClick,
+                    onLongClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        menu = true
+                    },
+                ),
+        ) {
+            PosterFrame(card.coverUrl) {
+                Box(
+                    Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(start = 8.dp, end = 8.dp, bottom = 7.dp)
+                        .fillMaxWidth(0.45f)
+                        .height(3.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.primary),
+                )
+            }
+            Spacer(Modifier.height(6.dp))
+            Text(card.title, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(episodeLabel, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+        }
+        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+            DropdownMenuItem(
+                text = { Text("继续播放") },
+                leadingIcon = { Icon(Icons.Filled.PlayArrow, contentDescription = null) },
+                onClick = { menu = false; onContinue() },
+            )
+            DropdownMenuItem(
+                text = { Text("从最近观看中移除", color = MaterialTheme.colorScheme.error) },
+                leadingIcon = { Icon(Icons.Outlined.RemoveCircleOutline, contentDescription = null, tint = MaterialTheme.colorScheme.error) },
+                onClick = { menu = false; onRemove() },
+            )
+        }
+    }
+}

@@ -80,10 +80,155 @@ class CoreCatalogTest {
         assertEquals(2, requests.get())
     }
 
+    @Test fun detailDiagnosticSummaryContainsOnlyPayloadSizeAndDigest() {
+        val privateDescription = "PRIVATE_DETAIL_TEXT_" + "x".repeat(20_000)
+        val raw = """{"id":"work-1","title":"demo","description":"$privateDescription","video_list":[{"url":"https://cdn.example.invalid/video.mp4?n80_tk=private-token"}]}"""
+
+        val summary = detailDiagnosticSummary(raw)
+
+        assertTrue(summary.startsWith("detailPayload=json bytes="))
+        assertTrue(summary.contains("sha256="))
+        assertFalse(summary.contains("PRIVATE_DETAIL_TEXT"))
+        assertFalse(summary.contains("private-token"))
+        assertFalse(summary.contains("video_list"))
+        assertTrue(summary.length < 128)
+    }
+
     @Test fun rankGroupFallbackIsOnlyForTheKnownCoreTreeParserError() {        assertTrue(RankGroupFallbackPolicy.shouldFallback("beixiaoguo:catalog.rank_groups.tree:protocol"))
         assertTrue(RankGroupFallbackPolicy.shouldFallback("beixiaoguo:catalog.rank_groups.tress:protocol"))
         assertFalse(RankGroupFallbackPolicy.shouldFallback("HTTP timeout while loading catalog.rank_groups"))
         assertEquals(listOf(ShortRankGroupId.encode("all", "all_hot")), RankGroupFallbackPolicy.fallbackGroups().map { it.id })
         assertTrue(RankGroupFallbackPolicy.fallbackGroups().all { it.isFallback })
     }
+
+    @Test fun searchPageParserReadsCoreCatalogPageAndCursor() {
+        val page = CatalogSearchPayloadParser.parsePage(
+            """{"items":[{"id":"42","title":"测试短剧","cover_url":"https://img.invalid/a.jpg","episode_count":24}],"cursor":"30","has_more":true}"""
+        )
+        assertEquals(1, page.items.size)
+        assertEquals("42", page.items.single().id)
+        assertEquals("测试短剧", page.items.single().title)
+        assertEquals(24, page.items.single().episodeCount)
+        assertEquals("30", page.cursor)
+        assertTrue(page.hasMore)
+    }
+
+    @Test fun searchPageParserSupportsWrappedAndDirectArrayPayloads() {
+        val wrapped = CatalogSearchPayloadParser.parsePage(
+            """{"success":true,"data":{"data":{"items":[{"series_id":"73","series_title":"套壳结果"}],"has_more":false}}}"""
+        )
+        assertEquals("73", wrapped.items.single().id)
+        assertFalse(wrapped.hasMore)
+        val direct = CatalogSearchPayloadParser.parsePage(
+            """[{"id":"81","name":"数组结果"}]"""
+        )
+        assertEquals("数组结果", direct.items.single().title)
+    }
+
+    @Test fun searchPageParserDoesNotSilentlyAcceptMalformedResultRows() {
+        val error = runCatching {
+            CatalogSearchPayloadParser.parsePage("""{"items":[{"id":"42","cover_url":"https://img.invalid/a.jpg"}]}""")
+        }.exceptionOrNull()
+        assertTrue(error is IllegalStateException)
+    }
+
+    @Test fun searchPageParserSkipsEmptyOuterArraysForNestedUsableShortPlayResults() {
+        val page = CatalogSearchPayloadParser.parsePage(
+            """{"items":[],"data":{"items":[],"result":{"series_list":[{"series_id_str":"723","video_title":"嵌套可用结果","cover_url":"https://img.invalid/723.jpg"},{"series_id":"724","series_title":"第二部结果"}],"cursor":"12","has_more":true}}}"""
+        )
+
+        assertEquals(listOf("723", "724"), page.items.map { it.id })
+        assertEquals("嵌套可用结果", page.items.first().title)
+        assertEquals("12", page.cursor)
+        assertTrue(page.hasMore)
+    }
+
+    @Test fun searchPageParserChoosesMostCompleteRecognizedResultArray() {
+        val page = CatalogSearchPayloadParser.parsePage(
+            """{"items":[{"id":"empty-metadata","title":"metadata only"}],"data":{"results":[{"series_id":"91","series_title":"真实结果一"},{"series_id":"92","series_title":"真实结果二"},{"series_id":"93","series_title":"真实结果三"}],"cursor":"3","has_more":false}}"""
+        )
+
+        assertEquals(listOf("91", "92", "93"), page.items.map { it.id })
+        assertFalse(page.hasMore)
+        assertEquals("", page.cursor)
+    }
+
+    @Test fun hotSearchParserReadsRustGuessesBoardsAndTopics() {
+        val terms = CatalogSearchPayloadParser.parseTerms(
+            """{"guesses":[{"title":"热门猜剧"}],"boards":[{"name":"热门榜","items":[{"title":"榜单短剧"}],"topics":[{"title":"话题展示名","query":"话题搜索词"}]}]}"""
+        )
+        assertTrue(terms.contains("热门猜剧"))
+        assertTrue(terms.contains("榜单短剧"))
+        assertTrue(terms.contains("话题搜索词"))
+        assertFalse(terms.contains("话题展示名"))
+    }
+
+    @Test fun suggestionsParserSupportsDirectStringsAndDeduplicatesCaseInsensitively() {
+        val terms = CatalogSearchPayloadParser.parseTerms("""["Alpha","alpha","测试剧"]""")
+        assertEquals(listOf("Alpha", "测试剧"), terms)
+    }
+
+
+    @Test fun rankContentTabParserKeepsTheTwoLevelShortDramaHierarchy() {
+        val tabs = CatalogSearchPayloadParser.parseRankContentTabs(
+            """{"data":{"data":{"contents":[{"id":"short","name":"短剧","selected":true,"boards":[{"id":"hot","name":"热度榜","selected":true},{"id":"new","name":"新剧榜"}]}]}}}"""
+        )
+        assertEquals(1, tabs.size)
+        assertEquals("短剧", tabs.single().name)
+        assertTrue(tabs.single().selected)
+        assertEquals(listOf("热度榜", "新剧榜"), tabs.single().boards.map { it.name })
+        assertEquals(ShortRankGroupId.encode("short", "hot"), tabs.single().boards.first().groupId)
+        assertTrue(tabs.single().boards.first().selected)
+    }
+
+    @Test fun rankContentTabParserReturnsAValidSelectorFallback() {
+        val tabs = CatalogSearchPayloadParser.parseRankContentTabs("""{"data":{"contents":[]}}""")
+        assertEquals(1, tabs.size)
+        assertEquals("短剧", tabs.single().name)
+        assertEquals(ShortRankGroupId.encode("all", "all_hot"), tabs.single().boards.single().groupId)
+    }
+
+    @Test fun hotSearchBoardParserPreservesRankedWorksAndHeat() {
+        val boards = CatalogSearchPayloadParser.parseHotBoards(
+            """{"data":{"boards":[{"name":"热度榜","items":[{"series_id":"42","series_title":"热搜短剧","position":3,"heat":"12.3万","cover_url":"https://img.invalid/42.jpg","episode_count":24}]}]}}"""
+        )
+        assertEquals(1, boards.size)
+        assertEquals("热度榜", boards.single().name)
+        assertEquals(1, boards.single().items.size)
+        assertEquals("42", boards.single().items.single().card.id)
+        assertEquals(3, boards.single().items.single().rank)
+        assertEquals("12.3万", boards.single().items.single().score)
+    }
+
+    @Test fun searchPageParserTraversesPageAndSearchWrappersAndNestedBookInfo() {
+        val page = CatalogSearchPayloadParser.parsePage(
+            """{"data":{"search":{"page":{"book_data":[{"book_info":{"book_id":"47","book_name":"嵌套书目结果","cover_url":"https://img.invalid/47.jpg","episode_count":18}}],"cursor":"next-1","has_more":true}}}}"""
+        )
+        assertEquals(1, page.items.size)
+        assertEquals("47", page.items.single().id)
+        assertEquals("嵌套书目结果", page.items.single().title)
+        assertEquals("https://img.invalid/47.jpg", page.items.single().coverUrl)
+        assertEquals(18, page.items.single().episodeCount)
+        assertEquals("next-1", page.cursor)
+        assertTrue(page.hasMore)
+    }
+
+
+    @Test fun rankContentTabParserSkipsEmptyOuterContents() {
+        val tabs = CatalogSearchPayloadParser.parseRankContentTabs(
+            """{"contents":[],"data":{"contents":[{"id":"short","name":"短剧","boards":[{"id":"hot","name":"热度榜"}]}]}}"""
+        )
+        assertEquals(1, tabs.size)
+        assertEquals("short", tabs.single().id)
+        assertEquals("热度榜", tabs.single().boards.single().name)
+    }
+
+    @Test fun hotSearchBoardParserSkipsEmptyOuterBoardArray() {
+        val boards = CatalogSearchPayloadParser.parseHotBoards(
+            """{"boards":[],"data":{"boards":[{"name":"热搜榜","items":[{"series_id":"88","series_title":"真实热搜作品"}]}]}}"""
+        )
+        assertEquals(1, boards.size)
+        assertEquals("88", boards.single().items.single().card.id)
+    }
+
 }
