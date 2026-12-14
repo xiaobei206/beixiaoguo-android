@@ -614,6 +614,10 @@ fun MineScreen(
     onOpenSeries: (WorkCard) -> Unit,
     onPlayDirect: (WorkCard) -> Unit,
     onRefreshLibrary: () -> Unit,
+    onOpenPlaybackLab: () -> Unit = {},
+    onCheckUpdates: () -> Unit = {},
+    onRequestResetAnonymousDevice: () -> Unit = {},
+    onOpenAbout: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -638,6 +642,23 @@ fun MineScreen(
                     Icon(Icons.Filled.MoreVert, contentDescription = "更多")
                 }
                 DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
+                    DropdownMenuItem(
+                        text = { Text("播放实验室") },
+                        onClick = { menuExpanded = false; onOpenPlaybackLab() },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("立即更新") },
+                        onClick = { menuExpanded = false; onCheckUpdates() },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("更换匿名设备") },
+                        onClick = { menuExpanded = false; onRequestResetAnonymousDevice() },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("关于贝小果") },
+                        onClick = { menuExpanded = false; onOpenAbout() },
+                    )
+                    HorizontalDivider()
                     DropdownMenuItem(
                         text = { Text("检测本机视频解码器") },
                         onClick = {
