@@ -168,9 +168,12 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
     var showStats by rememberSaveable { mutableStateOf(false) }
     var showSleepTimer by rememberSaveable { mutableStateOf(false) }
     var handoffNotice by remember { mutableStateOf("") }
+    val handoffPrefs = remember(context.applicationContext) {
+        context.applicationContext.getSharedPreferences("phone_handoff_receiver", Context.MODE_PRIVATE)
+    }
+    var receivingHandoff by remember { mutableStateOf(handoffPrefs.getBoolean("enabled", false)) }
     val playbackLabStore = remember { PlaybackLabStore(context) }
     val playbackLabState by playbackLabStore.state.collectAsState()
-    val phoneHandoffReceiver = remember(context.applicationContext) { PhoneHandoffReceiver(context) }
 
     LaunchedEffect(playbackLabState.activeConfig) {
         engine.configurePlaybackLab(playbackLabState.activeConfig)
@@ -325,31 +328,57 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
         }
     }
 
-    DisposableEffect(phoneHandoffReceiver) {
-        phoneHandoffReceiver.start(
-            onPlay = { request ->
-                scope.launch {
-                    try {
-                        val payload = request.payload
-                        val fallback = activeDetail?.card?.takeIf { it.id == payload.seriesId }
-                        val detail = repository.detail(payload.seriesId, fallback)
-                        if (detail.episodes.isEmpty()) error("接力目标没有可播放剧集")
-                        val episodeIndex = (payload.episode - 1).coerceIn(0, detail.episodes.lastIndex)
-                        activeDetail = detail
-                        formalPlayerDetail = detail
-                        playerPresented = true
-                        engine.play(detail, episodeIndex, payload.positionMs.coerceAtLeast(0L))
-                        handoffNotice = "已接收来自其他设备的接力：" + detail.card.title + " · 第 " + (episodeIndex + 1) + " 集"
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (error: Throwable) {
-                        handoffNotice = "接力接收失败：" + (error.message ?: error.javaClass.simpleName)
+    // Receiver is opt-in and foreground-only. Create a fresh instance after every stop,
+    // because PhoneHandoffReceiver shuts down its executor when stopped.
+    DisposableEffect(lifecycleOwner, receivingHandoff) {
+        var receiver: PhoneHandoffReceiver? = null
+        fun startReceiver() {
+            if (!receivingHandoff || receiver != null) return
+            val created = PhoneHandoffReceiver(context)
+            receiver = created
+            created.start(
+                onPlay = { request ->
+                    scope.launch {
+                        try {
+                            val payload = request.payload
+                            val fallback = activeDetail?.card?.takeIf { it.id == payload.seriesId }
+                            val detail = repository.detail(payload.seriesId, fallback)
+                            if (detail.episodes.isEmpty()) error("接力目标没有可播放剧集")
+                            val episodeIndex = (payload.episode - 1).coerceIn(0, detail.episodes.lastIndex)
+                            activeDetail = detail
+                            formalPlayerDetail = detail
+                            playerPresented = true
+                            engine.play(detail, episodeIndex, payload.positionMs.coerceAtLeast(0L))
+                            handoffNotice = "已接收来自其他设备的接力：" + detail.card.title + " · 第 " + (episodeIndex + 1) + " 集"
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (error: Throwable) {
+                            handoffNotice = "接力接收失败：" + (error.message ?: error.javaClass.simpleName)
+                        }
                     }
-                }
-            },
-            onFailure = { message -> handoffNotice = "接力接收端异常：" + message }
-        )
-        onDispose { phoneHandoffReceiver.stop() }
+                },
+                onFailure = { message -> handoffNotice = "接力接收端异常：" + message },
+            )
+        }
+        fun stopReceiver() {
+            receiver?.stop()
+            receiver = null
+        }
+        if (receivingHandoff && lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+            startReceiver()
+        }
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> startReceiver()
+                Lifecycle.Event.ON_STOP -> stopReceiver()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            stopReceiver()
+        }
     }
 
     LaunchedEffect(Unit) {
@@ -540,6 +569,11 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
                             onCheckUpdates = ::checkForUpdates,
                             onRequestResetAnonymousDevice = ::resetAnonymousDevice,
                             onOpenAbout = { showAbout = true },
+                            receivingHandoff = receivingHandoff,
+                            onToggleReceivingHandoff = { enabled ->
+                                receivingHandoff = enabled
+                                handoffPrefs.edit().putBoolean("enabled", enabled).apply()
+                            },
                         )
                     }
                 }
