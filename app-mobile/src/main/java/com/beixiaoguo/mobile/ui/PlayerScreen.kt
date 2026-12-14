@@ -876,7 +876,7 @@ private fun SpeedPickerBody(currentSpeed: Float, onSpeedChange: (Float) -> Unit,
     }
 }
 
-internal enum class PlayerToolAction { SLEEP_TIMER, PLAYBACK_LAB, CAST_HANDOFF, IN_PLAYER_SEARCH, UPDATE, RESET_ANONYMOUS_DEVICE, LICENSES, ABOUT, STATS }
+enum class PlayerToolAction { SLEEP_TIMER, PLAYBACK_LAB, CAST_HANDOFF, IN_PLAYER_SEARCH, UPDATE, RESET_ANONYMOUS_DEVICE, LICENSES, ABOUT, STATS }
 
 private enum class MorePage { MAIN, SPEED, QUALITY, TOOLS }
 
