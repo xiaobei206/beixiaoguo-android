@@ -1280,6 +1280,11 @@ class CoreCatalogRepository(
             }
         }
 
+    /** Call after an explicit Core profile reset so the next catalog operation re-checks readiness. */
+    fun invalidateDeviceReadiness() {
+        synchronized(readinessLock) { deviceReady.set(false) }
+    }
+
     private fun ensureReady() {
         if (deviceReady.get()) return
         synchronized(readinessLock) {

@@ -138,6 +138,7 @@ import com.beixiaoguo.domain.LocalLibraryStore
 import com.beixiaoguo.domain.WorkCard
 import com.beixiaoguo.domain.WorkDetail
 import com.beixiaoguo.player.CorePlaybackEngine
+import com.beixiaoguo.player.SleepTimer
 import com.beixiaoguo.player.DanmakuOverlayView
 import com.beixiaoguo.player.PlaybackSnapshot
 import kotlinx.coroutines.delay
@@ -177,6 +178,7 @@ fun PlayerScreen(
     onToggleDanmaku: () -> Unit,
     onToggleFavorite: (WorkCard) -> Unit,
     onOpenSeriesDetail: (WorkCard) -> Unit,
+    onOpenTool: (PlayerToolAction) -> Unit,
     onClose: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -261,6 +263,7 @@ fun PlayerScreen(
                         onToggleDanmaku = onToggleDanmaku,
                         onToggleFavorite = { onToggleFavorite(detail.card) },
                         onOpenSeriesDetail = { onClose(); onOpenSeriesDetail(detail.card) },
+                        onOpenTool = onOpenTool,
                         onClose = onClose,
                         modifier = Modifier.weight(1f).fillMaxWidth(),
                     )
@@ -360,6 +363,7 @@ private fun PlayerVideoStage(
     onToggleDanmaku: () -> Unit,
     onToggleFavorite: () -> Unit,
     onOpenSeriesDetail: () -> Unit,
+    onOpenTool: (PlayerToolAction) -> Unit,
     onClose: () -> Unit,
     modifier: Modifier,
 ) {
@@ -587,6 +591,7 @@ private fun PlayerVideoStage(
                     onToggleDanmaku = onToggleDanmaku,
                     onToggleFavorite = onToggleFavorite,
                     onOpenSeriesDetail = onOpenSeriesDetail,
+                    onOpenTool = onOpenTool,
                     onToggleLandscape = onToggleLandscape,
                     onToggleDualLock = onToggleDualLock,
                     onToggleTabletEpisodes = onToggleTabletEpisodes,
@@ -661,6 +666,7 @@ private fun PlayerTopBar(
     onToggleDanmaku: () -> Unit,
     onToggleFavorite: () -> Unit,
     onOpenSeriesDetail: () -> Unit,
+    onOpenTool: (PlayerToolAction) -> Unit,
     onToggleLandscape: () -> Unit,
     onToggleDualLock: () -> Unit,
     onToggleTabletEpisodes: (() -> Unit)?,
@@ -725,6 +731,7 @@ private fun PlayerTopBar(
                 onToggleDanmaku = onToggleDanmaku,
                 onToggleFavorite = onToggleFavorite,
                 onOpenSeriesDetail = onOpenSeriesDetail,
+                onOpenTool = onOpenTool,
             )
         }
         if (showClock) {
@@ -869,7 +876,9 @@ private fun SpeedPickerBody(currentSpeed: Float, onSpeedChange: (Float) -> Unit,
     }
 }
 
-private enum class MorePage { MAIN, SPEED, QUALITY }
+enum class PlayerToolAction { SLEEP_TIMER, PLAYBACK_LAB, CAST_HANDOFF, IN_PLAYER_SEARCH, UPDATE, RESET_ANONYMOUS_DEVICE, LICENSES, ABOUT, STATS }
+
+private enum class MorePage { MAIN, SPEED, QUALITY, TOOLS }
 
 @Composable
 private fun PlayerMoreMenu(
@@ -883,6 +892,7 @@ private fun PlayerMoreMenu(
     onToggleDanmaku: () -> Unit,
     onToggleFavorite: () -> Unit,
     onOpenSeriesDetail: () -> Unit,
+    onOpenTool: (PlayerToolAction) -> Unit,
 ) {
     var open by remember { mutableStateOf(false) }
     var page by remember { mutableStateOf(MorePage.MAIN) }
@@ -930,6 +940,17 @@ private fun PlayerMoreMenu(
                         leadingIcon = { Icon(Icons.Outlined.Info, contentDescription = null) },
                         onClick = { close(); onOpenSeriesDetail() },
                     )
+                    DropdownMenuItem(
+                        text = { Text("定时关闭") },
+                        leadingIcon = { Icon(Icons.Filled.MoreHoriz, contentDescription = null) },
+                        trailingIcon = { Text(sleepTimerLabel(playback.sleepTimer), style = MaterialTheme.typography.bodySmall) },
+                        onClick = { close(); onOpenTool(PlayerToolAction.SLEEP_TIMER) },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("播放工具与设置") },
+                        leadingIcon = { Icon(Icons.Filled.MoreHoriz, contentDescription = null) },
+                        onClick = { page = MorePage.TOOLS },
+                    )
                 }
                 MorePage.SPEED -> {
                     DropdownMenuItem(
@@ -955,9 +976,32 @@ private fun PlayerMoreMenu(
                         )
                     }
                 }
+                MorePage.TOOLS -> {
+                    DropdownMenuItem(
+                        text = { Text("播放工具与设置", fontWeight = FontWeight.SemiBold) },
+                        leadingIcon = { Icon(Icons.AutoMirrored.Filled.ArrowBackIos, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                        onClick = { page = MorePage.MAIN },
+                    )
+                    HorizontalDivider()
+                    DropdownMenuItem(text = { Text("播放实验室") }, onClick = { close(); onOpenTool(PlayerToolAction.PLAYBACK_LAB) })
+                    DropdownMenuItem(text = { Text("自建投屏 / 接力播放") }, onClick = { close(); onOpenTool(PlayerToolAction.CAST_HANDOFF) })
+                    DropdownMenuItem(text = { Text("播放中搜索") }, onClick = { close(); onOpenTool(PlayerToolAction.IN_PLAYER_SEARCH) })
+                    DropdownMenuItem(text = { Text("Stats for nerds / 播放诊断") }, onClick = { close(); onOpenTool(PlayerToolAction.STATS) })
+                    HorizontalDivider()
+                    DropdownMenuItem(text = { Text("立即更新") }, onClick = { close(); onOpenTool(PlayerToolAction.UPDATE) })
+                    DropdownMenuItem(text = { Text("更换匿名设备") }, onClick = { close(); onOpenTool(PlayerToolAction.RESET_ANONYMOUS_DEVICE) })
+                    DropdownMenuItem(text = { Text("第三方许可证") }, onClick = { close(); onOpenTool(PlayerToolAction.LICENSES) })
+                    DropdownMenuItem(text = { Text("关于贝小果") }, onClick = { close(); onOpenTool(PlayerToolAction.ABOUT) })
+                }
             }
         }
     }
+}
+
+private fun sleepTimerLabel(timer: SleepTimer): String = when (timer) {
+    SleepTimer.Off -> "关闭"
+    SleepTimer.EndOfEpisode -> "播完本集"
+    is SleepTimer.Minutes -> "${timer.minutes} 分钟"
 }
 
 @Composable

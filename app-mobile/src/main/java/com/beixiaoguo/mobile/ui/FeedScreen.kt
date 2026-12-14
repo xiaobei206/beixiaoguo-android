@@ -1,6 +1,8 @@
 package com.beixiaoguo.mobile.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -17,6 +19,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.pager.PagerState
 import androidx.compose.foundation.pager.VerticalPager
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -35,7 +38,10 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -80,6 +86,7 @@ fun FeedScreen(
     onNotInterested: (WorkCard) -> Unit,
 ) {
     val selectedCard = cards.getOrNull(pagerState.currentPage)
+    var feedSeekFraction by remember(playback.episodeId) { mutableStateOf<Float?>(null) }
     val isFav = remember(selectedCard?.hardKey, libraryRevision) {
         selectedCard != null && library.isFavorite(selectedCard)
     }
@@ -225,14 +232,14 @@ fun FeedScreen(
                         Modifier
                             .clip(RoundedCornerShape(8.dp))
                             .background(Color.White.copy(alpha = 0.16f))
-                            .clickable { onOpenSeries(card) }
+                            .clickable { onOpenFullscreenPlayer(card) }
                             .padding(horizontal = 10.dp, vertical = 5.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
                             buildString {
                                 if (card.episodeCount > 0) append("全 ${card.episodeCount} 集 · ")
-                                append("进入剧集详情 ›")
+                                append("进入正文 ›")
                             },
                             color = Color.White,
                             fontSize = 12.sp,
@@ -268,15 +275,45 @@ fun FeedScreen(
             }
         }
 
-        // Slim bottom progress line for the currently playing feed preview.
+        // Seekable progress line: keep the visual line slim, but give it a generous touch target.
         if (playback.durationMs > 0L) {
-            val fraction = (playback.positionMs.toFloat() / playback.durationMs.toFloat()).coerceIn(0f, 1f)
-            LinearProgressIndicator(
-                progress = { fraction },
-                modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(2.dp),
-                color = Color.White.copy(alpha = 0.9f),
-                trackColor = Color.White.copy(alpha = 0.22f),
-            )
+            val liveFraction = (playback.positionMs.toFloat() / playback.durationMs.toFloat()).coerceIn(0f, 1f)
+            val shownFraction = (feedSeekFraction ?: liveFraction).coerceIn(0f, 1f)
+            Box(
+                Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .height(28.dp)
+                    .pointerInput(playback.durationMs, playback.episodeId) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            down.consume()
+                            var target = (down.position.x / size.width.toFloat().coerceAtLeast(1f)).coerceIn(0f, 1f)
+                            feedSeekFraction = target
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                target = (change.position.x / size.width.toFloat().coerceAtLeast(1f)).coerceIn(0f, 1f)
+                                feedSeekFraction = target
+                                if (change.pressed) {
+                                    change.consume()
+                                } else {
+                                    break
+                                }
+                            }
+                            engine.seekTo((playback.durationMs.toFloat() * target).toLong().coerceIn(0L, playback.durationMs))
+                            feedSeekFraction = null
+                        }
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                LinearProgressIndicator(
+                    progress = { shownFraction },
+                    modifier = Modifier.fillMaxWidth().height(2.dp),
+                    color = Color.White.copy(alpha = 0.9f),
+                    trackColor = Color.White.copy(alpha = 0.22f),
+                )
+            }
         }
     }
 }

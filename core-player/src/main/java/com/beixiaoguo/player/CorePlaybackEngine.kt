@@ -42,6 +42,7 @@ import org.json.JSONObject
 import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.ArrayDeque
+import java.util.LinkedHashMap
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
@@ -218,6 +219,12 @@ internal object PlaybackVariantSelector {
     }
 }
 
+sealed interface SleepTimer {
+    data object Off : SleepTimer
+    data object EndOfEpisode : SleepTimer
+    data class Minutes(val minutes: Int) : SleepTimer
+}
+
 data class PlaybackSnapshot(
     val status: String = "idle",
     val message: String = "",
@@ -229,6 +236,10 @@ data class PlaybackSnapshot(
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
     val isPlaying: Boolean = false,
+    val sleepTimer: SleepTimer = SleepTimer.Off,
+    val sleepAtEpochMs: Long = 0L,
+    val prewarmStatus: String = "待命",
+    val prewarmEpisodes: List<Int> = emptyList(),
     val speed: Float = 1.0f,
     val variantTitle: String = "",
     val decoderName: String = "",
@@ -253,6 +264,13 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
     private val generation = AtomicLong(0L)
     private var activeJob: Job? = null
     private var cancellationJob: Job? = null
+    private var sleepJob: Job? = null
+    private var prewarmJob: Job? = null
+    @Volatile private var labConfig = PlaybackLabConfig()
+    private val mediaDiskCache = PlaybackMediaCache(appContext)
+    private val prewarmedVariants = object : LinkedHashMap<String, Pair<Long, List<PlaybackVariant>>>(8, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<Long, List<PlaybackVariant>>>?): Boolean = size > 12
+    }
     private val activeJobGeneration = AtomicLong(0L)
     private val mutableState = MutableStateFlow(PlaybackSnapshot())
     val state: StateFlow<PlaybackSnapshot> = mutableState.asStateFlow()
@@ -270,6 +288,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
         player.addListener(object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 update { it.copy(isPlaying = isPlaying, status = if (isPlaying) "playing" else if (it.status == "playing") "paused" else it.status) }
+                if (isPlaying) schedulePrewarm() else pausePrewarm()
             }
             override fun onPlaybackStateChanged(playbackState: Int) {
                 val next = when (playbackState) {
@@ -281,6 +300,10 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
                 }
                 update { it.copy(status = next, positionMs = player.currentPosition.coerceAtLeast(0L), durationMs = player.duration.takeIf { d -> d > 0 } ?: it.durationMs) }
                 PlaybackDiagnostics.record("Player state=" + next)
+                if (playbackState == Player.STATE_ENDED && mutableState.value.sleepTimer == SleepTimer.EndOfEpisode) {
+                    setSleepTimer(SleepTimer.Off)
+                    return
+                }
                 if (playbackState == Player.STATE_ENDED && autoPlayNextEnabled) {
                     val detail = activeDetail
                     val nextIndex = activeEpisodeIndex + 1
@@ -297,6 +320,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
             }
             override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) {
                 update { it.copy(videoWidth = videoSize.width, videoHeight = videoSize.height) }
+                LivePlaybackMetrics.beginEpisode(mutableState.value.episodeId, videoSize.width, videoSize.height)
                 PlaybackDiagnostics.record("Video size=" + videoSize.width + "x" + videoSize.height)
             }
             override fun onPlayerError(error: PlaybackException) { handlePlaybackError(error) }
@@ -315,7 +339,20 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
                 initializationDurationMs: Long
             ) {
                 update { it.copy(decoderName = decoderName) }
+                LivePlaybackMetrics.onDecoderInitialized(decoderName)
                 PlaybackDiagnostics.record("Decoder initialized; durationMs=" + initializationDurationMs + "; name=" + decoderName)
+            }
+            override fun onBandwidthEstimate(eventTime: AnalyticsListener.EventTime, totalLoadTimeMs: Int, totalBytesLoaded: Long, bitrateEstimate: Long) {
+                LivePlaybackMetrics.onBandwidthEstimate(bitrateEstimate)
+            }
+            override fun onVideoInputFormatChanged(eventTime: AnalyticsListener.EventTime, format: androidx.media3.common.Format, decoderReuseEvaluation: androidx.media3.exoplayer.DecoderReuseEvaluation?) {
+                LivePlaybackMetrics.onVideoFormat(format)
+            }
+            override fun onAudioInputFormatChanged(eventTime: AnalyticsListener.EventTime, format: androidx.media3.common.Format, decoderReuseEvaluation: androidx.media3.exoplayer.DecoderReuseEvaluation?) {
+                LivePlaybackMetrics.onAudioFormat(format)
+            }
+            override fun onDroppedVideoFrames(eventTime: AnalyticsListener.EventTime, droppedFrames: Int, elapsedMs: Long) {
+                LivePlaybackMetrics.onDroppedVideoFrames(droppedFrames)
             }
             override fun onVideoCodecError(eventTime: AnalyticsListener.EventTime, videoCodecError: Exception) {
                 PlaybackDiagnostics.recordThrowable("Codec event error=" + videoCodecError.javaClass.simpleName, videoCodecError)
@@ -323,16 +360,25 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
         })
         scope.launch {
             while (true) {
-                delay(500)
-                if (player.currentMediaItem != null && player.isPlaying) {
-                    update { it.copy(positionMs = player.currentPosition.coerceAtLeast(0L),
-                        durationMs = player.duration.takeIf { d -> d > 0 } ?: it.durationMs, isPlaying = true) }
+                delay(250)
+                if (player.currentMediaItem != null) {
+                    val liveDuration = player.duration.takeIf {
+                        it > 0L && it != androidx.media3.common.C.TIME_UNSET
+                    }
+                    update {
+                        it.copy(
+                            positionMs = player.currentPosition.coerceAtLeast(0L),
+                            durationMs = liveDuration ?: it.durationMs,
+                            isPlaying = player.isPlaying
+                        )
+                    }
                 }
             }
         }
     }
 
     fun play(detail: WorkDetail, episodeIndex: Int = 0, startPositionMs: Long = 0L) {
+        pausePrewarm()
         val previousJob = activeJob
         val needsCoreCancellation = previousJob?.isActive == true
         val token = generation.incrementAndGet()
@@ -352,6 +398,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
         player.stop()
         requestStartedAt = SystemClock.elapsedRealtime()
         val episode = detail.episodes.getOrNull(activeEpisodeIndex)
+        LivePlaybackMetrics.beginEpisode(episode?.id.orEmpty())
         PlaybackDiagnostics.record("Stage=play_start; workId=" + detail.card.id +
             "; title=" + detail.card.title.take(100) + "; episodeCount=" + detail.episodes.size +
             "; " + detail.diagnosticSummary)
@@ -385,11 +432,23 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
                 // Native ResolvePlayback may block; it is intentionally not protected by the proxy mutex.
                 stage = "resolve_playback"
                 PlaybackDiagnostics.record("Stage=resolve_playback_start")
-                val raw = withContext(Dispatchers.IO) { core.resolvePlayback(episode.id, options.toString()) }
-                if (token != generation.get()) return@launch
-                PlaybackDiagnostics.record("Stage=resolve_playback_done; " + summarizeCoreJson(raw))
-                stage = "parse_variants"
-                val parsed = parseVariants(raw)
+                val prewarmKey = detail.card.id + "|" + episode.id
+                val warmedVariants = synchronized(prewarmedVariants) {
+                    prewarmedVariants.remove(prewarmKey)
+                        ?.takeIf { SystemClock.elapsedRealtime() - it.first in 0L..(4 * 60 * 1000L) }
+                        ?.second
+                }
+                val parsed = if (!warmedVariants.isNullOrEmpty()) {
+                    PlaybackDiagnostics.record("PREWARM_CACHE_HIT episodeIndex=" + activeEpisodeIndex + "; variants=" + warmedVariants.size)
+                    warmedVariants
+                } else {
+                    PlaybackDiagnostics.record("Stage=resolve_playback_start")
+                    val raw = withContext(Dispatchers.IO) { core.resolvePlayback(episode.id, options.toString()) }
+                    if (token != generation.get()) return@launch
+                    PlaybackDiagnostics.record("Stage=resolve_playback_done; " + summarizeCoreJson(raw))
+                    stage = "parse_variants"
+                    parseVariants(raw)
+                }
                 PlaybackDiagnostics.record("Stage=parse_variants_done; count=" + parsed.size)
                 if (parsed.isEmpty()) throw IllegalStateException("Core returned no playable variants")
                 // parseVariants already preserves selected_stream priority. Never re-sort here.
@@ -465,11 +524,137 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
         }.also { cancellationJob = it }
     }
 
-    fun seekTo(positionMs: Long) { player.seekTo(positionMs.coerceAtLeast(0L)) }
+    fun seekTo(positionMs: Long) {
+        val snapshot = mutableState.value
+        val duration = player.duration.takeIf {
+            it > 0L && it != androidx.media3.common.C.TIME_UNSET
+        } ?: snapshot.durationMs.takeIf { it > 0L }
+        val requested = positionMs.coerceAtLeast(0L)
+        val target = if (duration != null) requested.coerceAtMost(duration) else requested
+        player.seekTo(target)
+        update { it.copy(positionMs = target) }
+    }
+
+    fun setSleepTimer(timer: SleepTimer) {
+        sleepJob?.cancel()
+        sleepJob = null
+        val safeTimer = when (timer) {
+            is SleepTimer.Minutes -> SleepTimer.Minutes(timer.minutes.coerceIn(1, 24 * 60))
+            else -> timer
+        }
+        val deadline = (safeTimer as? SleepTimer.Minutes)?.let {
+            System.currentTimeMillis() + it.minutes * 60_000L
+        } ?: 0L
+        update { it.copy(sleepTimer = safeTimer, sleepAtEpochMs = deadline) }
+        if (safeTimer is SleepTimer.Minutes) {
+            sleepJob = scope.launch {
+                delay((deadline - System.currentTimeMillis()).coerceAtLeast(0L))
+                player.pause()
+                setSleepTimer(SleepTimer.Off)
+            }
+        }
+    }
+
     fun setSpeed(requested: Float) {
-        val speed = (requested * 10).toInt().coerceIn(5, 50) / 10f
+        val finite = requested.takeIf { it.isFinite() } ?: 1.0f
+        val speed = (kotlin.math.round(finite.coerceIn(0.5f, 5.0f) * 10f) / 10f).coerceIn(0.5f, 5.0f)
         player.setPlaybackSpeed(speed)
         update { it.copy(speed = speed) }
+    }
+
+    fun configurePlaybackLab(config: PlaybackLabConfig) {
+        labConfig = config.normalized()
+        mediaDiskCache.configure(labConfig)
+        if (!labConfig.prewarmEnabled) {
+            pausePrewarm()
+            update { it.copy(prewarmStatus = "自动预热已关闭", prewarmEpisodes = emptyList()) }
+        } else if (player.isPlaying) {
+            schedulePrewarm()
+        }
+    }
+
+    fun playbackLabStats(): PlaybackLabStats {
+        val entries = synchronized(prewarmedVariants) { prewarmedVariants.size }
+        val estimated = synchronized(prewarmedVariants) {
+            prewarmedVariants.values.sumOf { entry ->
+                entry.second.sumOf { variant -> variant.url.length.toLong() * 2L }
+            }
+        }
+        return mediaDiskCache.snapshot(entries, estimated)
+    }
+
+    fun clearPrewarmCache() {
+        pausePrewarm()
+        synchronized(prewarmedVariants) { prewarmedVariants.clear() }
+        update { it.copy(prewarmStatus = "已清除资源预热缓存", prewarmEpisodes = emptyList()) }
+    }
+
+    fun clearMediaDiskCache() {
+        scope.launch(Dispatchers.IO) { mediaDiskCache.clear() }
+    }
+
+    fun playbackMetricsSnapshot(): LivePlaybackMetrics.Snapshot = LivePlaybackMetrics.snapshot()
+
+    private fun pausePrewarm() {
+        prewarmJob?.cancel()
+        prewarmJob = null
+    }
+
+    private fun schedulePrewarm() {
+        pausePrewarm()
+        val config = labConfig.normalized()
+        if (!config.prewarmEnabled || !player.isPlaying) return
+        val detail = activeDetail ?: return
+        val baseEpisodeIndex = activeEpisodeIndex
+        val token = generation.get()
+        prewarmJob = scope.launch {
+            update { it.copy(prewarmStatus = "等待预热延时", prewarmEpisodes = emptyList()) }
+            delay(config.delaySeconds.coerceIn(0, 60) * 1_000L)
+            val lastIndex = minOf(detail.episodes.lastIndex, baseEpisodeIndex + config.resourceDepth.coerceIn(1, 5))
+            if (lastIndex <= baseEpisodeIndex) {
+                update { it.copy(prewarmStatus = "后续没有可预热剧集", prewarmEpisodes = emptyList()) }
+                return@launch
+            }
+            val prepared = mutableListOf<Int>()
+            for (index in (baseEpisodeIndex + 1)..lastIndex) {
+                if (token != generation.get() || !player.isPlaying || activeDetail?.card?.id != detail.card.id) break
+                val episode = detail.episodes.getOrNull(index) ?: continue
+                val key = detail.card.id + "|" + episode.id
+                val cached = synchronized(prewarmedVariants) {
+                    prewarmedVariants[key]?.takeIf { SystemClock.elapsedRealtime() - it.first in 0L..(4 * 60 * 1000L) }
+                }
+                if (cached != null) {
+                    prepared += index
+                    continue
+                }
+                update { it.copy(prewarmStatus = "正在准备第 " + (index + 1) + " 集的播放资源", prewarmEpisodes = prepared.toList()) }
+                try {
+                    val options = JSONObject().put("quality", "1080p")
+                        .put("capabilities", DecoderCapabilities.jsonCapabilities())
+                    val raw = withContext(Dispatchers.IO) { core.resolvePlayback(episode.id, options.toString()) }
+                    if (token != generation.get()) break
+                    val parsed = parseVariants(raw)
+                    if (parsed.isEmpty()) {
+                        PlaybackDiagnostics.record("PREWARM_EMPTY episodeIndex=" + index)
+                        continue
+                    }
+                    synchronized(prewarmedVariants) {
+                        prewarmedVariants[key] = SystemClock.elapsedRealtime() to parsed
+                    }
+                    prepared += index
+                    update { it.copy(prewarmStatus = "已准备 " + prepared.size + " 集播放资源", prewarmEpisodes = prepared.toList()) }
+                    PlaybackDiagnostics.record("PREWARM_DONE episodeIndex=" + index + "; variants=" + parsed.size)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Throwable) {
+                    PlaybackDiagnostics.recordThrowable("PREWARM_FAILED episodeIndex=" + index, error)
+                    update { it.copy(prewarmStatus = "资源预热失败：" + (error.message ?: error.javaClass.simpleName), prewarmEpisodes = prepared.toList()) }
+                }
+            }
+            if (token == generation.get()) {
+                update { it.copy(prewarmStatus = if (prepared.isEmpty()) "预热结束：未取得可复用资源" else "预热完成：" + prepared.size + " 集", prewarmEpisodes = prepared.toList()) }
+            }
+        }
     }
 
     fun setAutoPlayNext(enabled: Boolean) {
@@ -558,10 +743,13 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
         generation.incrementAndGet()
         activeJobGeneration.incrementAndGet()
         activeJob?.cancel()
+        sleepJob?.cancel()
+        pausePrewarm()
         runCatching { player.stop() }
         player.release()
         scope.cancel()
         coreControlScope.launch {
+            runCatching { mediaDiskCache.release() }
             runCatching { core.cancel() }
             runCatching { proxyMutex.withLock { core.stopMediaProxy() } }
             coreControlScope.cancel()
@@ -632,7 +820,9 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
         }
         val httpFactory = DefaultHttpDataSource.Factory().setConnectTimeoutMs(12_000).setReadTimeoutMs(20_000)
             .setAllowCrossProtocolRedirects(false).setDefaultRequestProperties(prepared.headers)
-        val dataFactory = DefaultDataSource.Factory(appContext, httpFactory)
+            .setTransferListener(LivePlaybackMetrics)
+        val upstreamFactory = DefaultDataSource.Factory(appContext, httpFactory)
+        val dataFactory = mediaDiskCache.wrap(upstreamFactory, prepared.url, variant.protected, prepared.headers)
         diagnosticStage = "media_source_create"
         PlaybackDiagnostics.record("Stage=media_source_create")
         val mediaSource = DefaultMediaSourceFactory(dataFactory).createMediaSource(MediaItem.fromUri(prepared.url))
@@ -858,6 +1048,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
     private fun fail(error: Throwable, layer: PlaybackFailureLayer) = fail("unspecified", error, layer)
 
     private fun fail(stage: String, error: Throwable, layer: PlaybackFailureLayer) {
+        if (layer == PlaybackFailureLayer.RESOURCE) mediaDiskCache.noteNetworkTrouble()
         val staged = error as? PlaybackStageException
         val effectiveStage = staged?.stageName ?: stage
         val effectiveError = staged?.cause ?: error
