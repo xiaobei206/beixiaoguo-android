@@ -1,0 +1,275 @@
+@file:OptIn(androidx.media3.common.util.UnstableApi::class)
+
+package com.beixiaoguo.player
+
+import android.content.Context
+import android.net.Uri
+import android.os.SystemClock
+import androidx.media3.common.C
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.TransferListener
+import androidx.media3.datasource.cache.Cache
+import androidx.media3.datasource.cache.CacheDataSink
+import androidx.media3.datasource.cache.CacheDataSource
+import androidx.media3.datasource.cache.CacheEvictor
+import androidx.media3.datasource.cache.CacheKeyFactory
+import androidx.media3.datasource.cache.CacheSpan
+import androidx.media3.datasource.cache.SimpleCache
+import java.io.File
+import java.security.MessageDigest
+import java.util.TreeSet
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * A bounded disk cache for direct, non-protected HTTPS media only.
+ *
+ * Rust Core protected variants always bypass this class and continue through the Core-owned
+ * loopback media proxy. We also bypass caching when request headers carry credentials. Cache
+ * keys are SHA-256 digests of a canonical URL, so signed query parameters are never written
+ * to the cache index as plaintext.
+ *
+ * ON_DEMAND keeps disk I/O disabled until a resource error opens a short recovery window.
+ * ACTIVE reads/writes the cache for eligible direct HTTPS media; OFF always uses the upstream.
+ */
+internal class PlaybackMediaCache(context: Context) {
+    companion object {
+        private const val MIB = 1024L * 1024L
+        private const val DISK_FRAGMENT_BYTES = 4L * MIB
+        private const val ON_DEMAND_WINDOW_MS = 5 * 60 * 1000L
+        private val transientQueryParameters = setOf(
+            "token", "access_token", "refresh_token", "signature", "sign", "sig",
+            "expires", "expire", "auth", "auth_key", "authorization", "credential",
+            "security-token", "hdnea", "__gda__",
+            "x-amz-signature", "x-amz-expires", "x-amz-credential", "x-amz-date", "x-amz-security-token",
+            "x-oss-signature", "x-oss-expires", "x-oss-credential", "x-oss-date", "x-oss-security-token",
+            "x-tos-signature", "x-tos-expires", "x-tos-credential", "x-tos-date", "x-tos-security-token",
+            "x-goog-signature", "x-goog-expires", "x-goog-credential", "x-goog-date", "x-goog-security-token"
+        )
+        private val credentialHeaderNames = setOf(
+            "authorization", "cookie", "proxy-authorization", "x-bxg-capability", "x-api-key"
+        )
+    }
+
+    private val directory = File(context.applicationContext.cacheDir, "beixiaoguo-clear-media")
+    @Volatile private var config = PlaybackLabConfig()
+    @Volatile private var diskWriteUntilElapsedMs = 0L
+    @Volatile private var diskError = ""
+    private val diskHitBytes = AtomicLong()
+    private val networkBytes = AtomicLong()
+    private val evictor = AdaptiveCacheEvictor(config.diskLimitMiB.toLong() * MIB)
+    private val cacheDelegate = lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        directory.mkdirs()
+        SimpleCache(directory, evictor)
+    }
+
+    private val networkCounter = object : TransferListener {
+        override fun onTransferInitializing(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) = Unit
+        override fun onTransferStart(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) = Unit
+        override fun onTransferEnd(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) = Unit
+        override fun onBytesTransferred(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean, bytesTransferred: Int) {
+            if (isNetwork && bytesTransferred > 0) networkBytes.addAndGet(bytesTransferred.toLong())
+        }
+    }
+
+    fun configure(next: PlaybackLabConfig) {
+        config = next.normalized()
+        evictor.updateMaxBytes(config.diskLimitMiB.toLong() * MIB)
+        diskError = ""
+        if (config.diskMode == DiskCacheMode.OFF || config.diskLimitMiB <= 0) {
+            diskWriteUntilElapsedMs = 0L
+        }
+    }
+
+    fun noteNetworkTrouble() {
+        if (config.diskMode == DiskCacheMode.ON_DEMAND && config.diskLimitMiB > 0) {
+            diskWriteUntilElapsedMs = SystemClock.elapsedRealtime() + ON_DEMAND_WINDOW_MS
+        }
+    }
+
+    private fun shouldUseDisk(): Boolean =
+        diskError.isBlank() && config.diskLimitMiB > 0 && when (config.diskMode) {
+            DiskCacheMode.OFF -> false
+            DiskCacheMode.ACTIVE -> true
+            DiskCacheMode.ON_DEMAND -> SystemClock.elapsedRealtime() < diskWriteUntilElapsedMs
+        }
+
+    private fun eligible(sourceUrl: String, protected: Boolean, headers: Map<String, String>): Boolean {
+        if (protected || !sourceUrl.startsWith("https://", ignoreCase = true)) return false
+        if (headers.keys.any { it.lowercase() in credentialHeaderNames }) return false
+        return true
+    }
+
+    /**
+     * The returned factory decides on each DataSource creation whether the current lab profile
+     * allows disk caching. The factory is lazy so SimpleCache initialization is done by Media3's
+     * loading thread, not on the UI thread. Protected loopback requests never enter this path.
+     */
+    fun wrap(
+        upstream: DataSource.Factory,
+        sourceUrl: String,
+        protected: Boolean,
+        headers: Map<String, String>
+    ): DataSource.Factory {
+        val measuredUpstream = object : DataSource.Factory {
+            override fun createDataSource(): DataSource = upstream.createDataSource().apply {
+                addTransferListener(networkCounter)
+            }
+        }
+        if (!eligible(sourceUrl, protected, headers)) return measuredUpstream
+
+        return object : DataSource.Factory {
+            override fun createDataSource(): DataSource {
+                if (!shouldUseDisk()) return measuredUpstream.createDataSource()
+                return try {
+                    val cache = cacheDelegate.value
+                    CacheDataSource.Factory()
+                        .setCache(cache)
+                        .setCacheKeyFactory(CacheKeyFactory { dataSpec ->
+                            dataSpec.key ?: canonicalCacheKey(dataSpec.uri.toString())
+                        })
+                        .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+                        .setUpstreamDataSourceFactory(measuredUpstream)
+                        .setCacheWriteDataSinkFactory(
+                            CacheDataSink.Factory()
+                                .setCache(cache)
+                                .setFragmentSize(DISK_FRAGMENT_BYTES)
+                        )
+                        .setEventListener(object : CacheDataSource.EventListener {
+                            override fun onCacheIgnored(reason: Int) {
+                                if (reason == CacheDataSource.CACHE_IGNORED_REASON_ERROR) {
+                                    diskError = "内部存储缓存异常；后续请求已旁路缓存"
+                                }
+                            }
+
+                            override fun onCachedBytesRead(cacheSizeBytes: Long, cachedBytesRead: Long) {
+                                if (cachedBytesRead > 0L) diskHitBytes.addAndGet(cachedBytesRead)
+                            }
+                        })
+                        .createDataSource()
+                } catch (error: Exception) {
+                    diskError = error.message ?: error.javaClass.simpleName
+                    measuredUpstream.createDataSource()
+                }
+            }
+        }
+    }
+
+    fun snapshot(resourceEntries: Int, resourceBytesEstimate: Long): PlaybackLabStats {
+        val initialized = cacheDelegate.isInitialized()
+        val diskUsed = if (initialized) runCatching { cacheDelegate.value.cacheSpace }.getOrDefault(0L) else 0L
+        val status = when {
+            diskError.isNotBlank() -> "缓存异常：已回退直读 HTTPS"
+            config.diskLimitMiB <= 0 -> "容量为 0：磁盘缓存已停用"
+            config.diskMode == DiskCacheMode.OFF -> "已关闭：不读写视频闪存"
+            config.diskMode == DiskCacheMode.ACTIVE -> "主动缓存：仅非受保护 HTTPS 媒体"
+            SystemClock.elapsedRealtime() < diskWriteUntilElapsedMs -> "按需介入：网络异常恢复窗口已开启"
+            else -> "按需待命：网络异常后才启用，受保护流始终旁路"
+        }
+        return PlaybackLabStats(
+            resourceCacheEntries = resourceEntries,
+            resourceCacheBytesEstimate = resourceBytesEstimate,
+            memoryTargetBytes = config.ramLimitMiB.toLong() * MIB,
+            memoryEffectiveBudgetBytes = 0L,
+            memoryAllocatedBytes = 0L,
+            memoryCachedBytes = 0L,
+            memoryCachedEpisodes = 0,
+            memoryHitBytes = 0L,
+            diskCacheInitialized = initialized,
+            diskUsedBytes = diskUsed,
+            diskLimitBytes = config.diskLimitMiB.toLong() * MIB,
+            diskHitBytes = diskHitBytes.get(),
+            networkBytes = networkBytes.get(),
+            prefetchedBytes = 0L,
+            diskStatus = status,
+            diskError = diskError
+        )
+    }
+
+    fun clear() {
+        if (!cacheDelegate.isInitialized()) {
+            diskHitBytes.set(0L)
+            networkBytes.set(0L)
+            return
+        }
+        runCatching {
+            val cache = cacheDelegate.value
+            cache.keys.toList().forEach { key -> cache.removeResource(key) }
+        }.onFailure { diskError = it.message ?: it.javaClass.simpleName }
+        diskHitBytes.set(0L)
+        networkBytes.set(0L)
+    }
+
+    fun release() {
+        if (cacheDelegate.isInitialized()) runCatching { cacheDelegate.value.release() }
+    }
+
+    private fun canonicalCacheKey(raw: String): String {
+        val canonical = runCatching {
+            val uri = Uri.parse(raw)
+            val names = uri.queryParameterNames
+            val builder = if (names.any { it.lowercase() in transientQueryParameters }) {
+                uri.buildUpon().clearQuery().encodedFragment(null).also { out ->
+                    names.filterNot { it.lowercase() in transientQueryParameters }.sorted().forEach { name ->
+                        uri.getQueryParameters(name).forEach { value -> out.appendQueryParameter(name, value) }
+                    }
+                }.build()
+            } else {
+                uri.buildUpon().encodedFragment(null).build()
+            }
+            builder.toString()
+        }.getOrDefault(raw.substringBefore('#'))
+        val digest = MessageDigest.getInstance("SHA-256").digest(canonical.toByteArray(Charsets.UTF_8))
+        return "bxg:" + digest.joinToString("") { "%02x".format(it) }
+    }
+
+    private inner class AdaptiveCacheEvictor(initialLimitBytes: Long) : CacheEvictor {
+        @Volatile private var maxBytes = initialLimitBytes.coerceAtLeast(0L)
+        @Volatile private var currentBytes = 0L
+        private val lru = TreeSet<CacheSpan> { left, right ->
+            val age = left.lastTouchTimestamp.compareTo(right.lastTouchTimestamp)
+            if (age != 0) age else left.compareTo(right)
+        }
+
+        fun updateMaxBytes(value: Long) {
+            maxBytes = value.coerceAtLeast(0L)
+        }
+
+        override fun onCacheInitialized() = Unit
+
+        override fun onStartFile(cache: Cache, key: String, position: Long, length: Long) {
+            val requested = if (length > 0L && length != C.LENGTH_UNSET.toLong()) length else DISK_FRAGMENT_BYTES
+            evict(cache, requested)
+        }
+
+        override fun onSpanAdded(cache: Cache, span: CacheSpan) {
+            if (lru.add(span)) currentBytes += span.length
+            evict(cache, 0L)
+        }
+
+        override fun onSpanRemoved(cache: Cache, span: CacheSpan) {
+            lru.remove(span)
+            currentBytes = (currentBytes - span.length).coerceAtLeast(0L)
+        }
+
+        override fun onSpanTouched(cache: Cache, oldSpan: CacheSpan, newSpan: CacheSpan) {
+            onSpanRemoved(cache, oldSpan)
+            onSpanAdded(cache, newSpan)
+        }
+
+        override fun requiresCacheSpanTouches(): Boolean = true
+
+        private fun evict(cache: Cache, requestedBytes: Long) {
+            val skipped = ArrayList<CacheSpan>()
+            var attempts = lru.size
+            while (currentBytes + requestedBytes > maxBytes && attempts > 0) {
+                val oldest = lru.pollFirst() ?: break
+                val before = currentBytes
+                runCatching { cache.removeSpan(oldest) }
+                if (currentBytes >= before) skipped += oldest
+                attempts--
+            }
+            lru.addAll(skipped)
+        }
+    }
+}
