@@ -101,6 +101,25 @@ class CoreCatalogTest {
         assertTrue(RankGroupFallbackPolicy.fallbackGroups().all { it.isFallback })
     }
 
+    @Test fun shortSearchExpansionOnlyRunsForEmptyFirstPageAndMatchingSuggestions() {
+        assertTrue(CatalogSearchExpansion.shouldExpand("伪人", "", emptyList()))
+        assertFalse(CatalogSearchExpansion.shouldExpand("伪人", "cursor", emptyList()))
+        assertFalse(CatalogSearchExpansion.shouldExpand("伪人", "", listOf(WorkCard("1", "伪人降临"))))
+        assertEquals(
+            listOf("伪人降临", "降临伪人"),
+            CatalogSearchExpansion.matchingTerms("伪人", listOf("伪人降临", "降临伪人", "其他剧名", "伪人降临"))
+        )
+    }
+
+    @Test fun seasonOrderNumbersFullTitleRowsAndTreatsUnnumberedSeasonAsFirst() {
+        val seasons = listOf(
+            WorkCard(id = "s2", title = "伪人降临第二季"),
+            WorkCard(id = "s1", title = "伪人降临"),
+            WorkCard(id = "s3", title = "伪人降临第三季"),
+        )
+        assertEquals(listOf("s1", "s2", "s3"), CatalogSeasonOrder.order(seasons).map { it.id })
+    }
+
     @Test fun searchPageParserReadsCoreCatalogPageAndCursor() {
         val page = CatalogSearchPayloadParser.parsePage(
             """{"items":[{"id":"42","title":"测试短剧","cover_url":"https://img.invalid/a.jpg","episode_count":24}],"cursor":"30","has_more":true}"""

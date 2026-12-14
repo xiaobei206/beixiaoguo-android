@@ -178,7 +178,7 @@ internal class RamCachingDataSource(
     private val listeners = CopyOnWriteArrayList<TransferListener>()
     private var originalSpec: DataSpec? = null
     private var currentPosition = 0L
-    private var bytesRemaining = C.LENGTH_UNSET
+    private var bytesRemaining = C.LENGTH_UNSET.toLong()
     private var upstream: DataSource? = null
     private var opened = false
 
@@ -193,7 +193,7 @@ internal class RamCachingDataSource(
         originalSpec = dataSpec
         currentPosition = dataSpec.position
         opened = true
-        if (dataSpec.length != C.LENGTH_UNSET) {
+        if (dataSpec.length != C.LENGTH_UNSET.toLong()) {
             bytesRemaining = dataSpec.length
             return bytesRemaining
         }
@@ -208,7 +208,7 @@ internal class RamCachingDataSource(
             val length = source.open(dataSpec)
             upstream = source
             bytesRemaining = length
-            if (length != C.LENGTH_UNSET) cache.setResourceLength(resourceKey, scopeKey, dataSpec.position + length)
+            if (length != C.LENGTH_UNSET.toLong()) cache.setResourceLength(resourceKey, scopeKey, dataSpec.position + length)
             length
         } catch (error: IOException) {
             runCatching { source.close() }
@@ -223,7 +223,7 @@ internal class RamCachingDataSource(
         if (!opened) throw IllegalStateException("DataSource is not open")
         if (length == 0) return 0
         if (bytesRemaining == 0L) return C.RESULT_END_OF_INPUT
-        val allowed = if (bytesRemaining == C.LENGTH_UNSET) length else min(length.toLong(), bytesRemaining).toInt()
+        val allowed = if (bytesRemaining == C.LENGTH_UNSET.toLong()) length else min(length.toLong(), bytesRemaining).toInt()
         if (allowed <= 0) return C.RESULT_END_OF_INPUT
 
         val cached = cache.read(resourceKey, scopeKey, currentPosition, buffer, offset, allowed)
@@ -252,7 +252,7 @@ internal class RamCachingDataSource(
     override fun close() {
         opened = false
         originalSpec = null
-        bytesRemaining = C.LENGTH_UNSET
+        bytesRemaining = C.LENGTH_UNSET.toLong()
         closeUpstream()
     }
 
@@ -266,7 +266,7 @@ internal class RamCachingDataSource(
         listeners.forEach(source::addTransferListener)
         val length = source.open(adjusted)
         upstream = source
-        if (bytesRemaining == C.LENGTH_UNSET && length != C.LENGTH_UNSET) {
+        if (bytesRemaining == C.LENGTH_UNSET.toLong() && length != C.LENGTH_UNSET.toLong()) {
             bytesRemaining = length
             cache.setResourceLength(resourceKey, scopeKey, currentPosition + length)
         }
@@ -282,6 +282,6 @@ internal class RamCachingDataSource(
 
     private fun advance(count: Int) {
         currentPosition += count
-        if (bytesRemaining != C.LENGTH_UNSET) bytesRemaining = (bytesRemaining - count).coerceAtLeast(0L)
+        if (bytesRemaining != C.LENGTH_UNSET.toLong()) bytesRemaining = (bytesRemaining - count).coerceAtLeast(0L)
     }
 }

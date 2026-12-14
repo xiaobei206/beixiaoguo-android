@@ -131,7 +131,31 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
     val client = remember { CoreClientProvider.get(context) }
     val library = remember { LocalLibraryStore(context) }
     val repository = remember { CoreCatalogRepository(client, library, PlaybackDiagnostics::record) }
-    val engine = remember { CorePlaybackEngine(context, client) }
+    val engine = remember(repository) {
+        CorePlaybackEngine(context, client, resolveNextSeason = { current ->
+            val seasons = repository.seriesSeasons(current.card)
+            val currentIndex = seasons.indexOfFirst { it.id == current.card.id }
+            if (currentIndex < 0 || currentIndex + 1 >= seasons.size) {
+                null
+            } else {
+                var nextDetail: WorkDetail? = null
+                for (season in seasons.drop(currentIndex + 1)) {
+                    val candidate = try {
+                        repository.detail(season)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    if (candidate != null && candidate.episodes.any { it.playable }) {
+                        nextDetail = candidate
+                        break
+                    }
+                }
+                nextDetail
+            }
+        })
+    }
     val playback by engine.state.collectAsState()
     val router = remember { AppRouter() }
     val scope = rememberCoroutineScope()
@@ -154,6 +178,10 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
 
     // Shared active detail (for danmaku & progress tracking).
     var activeDetail by remember { mutableStateOf<WorkDetail?>(null) }
+    engine.onAutoSeasonChanged = { nextSeason ->
+        if (playerPresented) formalPlayerDetail = nextSeason
+        activeDetail = nextSeason
+    }
     var danmakuComments by remember { mutableStateOf<List<DanmakuComment>>(emptyList()) }
     var danmakuEnabled by rememberSaveable { mutableStateOf(library.booleanSetting("danmaku_enabled", true)) }
     var followUpNotices by remember { mutableStateOf<List<FollowUpNotice>>(emptyList()) }

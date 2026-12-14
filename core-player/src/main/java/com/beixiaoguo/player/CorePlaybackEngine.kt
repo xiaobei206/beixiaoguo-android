@@ -255,7 +255,11 @@ private class PlaybackStageException(val stageName: String, cause: Throwable) :
     IllegalStateException(cause.message ?: cause.javaClass.simpleName, cause)
 
 @OptIn(UnstableApi::class)
-class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
+class CorePlaybackEngine(
+    context: Context,
+    private val core: BeixiaoguoClient,
+    private val resolveNextSeason: suspend (WorkDetail) -> WorkDetail? = { null },
+) {
     private val appContext = context.applicationContext
     val player: ExoPlayer = ExoPlayer.Builder(appContext).build()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -275,6 +279,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
     private val mutableState = MutableStateFlow(PlaybackSnapshot())
     val state: StateFlow<PlaybackSnapshot> = mutableState.asStateFlow()
     private var activeDetail: WorkDetail? = null
+    @Volatile var onAutoSeasonChanged: ((WorkDetail) -> Unit)? = null
     private var activeEpisodeIndex = 0
     private var variants: List<PlaybackVariant> = emptyList()
     private var activeVariantIndex = 0
@@ -302,7 +307,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
                 update { it.copy(status = next, positionMs = player.currentPosition.coerceAtLeast(0L), durationMs = player.duration.takeIf { d -> d > 0 } ?: it.durationMs) }
                 PlaybackDiagnostics.record("Player state=" + next)
                 if (playbackState == Player.STATE_ENDED) {
-                    // Guard against duplicate ENDED callbacks cascading through many episodes.
+                    // Guard against duplicate ENDED callbacks cascading through episodes/seasons.
                     val token = generation.get()
                     if (endedHandledGeneration == token) return
                     endedHandledGeneration = token
@@ -314,14 +319,31 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
                     val detail = activeDetail ?: return
                     val endedIndex = activeEpisodeIndex
                     val nextIndex = endedIndex + 1
-                    if (nextIndex < detail.episodes.size) {
-                        scope.launch {
-                            delay(250)
-                            if (token == generation.get() && activeEpisodeIndex == endedIndex &&
-                                autoPlayNextEnabled && player.playbackState == Player.STATE_ENDED) {
-                                play(detail, nextIndex)
-                            }
+                    scope.launch {
+                        delay(250)
+                        if (token != generation.get() || activeEpisodeIndex != endedIndex ||
+                            !autoPlayNextEnabled || player.playbackState != Player.STATE_ENDED) return@launch
+                        if (nextIndex < detail.episodes.size) {
+                            play(detail, nextIndex)
+                            return@launch
                         }
+                        val nextSeason = try {
+                            resolveNextSeason(detail)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (error: Throwable) {
+                            PlaybackDiagnostics.recordThrowable("PLAYBACK_NEXT_SEASON_FAILED", error)
+                            null
+                        } ?: return@launch
+                        if (token != generation.get() || activeEpisodeIndex != endedIndex ||
+                            !autoPlayNextEnabled || player.playbackState != Player.STATE_ENDED ||
+                            nextSeason.episodes.isEmpty()) return@launch
+                        val firstPlayable = nextSeason.episodes.indexOfFirst { it.playable }
+                        if (firstPlayable < 0) return@launch
+                        onAutoSeasonChanged?.invoke(nextSeason)
+                        PlaybackDiagnostics.record("PLAYBACK_AUTO_NEXT_SEASON workId=" + nextSeason.card.id +
+                            "; episodeIndex=" + firstPlayable)
+                        play(nextSeason, firstPlayable)
                     }
                 }
             }

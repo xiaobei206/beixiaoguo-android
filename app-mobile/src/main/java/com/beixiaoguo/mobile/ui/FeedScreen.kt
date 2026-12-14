@@ -37,6 +37,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -90,6 +91,11 @@ fun FeedScreen(
 ) {
     val scope = rememberCoroutineScope()
     val seekPreview = remember { SeekPreviewState() }
+    LaunchedEffect(cards.size) {
+        if (cards.isNotEmpty() && pagerState.currentPage >= cards.size) {
+            pagerState.scrollToPage(cards.lastIndex)
+        }
+    }
     val selectedCard = cards.getOrNull(pagerState.currentPage)
     var feedSeekFraction by remember(playback.episodeId) { mutableStateOf<Float?>(null) }
     val isFav = remember(selectedCard?.hardKey, libraryRevision) {
@@ -165,9 +171,9 @@ fun FeedScreen(
         VerticalPager(
             state = pagerState,
             modifier = Modifier.fillMaxSize(),
-            key = { index -> cards[index].hardKey },
+            key = { index -> cards.getOrNull(index)?.hardKey ?: "feed-stale-page-$index" },
         ) { page ->
-            val card = cards[page]
+            val card = cards.getOrNull(page) ?: return@VerticalPager
             val isCurrent = page == pagerState.currentPage
             Box(
                 Modifier
