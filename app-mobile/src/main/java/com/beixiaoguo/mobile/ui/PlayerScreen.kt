@@ -878,7 +878,7 @@ private fun SpeedPickerBody(currentSpeed: Float, onSpeedChange: (Float) -> Unit,
 
 enum class PlayerToolAction { SLEEP_TIMER, PLAYBACK_LAB, CAST_HANDOFF, IN_PLAYER_SEARCH, UPDATE, RESET_ANONYMOUS_DEVICE, LICENSES, ABOUT, STATS }
 
-private enum class MorePage { MAIN, SPEED, QUALITY, TOOLS }
+private enum class MorePage { MAIN, SPEED, QUALITY }
 
 @Composable
 private fun PlayerMoreMenu(
@@ -947,9 +947,16 @@ private fun PlayerMoreMenu(
                         onClick = { close(); onOpenTool(PlayerToolAction.SLEEP_TIMER) },
                     )
                     DropdownMenuItem(
-                        text = { Text("播放工具与设置") },
-                        leadingIcon = { Icon(Icons.Filled.MoreHoriz, contentDescription = null) },
-                        onClick = { page = MorePage.TOOLS },
+                        text = { Text("自建投屏 / 接力播放") },
+                        onClick = { close(); onOpenTool(PlayerToolAction.CAST_HANDOFF) },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("播放中搜索") },
+                        onClick = { close(); onOpenTool(PlayerToolAction.IN_PLAYER_SEARCH) },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("播放诊断") },
+                        onClick = { close(); onOpenTool(PlayerToolAction.STATS) },
                     )
                 }
                 MorePage.SPEED -> {
@@ -976,23 +983,7 @@ private fun PlayerMoreMenu(
                         )
                     }
                 }
-                MorePage.TOOLS -> {
-                    DropdownMenuItem(
-                        text = { Text("播放工具与设置", fontWeight = FontWeight.SemiBold) },
-                        leadingIcon = { Icon(Icons.AutoMirrored.Filled.ArrowBackIos, contentDescription = null, modifier = Modifier.size(16.dp)) },
-                        onClick = { page = MorePage.MAIN },
-                    )
-                    HorizontalDivider()
-                    DropdownMenuItem(text = { Text("播放实验室") }, onClick = { close(); onOpenTool(PlayerToolAction.PLAYBACK_LAB) })
-                    DropdownMenuItem(text = { Text("自建投屏 / 接力播放") }, onClick = { close(); onOpenTool(PlayerToolAction.CAST_HANDOFF) })
-                    DropdownMenuItem(text = { Text("播放中搜索") }, onClick = { close(); onOpenTool(PlayerToolAction.IN_PLAYER_SEARCH) })
-                    DropdownMenuItem(text = { Text("Stats for nerds / 播放诊断") }, onClick = { close(); onOpenTool(PlayerToolAction.STATS) })
-                    HorizontalDivider()
-                    DropdownMenuItem(text = { Text("立即更新") }, onClick = { close(); onOpenTool(PlayerToolAction.UPDATE) })
-                    DropdownMenuItem(text = { Text("更换匿名设备") }, onClick = { close(); onOpenTool(PlayerToolAction.RESET_ANONYMOUS_DEVICE) })
-                    DropdownMenuItem(text = { Text("第三方许可证") }, onClick = { close(); onOpenTool(PlayerToolAction.LICENSES) })
-                    DropdownMenuItem(text = { Text("关于贝小果") }, onClick = { close(); onOpenTool(PlayerToolAction.ABOUT) })
-                }
+
             }
         }
     }
