@@ -647,7 +647,7 @@ class CorePlaybackEngine(
         prewarmJob = scope.launch {
             update { it.copy(prewarmStatus = "等待预热延时", prewarmEpisodes = emptyList()) }
             delay(config.delaySeconds.coerceIn(0, 60) * 1_000L)
-            val lastIndex = minOf(detail.episodes.lastIndex, baseEpisodeIndex + config.resourceDepth.coerceIn(1, 5))
+            val lastIndex = minOf(detail.episodes.lastIndex, baseEpisodeIndex + config.resourceDepth.coerceIn(1, 10))
             if (lastIndex <= baseEpisodeIndex) {
                 update { it.copy(prewarmStatus = "后续没有可预热剧集", prewarmEpisodes = emptyList()) }
                 return@launch
