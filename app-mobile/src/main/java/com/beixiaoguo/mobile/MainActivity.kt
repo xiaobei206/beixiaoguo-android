@@ -70,6 +70,7 @@ import com.beixiaoguo.domain.FollowUpNotice
 import com.beixiaoguo.domain.LocalLibraryStore
 import com.beixiaoguo.domain.WorkCard
 import com.beixiaoguo.domain.WorkDetail
+import com.beixiaoguo.mobile.AppUpdater
 import com.beixiaoguo.mobile.ui.AppRoute
 import com.beixiaoguo.mobile.ui.AppRouter
 import com.beixiaoguo.mobile.ui.AppTab
@@ -561,6 +562,22 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
                     },
                     onToggleFavorite = { library.toggleFavorite(it); libraryRevision++ },
                     onOpenSeriesDetail = { router.openSeries(it) },
+                    onOpenTool = { action ->
+                        when (action) {
+                            PlayerToolAction.SLEEP_TIMER -> showSleepTimer = true
+                            PlayerToolAction.PLAYBACK_LAB -> showPlaybackLab = true
+                            PlayerToolAction.CAST_HANDOFF -> {
+                                if (activeDetail != null) showCastDialog = true
+                                else handoffNotice = "当前没有可接力的播放内容。"
+                            }
+                            PlayerToolAction.IN_PLAYER_SEARCH -> showPlayerSearch = true
+                            PlayerToolAction.UPDATE -> checkForUpdates()
+                            PlayerToolAction.RESET_ANONYMOUS_DEVICE -> resetAnonymousDevice()
+                            PlayerToolAction.LICENSES -> showLicensePanel()
+                            PlayerToolAction.ABOUT -> showAbout = true
+                            PlayerToolAction.STATS -> showStats = true
+                        }
+                    },
                     onClose = {
                         playerPresented = false
                         engine.pause()
@@ -590,6 +607,135 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
                 }) { Text("查看作品") }
             },
             dismissButton = { TextButton(onClick = { followUpNotices = emptyList() }) { Text("知道了") } },
+        )
+    }
+
+    if (showPlaybackLab) {
+        PlaybackLabDialog(context, playbackLabStore, engine, onDismiss = { showPlaybackLab = false })
+    }
+
+    if (showCastDialog && activeDetail != null) {
+        CastHandoffDialog(
+            context = context,
+            detail = activeDetail!!,
+            playback = playback,
+            onDismiss = { showCastDialog = false }
+        )
+    }
+
+    if (showPlayerSearch) {
+        SearchInPlayerDialog(
+            repository = repository,
+            onSelect = { card ->
+                showPlayerSearch = false
+                scope.launch {
+                    try {
+                        val detail = repository.detail(card)
+                        if (detail.episodes.isEmpty()) error("目标作品没有可播放剧集")
+                        val resume = library.progress(card)
+                        launchFormalPlayer(detail, resume?.episodeIndex ?: 0, resume?.positionMs ?: 0L)
+                    } catch (error: Throwable) {
+                        handoffNotice = "搜索后切换播放失败：" + (error.message ?: error.javaClass.simpleName)
+                    }
+                }
+            },
+            onDismiss = { showPlayerSearch = false }
+        )
+    }
+
+    if (showUpdateResult) {
+        AlertDialog(
+            onDismissRequest = { if (!updateBusy) showUpdateResult = false },
+            title = { Text("立即更新") },
+            text = {
+                Column(Modifier.heightIn(max = 460.dp).verticalScroll(rememberScrollState())) {
+                    Text(if (updateBusy) "正在检查…" else updateMessage)
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(updateUrl))) }
+                    if (!updateBusy) showUpdateResult = false
+                }) { Text("打开 GitHub Release") }
+            },
+            dismissButton = { TextButton(onClick = { if (!updateBusy) showUpdateResult = false }) { Text("关闭") } }
+        )
+    }
+
+    if (showResetResult) {
+        AlertDialog(
+            onDismissRequest = { showResetResult = false },
+            title = { Text("更换匿名设备") },
+            text = { Text(resetMessage) },
+            confirmButton = { TextButton(onClick = { showResetResult = false }) { Text("确定") } }
+        )
+    }
+
+    if (showSleepTimer) {
+        val choices: List<Pair<SleepTimer, String>> = listOf(
+            SleepTimer.Off to "不开启",
+            SleepTimer.EndOfEpisode to "播完本集自动停止"
+        ) + listOf(15, 30, 60, 90).map { SleepTimer.Minutes(it) to (it.toString() + " 分钟后停止") }
+        AlertDialog(
+            onDismissRequest = { showSleepTimer = false },
+            title = { Text("定时关闭") },
+            text = {
+                Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
+                    val currentTimerLabel = when (val timer = playback.sleepTimer) {
+                        SleepTimer.Off -> "未开启"
+                        SleepTimer.EndOfEpisode -> "播完本集"
+                        is SleepTimer.Minutes -> timer.minutes.toString() + " 分钟"
+                    }
+                    Text("当前：" + currentTimerLabel)
+                    choices.forEach { (timer, label) ->
+                        TextButton(onClick = { engine.setSleepTimer(timer); showSleepTimer = false }) { Text(label) }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showSleepTimer = false }) { Text("关闭") } }
+        )
+    }
+
+    if (showStats) {
+        AlertDialog(
+            onDismissRequest = { showStats = false },
+            title = { Text("Stats for nerds") },
+            text = {
+                Column(Modifier.heightIn(max = 480.dp).verticalScroll(rememberScrollState())) {
+                    LivePlaybackStatsPanel(engine, playback)
+                }
+            },
+            confirmButton = { TextButton(onClick = { showStats = false }) { Text("关闭") } }
+        )
+    }
+
+    if (showAbout) {
+        AlertDialog(
+            onDismissRequest = { showAbout = false },
+            title = { Text("关于贝小果") },
+            text = {
+                Text("贝小果 Android\n版本：0.1.16 · Build 17\n\n基于自有 Rust Core 的短剧播放客户端。投屏、接力与电视接收端需处于可互相发现的同一局域网。")
+            },
+            confirmButton = { TextButton(onClick = { showAbout = false }) { Text("知道了") } },
+            dismissButton = { TextButton(onClick = { showAbout = false; showLicensePanel() }) { Text("第三方许可证") } }
+        )
+    }
+
+    if (showLicense) {
+        AlertDialog(
+            onDismissRequest = { showLicense = false },
+            title = { Text("第三方许可证与声明") },
+            text = { Text(licenseText, Modifier.heightIn(max = 480.dp).verticalScroll(rememberScrollState())) },
+            confirmButton = { TextButton(onClick = { showLicense = false }) { Text("关闭") } }
+        )
+    }
+
+    if (handoffNotice.isNotBlank()) {
+        AlertDialog(
+            onDismissRequest = { handoffNotice = "" },
+            title = { Text("设备与播放通知") },
+            text = { Text(handoffNotice) },
+            confirmButton = { TextButton(onClick = { handoffNotice = "" }) { Text("确定") } }
         )
     }
 }
