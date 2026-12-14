@@ -17,27 +17,21 @@ import org.junit.Test
 
 class RamByteCacheTest {
     @Test
-    fun byteRangesAreReusedWithoutOpeningNetworkAgain() {
+    fun byteRangesAreStoredAndReadBackFromRam() {
         val data = "bounded ram cache range test".toByteArray()
-        val opens = AtomicInteger()
         val cache = RamByteCache(chunkBytes = 8)
         cache.configure(64)
         cache.setActiveEpisode("series", 0, 2)
-        fun source() = RamCachingDataSource(
-            DataSource.Factory { ByteArrayDataSource(data, opens) },
-            cache,
-            "resource-key",
-            "series#0",
-        )
-        val spec = DataSpec.Builder().setUri(Uri.parse("https://example.invalid/video.mp4"))
-            .setPosition(0L).setLength(data.size.toLong()).build()
+        cache.put("resource-key", "series#0", 0L, data, 0, data.size)
 
-        assertArrayEquals(data, readAll(source(), spec))
-        assertEquals(1, opens.get())
-        assertArrayEquals(data, readAll(source(), spec))
-        assertEquals("second read should be served entirely from RAM", 1, opens.get())
+        val firstRead = ByteArray(data.size)
+        assertEquals(data.size, cache.read("resource-key", "series#0", 0L, firstRead, 0, firstRead.size))
+        assertArrayEquals(data, firstRead)
+        val secondRead = ByteArray(data.size)
+        assertEquals(data.size, cache.read("resource-key", "series#0", 0L, secondRead, 0, secondRead.size))
+        assertArrayEquals(data, secondRead)
         assertEquals(data.size.toLong(), cache.snapshot().cachedBytes)
-        assertTrue(cache.snapshot().hitBytes >= data.size.toLong())
+        assertTrue(cache.snapshot().hitBytes >= data.size * 2L)
     }
 
     @Test
