@@ -67,6 +67,8 @@ import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Replay10
 import androidx.compose.material.icons.filled.ScreenRotation
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Cast
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.Speed
@@ -747,6 +749,12 @@ private fun PlayerTopBar(
                 IconButton(onClick = onToggleTabletEpisodes) {
                     Icon(Icons.Filled.GridView, contentDescription = "选集", tint = Color.White)
                 }
+            }
+            IconButton(onClick = { onOpenTool(PlayerToolAction.IN_PLAYER_SEARCH) }) {
+                Icon(Icons.Filled.Search, contentDescription = "播放中搜索", tint = Color.White)
+            }
+            IconButton(onClick = { onOpenTool(PlayerToolAction.CAST_HANDOFF) }) {
+                Icon(Icons.Filled.Cast, contentDescription = "投屏与接力", tint = Color.White)
             }
             PlayerMoreMenu(
                 playback = playback,
