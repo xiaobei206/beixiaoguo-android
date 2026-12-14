@@ -615,7 +615,7 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
     }
 
     if (showPlaybackLab) {
-        PlaybackLabDialog(context, playbackLabStore, engine, onDismiss = { showPlaybackLab = false })
+        PlaybackLabDialog(store = playbackLabStore, engine = engine, onDismiss = { showPlaybackLab = false })
     }
 
     if (showCastDialog && activeDetail != null) {
@@ -714,14 +714,12 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
     }
 
     if (showAbout) {
-        AlertDialog(
-            onDismissRequest = { showAbout = false },
-            title = { Text("关于贝小果") },
-            text = {
-                Text("贝小果 Android\n版本：0.1.17 · Build 18\n\n基于自有 Rust Core 的短剧播放客户端。投屏、接力与电视接收端需处于可互相发现的同一局域网。")
+        AboutDialog(
+            onOpenLicenses = {
+                showAbout = false
+                showLicensePanel()
             },
-            confirmButton = { TextButton(onClick = { showAbout = false }) { Text("知道了") } },
-            dismissButton = { TextButton(onClick = { showAbout = false; showLicensePanel() }) { Text("第三方许可证") } }
+            onDismiss = { showAbout = false },
         )
     }
 
