@@ -138,6 +138,8 @@ fun requestSeekPreviewFrame(state: SeekPreviewState, scope: CoroutineScope) {
         }
         runCatching {
             PixelCopy.request(surface, frame, callback, Handler(Looper.getMainLooper()))
+        }.onFailure {
+            if (!frame.isRecycled) frame.recycle()
         }
     }
 }
