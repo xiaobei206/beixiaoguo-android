@@ -557,7 +557,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
 
     fun setSpeed(requested: Float) {
         val finite = requested.takeIf { it.isFinite() } ?: 1.0f
-        val speed = (kotlin.math.round(finite.coerceIn(0.5f, 5.0f) * 10f) / 10f).coerceIn(0.5f, 5.0f)
+        val speed = (kotlin.math.round(finite.coerceIn(0.5f, 5.0f) * 100f) / 100f).coerceIn(0.5f, 5.0f)
         player.setPlaybackSpeed(speed)
         update { it.copy(speed = speed) }
     }
