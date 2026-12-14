@@ -879,6 +879,7 @@ class CoreCatalogRepository(
     private val followUpScanMutex = Mutex()
     private val detailLoadCoordinator = DetailLoadCoordinator<WorkDetail>()
     private val shortRankCursors = ConcurrentHashMap<String, String>()
+    private val searchStrategies = ConcurrentHashMap<String, String>()
 
     suspend fun discover(channel: String = "推荐"): List<WorkCard> = discoverPage(channel, "").items
 
@@ -926,54 +927,111 @@ class CoreCatalogRepository(
             require(cursor.length <= 1024) { "Search cursor is too long" }
 
             val started = android.os.SystemClock.elapsedRealtime()
+            val queryKey = q.lowercase(Locale.ROOT)
             try {
                 ensureReady()
                 library.recordSearch(q)
-                // Request the Core's short-play result tab explicitly. The convenience
-                // SearchCatalog call does not expose Filters, which made this UI depend
-                // on the upstream default tab selection.
-                val options = JSONObject()
-                    .put("Query", q)
-                    .put("Cursor", cursor)
-                    .put("PageSize", pageSize)
-                    .put("Filters", JSONArray().put("content_type_short_play"))
                 diagnostic("CATALOG_SEARCH_START queryChars=" + q.length +
-                    "; cursorLength=" + cursor.length + "; pageSize=" + pageSize +
-                    "; filter=content_type_short_play")
-                val raw = core.searchCatalogWithOptions(options.toString())
-                diagnostic("CATALOG_SEARCH_RAW " + DiagnosticPayloadSummary.summarizeJson(raw))
-                val filteredPage = runCatching { CatalogSearchPayloadParser.parsePage(raw) }
-                    .onFailure { diagnosticError("CATALOG_SEARCH_FILTERED_PARSE_FAILED", it) }
-                    .getOrNull()
-                val page = if (filteredPage == null || filteredPage.items.isEmpty()) {
-                    diagnostic("CATALOG_SEARCH_FILTERED_EMPTY; trying unfiltered Core search")
-                    val fallbackPage = runCatching {
-                        val fallbackRaw = core.searchCatalog(q, cursor, pageSize)
-                        diagnostic("CATALOG_SEARCH_UNFILTERED_RAW " + DiagnosticPayloadSummary.summarizeJson(fallbackRaw))
-                        CatalogSearchPayloadParser.parsePage(fallbackRaw)
-                    }.onFailure {
-                        diagnosticError("CATALOG_SEARCH_UNFILTERED_FALLBACK_FAILED", it)
-                    }.getOrNull()
-                    when {
-                        fallbackPage != null &&
-                            (filteredPage == null || fallbackPage.items.isNotEmpty() || fallbackPage.hasMore) -> fallbackPage
-                        filteredPage != null -> filteredPage
-                        else -> throw IllegalStateException("Both filtered and unfiltered Core search responses were unrecognized")
+                    "; cursorLength=" + cursor.length + "; pageSize=" + pageSize)
+
+                fun callStrategy(strategy: String): CatalogPage? = runCatching {
+                    val raw = when (strategy) {
+                        "snake_tab_series" -> core.searchCatalogWithOptions(
+                            JSONObject().put("query", q).put("cursor", cursor)
+                                .put("page_size", pageSize).put("tab", "剧集").toString()
+                        )
+                        "pascal_tab_series" -> core.searchCatalogWithOptions(
+                            JSONObject().put("Query", q).put("Cursor", cursor)
+                                .put("PageSize", pageSize).put("Tab", "剧集").toString()
+                        )
+                        "snake_short_play" -> core.searchCatalogWithOptions(
+                            JSONObject().put("query", q).put("cursor", cursor)
+                                .put("page_size", pageSize)
+                                .put("filters", JSONArray().put("content_type_short_play")).toString()
+                        )
+                        "pascal_short_play" -> core.searchCatalogWithOptions(
+                            JSONObject().put("Query", q).put("Cursor", cursor)
+                                .put("PageSize", pageSize)
+                                .put("Filters", JSONArray().put("content_type_short_play")).toString()
+                        )
+                        else -> core.searchCatalog(q, cursor, pageSize)
                     }
+                    diagnostic("CATALOG_SEARCH_RAW strategy=$strategy; " + DiagnosticPayloadSummary.summarizeJson(raw))
+                    CatalogSearchPayloadParser.parsePage(raw)
+                }.onFailure {
+                    diagnosticError("CATALOG_SEARCH_STRATEGY_FAILED strategy=$strategy", it)
+                }.getOrNull()
+
+                // Cursors belong to the strategy that created them. Never silently switch APIs
+                // halfway through a paginated search, or the result set can jump to unrelated works.
+                val orderedStrategies = if (cursor.isNotBlank()) {
+                    listOfNotNull(searchStrategies[queryKey])
                 } else {
-                    filteredPage
+                    listOf("snake_tab_series", "pascal_tab_series", "snake_short_play", "pascal_short_play", "unfiltered")
                 }
+                if (orderedStrategies.isEmpty()) {
+                    throw IllegalStateException("No search strategy was pinned for this pagination cursor")
+                }
+
+                var bestStrategy = ""
+                var bestPage: CatalogPage? = null
+                var bestScore = -1
+                for (strategy in orderedStrategies) {
+                    val candidate = callStrategy(strategy) ?: continue
+                    val score = CatalogSearchRelevance.matchCount(candidate.items, q)
+                    diagnostic("CATALOG_SEARCH_CANDIDATE strategy=$strategy; items=${candidate.items.size}; relevantMatches=$score")
+                    if (cursor.isNotBlank()) {
+                        bestStrategy = strategy
+                        bestPage = candidate
+                        bestScore = score
+                        break
+                    }
+                    if (candidate.items.isNotEmpty() && score > bestScore) {
+                        bestPage = candidate
+                        bestStrategy = strategy
+                        bestScore = score
+                    }
+                    if (candidate.items.isNotEmpty() && score > 0) break
+                }
+
+                if (bestPage == null || (cursor.isBlank() && bestScore <= 0)) {
+                    diagnostic("CATALOG_SEARCH_NO_RELEVANT_RESULTS queryChars=" + q.length +
+                        "; bestScore=" + bestScore + "; tried=" + orderedStrategies.joinToString(","))
+                    return@withContext CatalogPage(emptyList(), "", false)
+                }
+                if (cursor.isBlank()) searchStrategies[queryKey] = bestStrategy
+
+                val ordered = bestPage.copy(items = CatalogSearchRelevance.orderSeasons(bestPage.items))
                 diagnostic("CATALOG_SEARCH_DONE elapsedMs=" +
                     (android.os.SystemClock.elapsedRealtime() - started) +
-                    "; items=" + page.items.size + "; hasMore=" + page.hasMore +
-                    "; fallback=" + (filteredPage == null || filteredPage.items.isEmpty()) +
-                    "; nextCursorLength=" + page.cursor.length)
-                page
+                    "; strategy=" + bestStrategy + "; items=" + ordered.items.size +
+                    "; relevantMatches=" + bestScore + "; hasMore=" + ordered.hasMore +
+                    "; nextCursorLength=" + ordered.cursor.length)
+                ordered
             } catch (error: Throwable) {
                 diagnosticError("CATALOG_SEARCH_FAILED queryChars=" + q.length +
                     "; cursorLength=" + cursor.length, error)
                 throw error
             }
+        }
+
+    /** Fill absent poster metadata without replacing the identity or search relevance of a result. */
+    suspend fun hydrateMissingCovers(cards: List<WorkCard>, maxCount: Int = 16): Map<String, WorkCard> =
+        withContext(Dispatchers.IO) {
+            val missing = cards.filter { it.coverUrl.isBlank() }.take(maxCount.coerceIn(1, 30))
+            if (missing.isEmpty()) return@withContext emptyMap()
+            val updated = LinkedHashMap<String, WorkCard>()
+            for (card in missing) {
+                val hydrated = runCatching { detail(card).card }.getOrNull() ?: continue
+                if (hydrated.coverUrl.isNotBlank() || hydrated.episodeCount > card.episodeCount) {
+                    updated[card.hardKey] = card.copy(
+                        coverUrl = hydrated.coverUrl.ifBlank { card.coverUrl },
+                        episodeCount = maxOf(card.episodeCount, hydrated.episodeCount),
+                        description = card.description.ifBlank { hydrated.description },
+                    )
+                }
+            }
+            updated
         }
 
     suspend fun detail(card: WorkCard): WorkDetail = detail(card.id, card)
@@ -1411,5 +1469,51 @@ class CoreCatalogRepository(
     private fun firstArray(rows: List<JSONObject>, vararg keys: String): JSONArray? {
         for (row in rows) for (key in keys) row.optJSONArray(key)?.let { return it }
         return null
+    }
+}
+
+
+internal object CatalogSearchRelevance {
+    private val numerals = "[0-9一二两三四五六七八九十百零〇]+"
+    private val seasonSuffixPattern = Regex("^(.*?)第($numerals)季$")
+
+    fun matchCount(cards: List<WorkCard>, rawQuery: String): Int {
+        val q = rawQuery.trim().lowercase(Locale.ROOT)
+        if (q.isEmpty() || cards.isEmpty()) return 0
+        val tokens = q.split(Regex("\\s+")).filter { it.length >= 2 }.ifEmpty { listOf(q) }
+        return cards.count { card ->
+            val haystack = (card.title + " " + card.description).lowercase(Locale.ROOT)
+            haystack.contains(q) || tokens.any { haystack.contains(it) }
+        }
+    }
+
+    fun orderSeasons(cards: List<WorkCard>): List<WorkCard> {
+        if (cards.size <= 1) return cards
+        val first = HashMap<String, Int>()
+        data class SortKey(val group: Int, val season: Int, val originalIndex: Int)
+        val keys = cards.mapIndexed { index, card ->
+            val match = seasonSuffixPattern.findAll(card.title).lastOrNull()?.groupValues
+                ?: return@mapIndexed SortKey(index, 0, index)
+            val group = first.getOrPut(match[1]) { index }
+            SortKey(group, parseChineseNumber(match[2]), index)
+        }
+        return keys.sortedWith(compareBy({ it.group }, { it.season }, { it.originalIndex }))
+            .map { cards[it.originalIndex] }
+    }
+
+    private fun parseChineseNumber(raw: String): Int {
+        raw.toIntOrNull()?.let { return it }
+        val digits = mapOf('零' to 0, '〇' to 0, '一' to 1, '二' to 2, '两' to 2, '三' to 3,
+            '四' to 4, '五' to 5, '六' to 6, '七' to 7, '八' to 8, '九' to 9)
+        var total = 0
+        var current = 0
+        for (ch in raw) {
+            when (ch) {
+                '十' -> { total += maxOf(current, 1) * 10; current = 0 }
+                '百' -> { total += maxOf(current, 1) * 100; current = 0 }
+                else -> current = digits[ch] ?: 0
+            }
+        }
+        return total + current
     }
 }
