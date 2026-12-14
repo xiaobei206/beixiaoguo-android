@@ -984,7 +984,7 @@ private fun PlayerMoreMenu(
                     )
                     DropdownMenuItem(
                         text = { Text("播放诊断") },
-                        onClick = { close(); onOpenTool(PlayerToolAction.STATS) },
+                        onClick = { hud.diagnosticsVisible = !hud.diagnosticsVisible; close() },
                     )
                 }
                 MorePage.SPEED -> {
