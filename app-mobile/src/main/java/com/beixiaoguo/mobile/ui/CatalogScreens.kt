@@ -84,7 +84,9 @@ import com.beixiaoguo.mobile.capturePlaybackSnapshotThenExport
 import com.beixiaoguo.player.CorePlaybackEngine
 import com.beixiaoguo.player.DecoderCapabilities
 import com.beixiaoguo.player.PlaybackDiagnostics
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -372,11 +374,17 @@ fun SearchScreen(
     var searchHasMore by remember { mutableStateOf(false) }
     var searching by remember { mutableStateOf(false) }
     var searchError by remember { mutableStateOf("") }
+    var searchJob by remember { mutableStateOf<Job?>(null) }
+    var searchGeneration by remember { mutableIntStateOf(0) }
 
     fun executeSearch(term: String, reset: Boolean = true) {
         val q = term.trim()
-        if (q.isEmpty() || searching) return
+        if (q.isEmpty()) return
+        if (!reset && searching) return
+
         if (reset) {
+            searchJob?.cancel()
+            searchGeneration += 1
             router.submitSearch(q)
             suggestions = emptyList()
             focusManager.clearFocus()
@@ -384,17 +392,37 @@ fun SearchScreen(
             searchCursor = ""
             searchHasMore = false
         }
+
+        val requestGeneration = searchGeneration
+        val cursor = if (reset) "" else searchCursor
         searching = true
-        scope.launch {
+        searchJob = scope.launch {
             searchError = ""
-            runCatching { repository.searchPage(q, if (reset) "" else searchCursor, 20) }
-                .onSuccess { page ->
-                    results = if (reset) page.items else (results + page.items).distinctBy { it.hardKey }
-                    searchCursor = page.cursor
-                    searchHasMore = page.hasMore
+            try {
+                val page = repository.searchPage(q, cursor, 20)
+                if (requestGeneration != searchGeneration) return@launch
+
+                results = if (reset) page.items else (results + page.items).distinctBy { it.hardKey }
+                searchCursor = page.cursor
+                searchHasMore = page.hasMore
+
+                // Some providers return matching works without poster metadata. Hydrate only
+                // those results and merge by stable work key so query and suggestions stay aligned.
+                if (page.items.any { it.coverUrl.isBlank() }) {
+                    val hydrated = repository.hydrateMissingCovers(page.items)
+                    if (requestGeneration == searchGeneration && hydrated.isNotEmpty()) {
+                        results = results.map { hydrated[it.hardKey] ?: it }
+                    }
                 }
-                .onFailure { searchError = it.message ?: "搜索请求失败" }
-            searching = false
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                if (requestGeneration == searchGeneration) {
+                    searchError = error.message ?: "搜索请求失败"
+                }
+            } finally {
+                if (requestGeneration == searchGeneration) searching = false
+            }
         }
     }
 
@@ -413,6 +441,9 @@ fun SearchScreen(
     LaunchedEffect(router.searchText) {
         val text = router.searchText
         if (text.isEmpty()) {
+            searchJob?.cancel()
+            searchGeneration += 1
+            searching = false
             router.searchQuery = ""
             results = emptyList()
             searchError = ""
@@ -424,7 +455,8 @@ fun SearchScreen(
             return@LaunchedEffect
         }
         delay(280)
-        suggestions = runCatching { repository.suggestions(text) }.getOrDefault(emptyList())
+        val nextSuggestions = runCatching { repository.suggestions(text) }.getOrDefault(emptyList())
+        if (router.searchText == text && router.searchQuery != text) suggestions = nextSuggestions
     }
 
     val gridState = rememberLazyGridState()
