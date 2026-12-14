@@ -91,6 +91,20 @@ import kotlinx.coroutines.launch
 
 private const val EPISODES_PER_PART = 100
 
+private fun seasonDisplayLabel(index: Int): String = when (index + 1) {
+    1 -> "第一季"
+    2 -> "第二季"
+    3 -> "第三季"
+    4 -> "第四季"
+    5 -> "第五季"
+    6 -> "第六季"
+    7 -> "第七季"
+    8 -> "第八季"
+    9 -> "第九季"
+    10 -> "第十季"
+    else -> "第${index + 1}季"
+}
+
 @Composable
 fun SeriesScreen(
     card: WorkCard,
@@ -251,9 +265,9 @@ fun SeriesScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        seasons.forEach { season ->
+                        seasons.forEachIndexed { seasonIndex, season ->
                             val selectedSeason = season.id == loaded.card.id
-                            val label = season.title.ifBlank { "剧集" }
+                            val label = seasonDisplayLabel(seasonIndex)
                             if (selectedSeason) Button(onClick = {}, enabled = false) { Text(label) }
                             else OutlinedButton(onClick = { onOpenSeason(season) }, enabled = season.episodeCount != 0) { Text(label) }
                         }

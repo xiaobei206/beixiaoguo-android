@@ -933,14 +933,14 @@ class CoreCatalogRepository(
                 library.recordSearch(q)
                 diagnostic("CATALOG_SEARCH_START queryChars=" + q.length +
                     "; cursorLength=" + cursor.length + "; pageSize=" + pageSize)
-                fun callStrategy(strategy: String): CatalogPage? = runCatching {
+                fun callStrategy(strategy: String, term: String = q, requestCursor: String = cursor): CatalogPage? = runCatching {
                     val raw = when (strategy) {
                         // Matches Rust CatalogSearchOptions' serde-renamed field names.
                         "options" -> core.searchCatalogWithOptions(
-                            JSONObject().put("Query", q).put("Cursor", cursor)
+                            JSONObject().put("Query", term).put("Cursor", requestCursor)
                                 .put("PageSize", pageSize).toString()
                         )
-                        else -> core.searchCatalog(q, cursor, pageSize)
+                        else -> core.searchCatalog(term, requestCursor, pageSize)
                     }
                     diagnostic("CATALOG_SEARCH_RAW strategy=$strategy; " + DiagnosticPayloadSummary.summarizeJson(raw))
                     CatalogSearchPayloadParser.parsePage(raw)
@@ -964,12 +964,34 @@ class CoreCatalogRepository(
                     bestPage = candidate
                     if (candidate.items.isNotEmpty() || cursor.isNotBlank()) break
                 }
+                // Short prefixes can have rich autocomplete suggestions but no direct catalog hits.
+                // Expand only an empty first page; pagination remains pinned to its original query.
+                if (CatalogSearchExpansion.shouldExpand(q, cursor, bestPage?.items.orEmpty())) {
+                    val terms = CatalogSearchExpansion.matchingTerms(
+                        q, runCatching { suggestions(q) }.getOrDefault(emptyList())
+                    )
+                    diagnostic("CATALOG_SEARCH_EXPANSION queryChars=" + q.length + "; terms=" + terms.size)
+                    val expandedResults = LinkedHashMap<String, WorkCard>()
+                    for (expandedTerm in terms) {
+                        val optionPage = callStrategy("options", expandedTerm, "")
+                        val candidate = if (optionPage?.items?.isNotEmpty() == true) optionPage
+                            else callStrategy("unfiltered", expandedTerm, "")
+                        candidate?.items.orEmpty()
+                            .filter { CatalogSearchRelevance.isRelevant(it, q) }
+                            .forEach { expandedResults.putIfAbsent(it.hardKey, it) }
+                        if (expandedResults.size >= 60) break
+                    }
+                    if (expandedResults.isNotEmpty()) {
+                        bestStrategy = "suggestion-expansion"
+                        bestPage = CatalogPage(items = expandedResults.values.toList().take(60), cursor = "", hasMore = false)
+                    }
+                }
                 if (bestPage == null) {
                     diagnostic("CATALOG_SEARCH_NO_RESULTS queryChars=" + q.length +
                         "; tried=" + orderedStrategies.joinToString(","))
                     return@withContext CatalogPage(emptyList(), "", false)
                 }
-                if (cursor.isBlank()) searchStrategies[queryKey] = bestStrategy
+                if (cursor.isBlank() && bestStrategy != "suggestion-expansion") searchStrategies[queryKey] = bestStrategy
                 val ordered = bestPage.copy(items = CatalogSearchRelevance.orderSeasons(bestPage.items))
                 diagnostic("CATALOG_SEARCH_DONE elapsedMs=" +
                     (android.os.SystemClock.elapsedRealtime() - started) +
@@ -1044,7 +1066,7 @@ class CoreCatalogRepository(
                 }
                 else -> JSONArray()
             }
-            buildList {
+            CatalogSeasonOrder.order(buildList {
                 for (index in 0 until rows.length()) {
                     val row = rows.optJSONObject(index) ?: continue
                     val seasonId = listOf("series_id", "seriesId", "id")
@@ -1064,7 +1086,7 @@ class CoreCatalogRepository(
                         rawJson = row.toString(),
                     ))
                 }
-            }.also { diagnostic("CATALOG_SERIES_SEASONS_DONE count=" + it.size) }
+            }).also { diagnostic("CATALOG_SERIES_SEASONS_DONE count=" + it.size) }
         } catch (error: Throwable) {
             diagnosticError("CATALOG_SERIES_SEASONS_FAILED", error)
             emptyList()
@@ -1484,6 +1506,61 @@ class CoreCatalogRepository(
     }
 }
 
+
+
+/** Fallback expansion used only when a short direct search returns no cards. */
+internal object CatalogSearchExpansion {
+    fun shouldExpand(query: String, cursor: String, items: List<WorkCard>): Boolean =
+        query.isNotBlank() && cursor.isBlank() && items.isEmpty() &&
+            query.codePointCount(0, query.length) in 1..3
+
+    fun matchingTerms(query: String, suggestions: List<String>): List<String> {
+        val needle = query.trim()
+        if (needle.isBlank()) return emptyList()
+        return suggestions.asSequence()
+            .map { it.trim() }
+            .filter { it.length > needle.length && it.contains(needle, ignoreCase = true) }
+            .distinctBy { it.lowercase(Locale.ROOT) }
+            .take(12)
+            .toList()
+    }
+}
+
+/** Orders season rows when the provider exposes an ordinal; otherwise preserves server order. */
+internal object CatalogSeasonOrder {
+    private val marker = Regex("第\\s*([0-9一二两三四五六七八九十百零〇]+)\\s*[季部]")
+
+    fun order(cards: List<WorkCard>): List<WorkCard> {
+        if (cards.size <= 1) return cards
+        val numbers = cards.map { card ->
+            marker.findAll(card.title).lastOrNull()?.groupValues?.getOrNull(1)?.let(::parseNumber)
+        }.toMutableList()
+        val missing = numbers.indices.filter { numbers[it] == null }
+        val known = numbers.filterNotNull()
+        if (missing.size == 1 && 1 !in known && known.any { it > 1 }) numbers[missing.single()] = 1
+        val numbered = numbers.filterNotNull()
+        if (numbered.size == cards.size && numbered.distinct().size == cards.size && numbered.all { it > 0 }) {
+            return cards.indices.sortedBy { numbers[it] }.map { cards[it] }
+        }
+        return cards
+    }
+
+    private fun parseNumber(raw: String): Int {
+        raw.toIntOrNull()?.let { return it }
+        val digits = mapOf('零' to 0, '〇' to 0, '一' to 1, '二' to 2, '两' to 2,
+            '三' to 3, '四' to 4, '五' to 5, '六' to 6, '七' to 7, '八' to 8, '九' to 9)
+        var total = 0
+        var current = 0
+        for (ch in raw) {
+            when (ch) {
+                '十' -> { total += maxOf(current, 1) * 10; current = 0 }
+                '百' -> { total += maxOf(current, 1) * 100; current = 0 }
+                else -> current = digits[ch] ?: 0
+            }
+        }
+        return total + current
+    }
+}
 
 internal object CatalogSearchRelevance {
     private val numerals = "[0-9一二两三四五六七八九十百零〇]+"

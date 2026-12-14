@@ -255,7 +255,11 @@ private class PlaybackStageException(val stageName: String, cause: Throwable) :
     IllegalStateException(cause.message ?: cause.javaClass.simpleName, cause)
 
 @OptIn(UnstableApi::class)
-class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
+class CorePlaybackEngine(
+    context: Context,
+    private val core: BeixiaoguoClient,
+    private val resolveNextSeason: suspend (WorkDetail) -> WorkDetail? = { null },
+) {
     private val appContext = context.applicationContext
     val player: ExoPlayer = ExoPlayer.Builder(appContext).build()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -275,6 +279,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
     private val mutableState = MutableStateFlow(PlaybackSnapshot())
     val state: StateFlow<PlaybackSnapshot> = mutableState.asStateFlow()
     private var activeDetail: WorkDetail? = null
+    @Volatile var onAutoSeasonChanged: ((WorkDetail) -> Unit)? = null
     private var activeEpisodeIndex = 0
     private var variants: List<PlaybackVariant> = emptyList()
     private var activeVariantIndex = 0
@@ -302,7 +307,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
                 update { it.copy(status = next, positionMs = player.currentPosition.coerceAtLeast(0L), durationMs = player.duration.takeIf { d -> d > 0 } ?: it.durationMs) }
                 PlaybackDiagnostics.record("Player state=" + next)
                 if (playbackState == Player.STATE_ENDED) {
-                    // Guard against duplicate ENDED callbacks cascading through many episodes.
+                    // Guard against duplicate ENDED callbacks cascading through episodes/seasons.
                     val token = generation.get()
                     if (endedHandledGeneration == token) return
                     endedHandledGeneration = token
@@ -314,14 +319,31 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
                     val detail = activeDetail ?: return
                     val endedIndex = activeEpisodeIndex
                     val nextIndex = endedIndex + 1
-                    if (nextIndex < detail.episodes.size) {
-                        scope.launch {
-                            delay(250)
-                            if (token == generation.get() && activeEpisodeIndex == endedIndex &&
-                                autoPlayNextEnabled && player.playbackState == Player.STATE_ENDED) {
-                                play(detail, nextIndex)
-                            }
+                    scope.launch {
+                        delay(250)
+                        if (token != generation.get() || activeEpisodeIndex != endedIndex ||
+                            !autoPlayNextEnabled || player.playbackState != Player.STATE_ENDED) return@launch
+                        if (nextIndex < detail.episodes.size) {
+                            play(detail, nextIndex)
+                            return@launch
                         }
+                        val nextSeason = try {
+                            resolveNextSeason(detail)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (error: Throwable) {
+                            PlaybackDiagnostics.recordThrowable("PLAYBACK_NEXT_SEASON_FAILED", error)
+                            null
+                        } ?: return@launch
+                        if (token != generation.get() || activeEpisodeIndex != endedIndex ||
+                            !autoPlayNextEnabled || player.playbackState != Player.STATE_ENDED ||
+                            nextSeason.episodes.isEmpty()) return@launch
+                        val firstPlayable = nextSeason.episodes.indexOfFirst { it.playable }
+                        if (firstPlayable < 0) return@launch
+                        onAutoSeasonChanged?.invoke(nextSeason)
+                        PlaybackDiagnostics.record("PLAYBACK_AUTO_NEXT_SEASON workId=" + nextSeason.card.id +
+                            "; episodeIndex=" + firstPlayable)
+                        play(nextSeason, firstPlayable)
                     }
                 }
             }
@@ -396,6 +418,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
 
         activeDetail = detail
         activeEpisodeIndex = episodeIndex.coerceIn(0, (detail.episodes.size - 1).coerceAtLeast(0))
+        mediaDiskCache.setActiveEpisode(detail.card.id, activeEpisodeIndex, labConfig.backCacheEpisodes)
         variants = emptyList()
         activeVariantIndex = 0
         decoderFallbacks = 0
@@ -574,6 +597,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
     fun configurePlaybackLab(config: PlaybackLabConfig) {
         labConfig = config.normalized()
         mediaDiskCache.configure(labConfig)
+        mediaDiskCache.setActiveEpisode(activeDetail?.card?.id.orEmpty(), activeEpisodeIndex, labConfig.backCacheEpisodes)
         if (!labConfig.prewarmEnabled) {
             pausePrewarm()
             update { it.copy(prewarmStatus = "自动预热已关闭", prewarmEpisodes = emptyList()) }
@@ -602,6 +626,10 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
         scope.launch(Dispatchers.IO) { mediaDiskCache.clear() }
     }
 
+    fun clearMediaRamCache() {
+        mediaDiskCache.clearRam()
+    }
+
     fun playbackMetricsSnapshot(): LivePlaybackMetrics.Snapshot = LivePlaybackMetrics.snapshot()
 
     private fun pausePrewarm() {
@@ -619,7 +647,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
         prewarmJob = scope.launch {
             update { it.copy(prewarmStatus = "等待预热延时", prewarmEpisodes = emptyList()) }
             delay(config.delaySeconds.coerceIn(0, 60) * 1_000L)
-            val lastIndex = minOf(detail.episodes.lastIndex, baseEpisodeIndex + config.resourceDepth.coerceIn(1, 5))
+            val lastIndex = minOf(detail.episodes.lastIndex, baseEpisodeIndex + config.resourceDepth.coerceIn(1, 10))
             if (lastIndex <= baseEpisodeIndex) {
                 update { it.copy(prewarmStatus = "后续没有可预热剧集", prewarmEpisodes = emptyList()) }
                 return@launch
@@ -831,7 +859,10 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
             .setAllowCrossProtocolRedirects(false).setDefaultRequestProperties(prepared.headers)
             .setTransferListener(LivePlaybackMetrics)
         val upstreamFactory = DefaultDataSource.Factory(appContext, httpFactory)
-        val dataFactory = mediaDiskCache.wrap(upstreamFactory, prepared.url, variant.protected, prepared.headers)
+        val episodeScopeKey = "${activeDetail?.card?.id.orEmpty()}#$activeEpisodeIndex"
+        val dataFactory = mediaDiskCache.wrap(
+            upstreamFactory, prepared.url, variant.protected, prepared.headers, episodeScopeKey
+        )
         diagnosticStage = "media_source_create"
         PlaybackDiagnostics.record("Stage=media_source_create")
         val mediaSource = DefaultMediaSourceFactory(dataFactory).createMediaSource(MediaItem.fromUri(prepared.url))
