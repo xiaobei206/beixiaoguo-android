@@ -45,6 +45,7 @@ import com.beixiaoguo.player.CorePlaybackEngine
 import com.beixiaoguo.player.DanmakuOverlayView
 import com.beixiaoguo.player.PlaybackSnapshot
 import com.beixiaoguo.player.SleepTimer
+import kotlinx.coroutines.delay
 
 @Composable
 internal fun ImmersivePlayerScreen(
@@ -297,8 +298,8 @@ internal fun ImmersivePlayerScreen(
                     TextButton(onClick = { showMore = false; onOpenSearch() }, modifier = Modifier.fillMaxWidth()) { Text("播中搜索") }
                     TextButton(onClick = {
                         showMore = false
-                        if (Build.VERSION.SDK_INT >= 26 &&
-                            activity?.packageManager?.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE) == true
+                        if (Build.VERSION.SDK_INT >= 26 && activity != null &&
+                            activity.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE) == true
                         ) {
                             activity.enterPictureInPictureMode(
                                 PictureInPictureParams.Builder().setAspectRatio(Rational(16, 9)).build()
