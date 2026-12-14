@@ -414,6 +414,23 @@ object CoreClientProvider {
         return BeixiaoguoClient.newClient(device.toString(), "", AndroidHttpHostCallbacks { message -> diagnosticSink?.invoke(message) })
     }
 
+    /**
+     * Ask the Rust Core to replace its anonymous device profile in-place. The
+     * client handle is deliberately preserved: repositories and the playback
+     * engine share this one process-wide client, so rebuilding it here would
+     * leave stale closed handles in already-created objects.
+     */
+    fun resetAnonymousDevice(context: Context): Result<Unit> = runCatching {
+        val client = get(context.applicationContext)
+        diagnosticSink?.invoke("ANONYMOUS_DEVICE_RESET_BEGIN")
+        client.replaceDeviceProfile()
+        client.ensureActiveDevice()
+        diagnosticSink?.invoke("ANONYMOUS_DEVICE_RESET_DONE")
+    }.onFailure { error ->
+        diagnosticSink?.invoke("ANONYMOUS_DEVICE_RESET_FAILED type=" + error.javaClass.simpleName +
+            "; message=" + (error.message ?: ""))
+    }
+
     fun closeForTests() {
         synchronized(this) {
             runCatching { instance?.close() }
