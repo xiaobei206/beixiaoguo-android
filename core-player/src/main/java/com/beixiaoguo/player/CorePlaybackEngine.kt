@@ -218,6 +218,12 @@ internal object PlaybackVariantSelector {
     }
 }
 
+sealed interface SleepTimer {
+    data object Off : SleepTimer
+    data object EndOfEpisode : SleepTimer
+    data class Minutes(val minutes: Int) : SleepTimer
+}
+
 data class PlaybackSnapshot(
     val status: String = "idle",
     val message: String = "",
@@ -229,6 +235,8 @@ data class PlaybackSnapshot(
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
     val isPlaying: Boolean = false,
+    val sleepTimer: SleepTimer = SleepTimer.Off,
+    val sleepAtEpochMs: Long = 0L,
     val speed: Float = 1.0f,
     val variantTitle: String = "",
     val decoderName: String = "",
@@ -253,6 +261,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
     private val generation = AtomicLong(0L)
     private var activeJob: Job? = null
     private var cancellationJob: Job? = null
+    private var sleepJob: Job? = null
     private val activeJobGeneration = AtomicLong(0L)
     private val mutableState = MutableStateFlow(PlaybackSnapshot())
     val state: StateFlow<PlaybackSnapshot> = mutableState.asStateFlow()
@@ -281,6 +290,12 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
                 }
                 update { it.copy(status = next, positionMs = player.currentPosition.coerceAtLeast(0L), durationMs = player.duration.takeIf { d -> d > 0 } ?: it.durationMs) }
                 PlaybackDiagnostics.record("Player state=" + next)
+                if (playbackState == Player.STATE_ENDED &&
+                    mutableState.value.sleepTimer == SleepTimer.EndOfEpisode
+                ) {
+                    setSleepTimer(SleepTimer.Off)
+                    return
+                }
                 if (playbackState == Player.STATE_ENDED && autoPlayNextEnabled) {
                     val detail = activeDetail
                     val nextIndex = activeEpisodeIndex + 1
@@ -321,12 +336,22 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
                 PlaybackDiagnostics.recordThrowable("Codec event error=" + videoCodecError.javaClass.simpleName, videoCodecError)
             }
         })
+        // Keep position and duration live when paused or buffering too. This is essential
+        // for seeking while paused and for streams whose duration arrives after STATE_READY.
         scope.launch {
             while (true) {
-                delay(500)
-                if (player.currentMediaItem != null && player.isPlaying) {
-                    update { it.copy(positionMs = player.currentPosition.coerceAtLeast(0L),
-                        durationMs = player.duration.takeIf { d -> d > 0 } ?: it.durationMs, isPlaying = true) }
+                delay(250)
+                if (player.currentMediaItem != null) {
+                    val liveDuration = player.duration.takeIf {
+                        it > 0L && it != androidx.media3.common.C.TIME_UNSET
+                    }
+                    update {
+                        it.copy(
+                            positionMs = player.currentPosition.coerceAtLeast(0L),
+                            durationMs = liveDuration ?: it.durationMs,
+                            isPlaying = player.isPlaying
+                        )
+                    }
                 }
             }
         }
@@ -463,9 +488,43 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
         }.also { cancellationJob = it }
     }
 
-    fun seekTo(positionMs: Long) { player.seekTo(positionMs.coerceAtLeast(0L)) }
+    fun seekTo(positionMs: Long) {
+        val snapshot = mutableState.value
+        val duration = player.duration.takeIf {
+            it > 0L && it != androidx.media3.common.C.TIME_UNSET
+        } ?: snapshot.durationMs.takeIf { it > 0L }
+        val requested = positionMs.coerceAtLeast(0L)
+        val target = if (duration != null) requested.coerceAtMost(duration) else requested
+        player.seekTo(target)
+        // Optimistic state update prevents the slider from snapping back before ExoPlayer's
+        // position discontinuity / next polling tick is delivered.
+        update { it.copy(positionMs = target) }
+    }
+
+    fun setSleepTimer(timer: SleepTimer) {
+        sleepJob?.cancel()
+        sleepJob = null
+        val safeTimer = when (timer) {
+            is SleepTimer.Minutes -> SleepTimer.Minutes(timer.minutes.coerceIn(1, 24 * 60))
+            else -> timer
+        }
+        val deadline = (safeTimer as? SleepTimer.Minutes)?.let {
+            System.currentTimeMillis() + it.minutes * 60_000L
+        } ?: 0L
+        update { it.copy(sleepTimer = safeTimer, sleepAtEpochMs = deadline) }
+        if (safeTimer is SleepTimer.Minutes) {
+            sleepJob = scope.launch {
+                delay((deadline - System.currentTimeMillis()).coerceAtLeast(0L))
+                player.pause()
+                setSleepTimer(SleepTimer.Off)
+            }
+        }
+    }
+
     fun setSpeed(requested: Float) {
-        val speed = (requested * 10).toInt().coerceIn(5, 50) / 10f
+        val finite = requested.takeIf { it.isFinite() } ?: 1.0f
+        val speed = (kotlin.math.round(finite.coerceIn(0.5f, 5.0f) * 10f) / 10f)
+            .coerceIn(0.5f, 5.0f)
         player.setPlaybackSpeed(speed)
         update { it.copy(speed = speed) }
     }
@@ -508,6 +567,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
     fun diagnosticsSnapshot(): String = buildString {
         val current = mutableState.value
         appendLine("PlaybackSnapshot=" + current)
+        appendLine("SleepTimer=" + current.sleepTimer + "; sleepAtEpochMs=" + current.sleepAtEpochMs)
         appendLine("Player.playbackState=" + player.playbackState)
         appendLine("Player.playWhenReady=" + player.playWhenReady)
         appendLine("Player.isPlaying=" + player.isPlaying)
@@ -553,6 +613,8 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
     fun detach(view: SurfaceView) { player.clearVideoSurfaceView(view) }
 
     fun release() {
+        sleepJob?.cancel()
+        sleepJob = null
         generation.incrementAndGet()
         activeJobGeneration.incrementAndGet()
         activeJob?.cancel()
