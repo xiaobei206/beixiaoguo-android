@@ -44,6 +44,7 @@ import java.text.SimpleDateFormat
 import java.util.ArrayDeque
 import java.util.Date
 import java.util.Locale
+import java.util.LinkedHashMap
 import java.util.concurrent.atomic.AtomicLong
 
 data class DecoderRecord(val name: String, val hardware: Boolean, val mimeTypes: List<String>, val details: List<String>)
@@ -245,6 +246,8 @@ data class PlaybackSnapshot(
     val firstFrameMs: Long = 0L,
     val availableVariants: List<String> = emptyList(),
     val autoPlayNext: Boolean = true,
+    val prewarmStatus: String = "待命",
+    val prewarmEpisodes: List<Int> = emptyList(),
     val failureLayer: PlaybackFailureLayer? = null
 )
 
@@ -262,6 +265,12 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
     private var activeJob: Job? = null
     private var cancellationJob: Job? = null
     private var sleepJob: Job? = null
+    private var prewarmJob: Job? = null
+    @Volatile private var labConfig = PlaybackLabConfig()
+    private val prewarmedVariants = object : LinkedHashMap<String, Pair<Long, List<PlaybackVariant>>>(8, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<Long, List<PlaybackVariant>>>?): Boolean =
+            size > 12
+    }
     private val activeJobGeneration = AtomicLong(0L)
     private val mutableState = MutableStateFlow(PlaybackSnapshot())
     val state: StateFlow<PlaybackSnapshot> = mutableState.asStateFlow()
@@ -279,6 +288,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
         player.addListener(object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 update { it.copy(isPlaying = isPlaying, status = if (isPlaying) "playing" else if (it.status == "playing") "paused" else it.status) }
+                if (isPlaying) schedulePrewarm() else pausePrewarm()
             }
             override fun onPlaybackStateChanged(playbackState: Int) {
                 val next = when (playbackState) {
@@ -405,15 +415,27 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
                 if (token != generation.get()) return@launch
                 val options = JSONObject().put("quality", "1080p")
                     .put("capabilities", DecoderCapabilities.jsonCapabilities())
-                // Native ResolvePlayback may block; it is intentionally not protected by the proxy mutex.
+                // Reuse recently resolved metadata; only resource URLs/variants are cached here.
+                // No media bytes, loopback URLs, or proxy capability headers are persisted.
+                val prewarmKey = detail.card.id + "|" + episode.id
+                val now = SystemClock.elapsedRealtime()
+                val cachedVariants = synchronized(prewarmedVariants) {
+                    prewarmedVariants[prewarmKey]?.takeIf { now - it.first in 0L..(4 * 60 * 1000L) }?.second
+                }
                 stage = "resolve_playback"
-                PlaybackDiagnostics.record("Stage=resolve_playback_start")
-                val raw = withContext(Dispatchers.IO) { core.resolvePlayback(episode.id, options.toString()) }
-                if (token != generation.get()) return@launch
-                PlaybackDiagnostics.record("Stage=resolve_playback_done; " + summarizeCoreJson(raw))
-                stage = "parse_variants"
-                val parsed = parseVariants(raw)
-                PlaybackDiagnostics.record("Stage=parse_variants_done; count=" + parsed.size)
+                val parsed = if (!cachedVariants.isNullOrEmpty()) {
+                    PlaybackDiagnostics.record("Stage=resolve_playback_prewarmed; episodeIndex=" + activeEpisodeIndex)
+                    cachedVariants
+                } else {
+                    PlaybackDiagnostics.record("Stage=resolve_playback_start")
+                    val raw = withContext(Dispatchers.IO) { core.resolvePlayback(episode.id, options.toString()) }
+                    if (token != generation.get()) return@launch
+                    PlaybackDiagnostics.record("Stage=resolve_playback_done; " + summarizeCoreJson(raw))
+                    stage = "parse_variants"
+                    parseVariants(raw).also { value ->
+                        PlaybackDiagnostics.record("Stage=parse_variants_done; count=" + value.size)
+                    }
+                }
                 if (parsed.isEmpty()) throw IllegalStateException("Core returned no playable variants")
                 // parseVariants already preserves selected_stream priority. Never re-sort here.
                 variants = parsed
@@ -534,6 +556,113 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
         update { it.copy(autoPlayNext = enabled) }
     }
 
+    fun configurePlaybackLab(config: PlaybackLabConfig) {
+        labConfig = config.normalized()
+        if (!labConfig.prewarmEnabled) {
+            pausePrewarm()
+            update { it.copy(prewarmStatus = "自动预热已关闭", prewarmEpisodes = emptyList()) }
+        } else if (player.isPlaying) {
+            schedulePrewarm()
+        }
+    }
+
+    fun playbackLabStats(): PlaybackLabStats {
+        val entries = synchronized(prewarmedVariants) { prewarmedVariants.size }
+        val estimated = synchronized(prewarmedVariants) {
+            prewarmedVariants.values.sumOf { entry ->
+                entry.second.sumOf { variant -> variant.url.length.toLong() * 2L }
+            }
+        }
+        return PlaybackLabStats(
+            resourceCacheEntries = entries,
+            resourceCacheBytesEstimate = estimated,
+            memoryTargetBytes = labConfig.ramLimitMiB.toLong() * 1024L * 1024L,
+            memoryCachedEpisodes = entries,
+            diskLimitBytes = labConfig.diskLimitMiB.toLong() * 1024L * 1024L,
+            diskStatus = "视频正文缓存尚未接入；受保护流保持 Rust Core 代理直通"
+        )
+    }
+
+    fun clearPrewarmCache() {
+        pausePrewarm()
+        synchronized(prewarmedVariants) { prewarmedVariants.clear() }
+        update { it.copy(prewarmStatus = "已清除资源预热缓存", prewarmEpisodes = emptyList()) }
+    }
+
+    private fun pausePrewarm() {
+        prewarmJob?.cancel()
+        prewarmJob = null
+    }
+
+    private fun schedulePrewarm() {
+        pausePrewarm()
+        val config = labConfig.normalized()
+        if (!config.prewarmEnabled || !player.isPlaying) return
+        val detail = activeDetail ?: return
+        val baseEpisodeIndex = activeEpisodeIndex
+        val token = generation.get()
+        prewarmJob = scope.launch {
+            update { it.copy(prewarmStatus = "等待预热延时", prewarmEpisodes = emptyList()) }
+            delay(config.delaySeconds.coerceIn(0, 60) * 1_000L)
+            val lastIndex = minOf(detail.episodes.lastIndex, baseEpisodeIndex + config.resourceDepth.coerceIn(1, 5))
+            if (lastIndex <= baseEpisodeIndex) {
+                update { it.copy(prewarmStatus = "后续没有可预热剧集", prewarmEpisodes = emptyList()) }
+                return@launch
+            }
+            val prepared = mutableListOf<Int>()
+            for (index in (baseEpisodeIndex + 1)..lastIndex) {
+                if (token != generation.get() || !player.isPlaying || activeDetail?.card?.id != detail.card.id) break
+                val episode = detail.episodes.getOrNull(index) ?: continue
+                val key = detail.card.id + "|" + episode.id
+                val cached = synchronized(prewarmedVariants) {
+                    prewarmedVariants[key]?.takeIf { SystemClock.elapsedRealtime() - it.first in 0L..(4 * 60 * 1000L) }
+                }
+                if (cached != null) {
+                    prepared += index
+                    continue
+                }
+                update {
+                    it.copy(prewarmStatus = "正在准备第 " + (index + 1) + " 集的播放资源", prewarmEpisodes = prepared.toList())
+                }
+                try {
+                    val options = JSONObject().put("quality", "1080p")
+                        .put("capabilities", DecoderCapabilities.jsonCapabilities())
+                    val raw = withContext(Dispatchers.IO) { core.resolvePlayback(episode.id, options.toString()) }
+                    if (token != generation.get()) break
+                    val variants = parseVariants(raw)
+                    if (variants.isEmpty()) {
+                        PlaybackDiagnostics.record("PREWARM_EMPTY episodeIndex=" + index)
+                        continue
+                    }
+                    synchronized(prewarmedVariants) {
+                        prewarmedVariants[key] = SystemClock.elapsedRealtime() to variants
+                    }
+                    prepared += index
+                    update {
+                        it.copy(prewarmStatus = "已准备 " + prepared.size + " 集播放资源", prewarmEpisodes = prepared.toList())
+                    }
+                    PlaybackDiagnostics.record("PREWARM_DONE episodeIndex=" + index + "; variants=" + variants.size)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Throwable) {
+                    PlaybackDiagnostics.recordThrowable("PREWARM_FAILED episodeIndex=" + index, error)
+                    update {
+                        it.copy(prewarmStatus = "资源预热失败：" + (error.message ?: error.javaClass.simpleName),
+                            prewarmEpisodes = prepared.toList())
+                    }
+                }
+            }
+            if (token == generation.get()) {
+                update {
+                    it.copy(
+                        prewarmStatus = if (prepared.isEmpty()) "预热结束：未取得可复用资源" else "预热完成：" + prepared.size + " 集",
+                        prewarmEpisodes = prepared.toList()
+                    )
+                }
+            }
+        }
+    }
+
     fun selectVariant(index: Int) {
         if (index !in variants.indices) return
         decoderFallbacks = 0
@@ -615,6 +744,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
     fun release() {
         sleepJob?.cancel()
         sleepJob = null
+        pausePrewarm()
         generation.incrementAndGet()
         activeJobGeneration.incrementAndGet()
         activeJob?.cancel()
