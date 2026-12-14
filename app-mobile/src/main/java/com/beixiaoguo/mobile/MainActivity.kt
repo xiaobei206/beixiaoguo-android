@@ -1,6 +1,7 @@
 package com.beixiaoguo.mobile
 
 import android.os.Bundle
+import android.os.Build
 import android.content.Intent
 import android.net.Uri
 import android.view.TextureView
@@ -430,7 +431,9 @@ private fun MobileRoot(lifecycleOwner: LifecycleOwner) {
 
     DisposableEffect(lifecycleOwner, engine) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP) {
+            if (event == Lifecycle.Event.ON_STOP &&
+                (Build.VERSION.SDK_INT < 26 || (context as? Activity)?.isInPictureInPictureMode != true)
+            ) {
                 engine.pause()
                 val detail = activeDetail
                 val snapshot = engine.state.value
@@ -446,12 +449,13 @@ private fun MobileRoot(lifecycleOwner: LifecycleOwner) {
         }
     }
 
-    BackHandler(enabled = showEpisodes || showSpeed || showQuality || showLicense) {
+    BackHandler(enabled = showEpisodes || showSpeed || showQuality || showLicense || showPlayerBody) {
         when {
             showEpisodes -> showEpisodes = false
             showSpeed -> showSpeed = false
             showQuality -> showQuality = false
             showLicense -> showLicense = false
+            showPlayerBody -> showPlayerBody = false
         }
     }
 
