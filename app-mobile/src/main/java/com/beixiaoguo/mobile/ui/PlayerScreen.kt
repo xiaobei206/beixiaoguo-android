@@ -998,13 +998,13 @@ private fun PlayerMoreMenu(
     }
 }
 
-@Composable
 private fun sleepTimerLabel(timer: SleepTimer): String = when (timer) {
     SleepTimer.Off -> "关闭"
     SleepTimer.EndOfEpisode -> "播完本集"
     is SleepTimer.Minutes -> "${timer.minutes} 分钟"
 }
 
+@Composable
 private fun PlayerProgressBar(
     playback: PlaybackSnapshot,
     hud: PlayerHudState,
