@@ -1,9 +1,11 @@
 package com.beixiaoguo.mobile.ui
 
+import android.view.SurfaceView
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -16,10 +18,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.pager.PagerState
 import androidx.compose.foundation.pager.VerticalPager
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -34,21 +34,25 @@ import androidx.compose.material.icons.outlined.ThumbDownOffAlt
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -62,7 +66,6 @@ import com.beixiaoguo.domain.DanmakuComment
 import com.beixiaoguo.domain.LocalLibraryStore
 import com.beixiaoguo.domain.WorkCard
 import com.beixiaoguo.player.CorePlaybackEngine
-import com.beixiaoguo.player.DanmakuOverlayView
 import com.beixiaoguo.player.PlaybackSnapshot
 
 @Composable
@@ -85,6 +88,8 @@ fun FeedScreen(
     onToggleFollowUp: (WorkCard) -> Unit,
     onNotInterested: (WorkCard) -> Unit,
 ) {
+    val scope = rememberCoroutineScope()
+    val seekPreview = remember { SeekPreviewState() }
     val selectedCard = cards.getOrNull(pagerState.currentPage)
     var feedSeekFraction by remember(playback.episodeId) { mutableStateOf<Float?>(null) }
     val isFav = remember(selectedCard?.hardKey, libraryRevision) {
@@ -93,6 +98,7 @@ fun FeedScreen(
     val isFollowing = remember(selectedCard?.hardKey, libraryRevision) {
         selectedCard != null && library.isFollowing(selectedCard)
     }
+    val isWideVideo = engine.player.videoSize.width > 0 && engine.player.videoSize.height > 0 && engine.player.videoSize.width > engine.player.videoSize.height
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         if (cards.isEmpty()) {
@@ -113,7 +119,6 @@ fun FeedScreen(
             return@Box
         }
 
-        // Video layer centered cleanly with Media3 PlayerView (only attached when Feed owns playback).
         if (playerAttachedToFeed) {
             AndroidView(
                 factory = { ctx ->
@@ -123,10 +128,17 @@ fun FeedScreen(
                         setShutterBackgroundColor(android.graphics.Color.BLACK)
                         setBackgroundColor(android.graphics.Color.BLACK)
                         player = engine.player
+                        seekPreview.surfaceView = videoSurfaceView as? SurfaceView
                     }
                 },
-                update = { view -> if (view.player !== engine.player) view.player = engine.player },
-                onRelease = { view -> view.player = null },
+                update = { view ->
+                    if (view.player !== engine.player) view.player = engine.player
+                    seekPreview.surfaceView = view.videoSurfaceView as? SurfaceView
+                },
+                onRelease = { view ->
+                    if (seekPreview.surfaceView === view.videoSurfaceView) seekPreview.surfaceView = null
+                    view.player = null
+                },
                 modifier = Modifier.fillMaxSize(),
             )
         }
@@ -141,17 +153,15 @@ fun FeedScreen(
         }
 
         if (playerAttachedToFeed) {
-            AndroidView(
-                factory = { DanmakuOverlayView(it).apply { setComments(danmakuComments) } },
-                update = {
-                    it.setComments(danmakuComments)
-                    it.updatePlayback(playback.positionMs, playback.isPlaying, danmakuEnabled, playback.speed)
-                },
+            DanmakuLayer(
+                comments = danmakuComments,
+                enabled = danmakuEnabled,
+                isPlaying = playback.isPlaying,
+                positionMsProvider = { engine.player.currentPosition.coerceAtLeast(0L) },
                 modifier = Modifier.fillMaxSize().statusBarsPadding().padding(top = 44.dp),
             )
         }
 
-        // Hongguo-style full-screen VerticalPager for swiping between dramas.
         VerticalPager(
             state = pagerState,
             modifier = Modifier.fillMaxSize(),
@@ -167,7 +177,6 @@ fun FeedScreen(
                         indication = null,
                     ) { if (isCurrent) engine.pauseOrResume() },
             ) {
-                // Soft top/bottom vignette for readable text.
                 Box(
                     Modifier.fillMaxSize().background(
                         Brush.verticalGradient(
@@ -179,8 +188,7 @@ fun FeedScreen(
                     )
                 )
 
-                // Center pause / loading indicator.
-                if (isCurrent) {
+                if (isCurrent && !seekPreview.seeking) {
                     when {
                         playback.status == "loading" || playback.status == "buffering" ->
                             CircularProgressIndicator(
@@ -197,11 +205,10 @@ fun FeedScreen(
                     }
                 }
 
-                // Right-side Hongguo-style vertical action rail.
                 Column(
                     Modifier
                         .align(Alignment.BottomEnd)
-                        .padding(end = 12.dp, bottom = 28.dp),
+                        .padding(end = 12.dp, bottom = 32.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
@@ -220,20 +227,19 @@ fun FeedScreen(
                     FeedRailAction(Icons.Outlined.ThumbDownOffAlt, "不看") { onNotInterested(card) }
                 }
 
-                // Bottom-left drama info + click to enter series detail.
                 Column(
                     Modifier
                         .align(Alignment.BottomStart)
                         .fillMaxWidth(0.78f)
-                        .padding(start = 16.dp, bottom = 22.dp),
+                        .padding(start = 16.dp, bottom = 26.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Row(
                         Modifier
                             .clip(RoundedCornerShape(8.dp))
-                            .background(Color.White.copy(alpha = 0.16f))
+                            .background(Color.White.copy(alpha = 0.18f))
                             .clickable { onOpenFullscreenPlayer(card) }
-                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
@@ -275,44 +281,75 @@ fun FeedScreen(
             }
         }
 
-        // Seekable progress line: keep the visual line slim, but give it a generous touch target.
+        // Centered Kaixinguo-style seek preview card when dragging the bottom progress line.
+        SeekPreviewOverlay(state = seekPreview, wide = isWideVideo)
+
+        // Seekable progress line with live frame preview and generous touch target.
         if (playback.durationMs > 0L) {
-            val liveFraction = (playback.positionMs.toFloat() / playback.durationMs.toFloat()).coerceIn(0f, 1f)
+            val total = playback.durationMs
+            val liveFraction = (playback.positionMs.toFloat() / total.toFloat()).coerceIn(0f, 1f)
             val shownFraction = (feedSeekFraction ?: liveFraction).coerceIn(0f, 1f)
-            Box(
+            Canvas(
                 Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
                     .height(28.dp)
-                    .pointerInput(playback.durationMs, playback.episodeId) {
+                    .pointerInput(total, playback.episodeId) {
                         awaitEachGesture {
                             val down = awaitFirstDown(requireUnconsumed = false)
                             down.consume()
-                            var target = (down.position.x / size.width.toFloat().coerceAtLeast(1f)).coerceIn(0f, 1f)
-                            feedSeekFraction = target
-                            while (true) {
-                                val event = awaitPointerEvent()
-                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                                target = (change.position.x / size.width.toFloat().coerceAtLeast(1f)).coerceIn(0f, 1f)
-                                feedSeekFraction = target
-                                if (change.pressed) {
+                            val startPos = engine.player.currentPosition.coerceIn(0L, total)
+                            val wasPlaying = engine.player.playWhenReady && engine.player.isPlaying
+                            var targetFraction = (down.position.x / size.width.toFloat().coerceAtLeast(1f)).coerceIn(0f, 1f)
+                            var targetMs = (total * targetFraction).toLong().coerceIn(0L, total)
+                            var lifted = false
+                            var lastSeekAt = Long.MIN_VALUE
+
+                            feedSeekFraction = targetFraction
+                            seekPreview.begin(startPos, targetMs, total)
+                            engine.pause()
+                            engine.seekTo(targetMs)
+                            requestSeekPreviewFrame(seekPreview, scope)
+                            lastSeekAt = down.uptimeMillis
+
+                            try {
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                    if (!change.pressed) {
+                                        lifted = true
+                                        break
+                                    }
                                     change.consume()
-                                } else {
-                                    break
+                                    targetFraction = (change.position.x / size.width.toFloat().coerceAtLeast(1f)).coerceIn(0f, 1f)
+                                    targetMs = (total * targetFraction).toLong().coerceIn(0L, total)
+                                    feedSeekFraction = targetFraction
+                                    seekPreview.positionMs = targetMs
+                                    if (change.uptimeMillis - lastSeekAt >= 140L) {
+                                        engine.seekTo(targetMs)
+                                        lastSeekAt = change.uptimeMillis
+                                        requestSeekPreviewFrame(seekPreview, scope)
+                                    }
                                 }
+                            } finally {
+                                engine.seekTo(if (lifted) targetMs else startPos)
+                                seekPreview.end()
+                                feedSeekFraction = null
+                                if (wasPlaying) engine.player.play()
                             }
-                            engine.seekTo((playback.durationMs.toFloat() * target).toLong().coerceIn(0L, playback.durationMs))
-                            feedSeekFraction = null
                         }
                     },
-                contentAlignment = Alignment.Center,
             ) {
-                LinearProgressIndicator(
-                    progress = { shownFraction },
-                    modifier = Modifier.fillMaxWidth().height(2.dp),
-                    color = Color.White.copy(alpha = 0.9f),
-                    trackColor = Color.White.copy(alpha = 0.22f),
-                )
+                val active = feedSeekFraction != null
+                val barH = (if (active) 4.dp else 2.dp).toPx()
+                val knob = (if (active) 12.dp else 0.dp).toPx()
+                val y = size.height - 6.dp.toPx()
+                val w = size.width
+                drawRoundRect(Color.White.copy(alpha = 0.24f), Offset(0f, y - barH / 2), Size(w, barH), CornerRadius(barH / 2))
+                drawRoundRect(Color.White.copy(alpha = 0.92f), Offset(0f, y - barH / 2), Size(w * shownFraction, barH), CornerRadius(barH / 2))
+                if (active) {
+                    drawCircle(Color.White, knob / 2, Offset((w * shownFraction).coerceIn(knob / 2, w - knob / 2), y))
+                }
             }
         }
     }
