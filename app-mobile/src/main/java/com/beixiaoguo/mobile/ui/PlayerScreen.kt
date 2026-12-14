@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ActivityInfo
+import android.view.SurfaceView
 import android.content.res.Configuration
 import android.os.BatteryManager
 import androidx.activity.compose.BackHandler
@@ -164,6 +165,8 @@ private class PlayerHudState {
     var scrubbing by mutableStateOf(false)
     var scrubPositionMs by mutableLongStateOf(0L)
     var toast by mutableStateOf<String?>(null)
+    val seekPreview = SeekPreviewState()
+    var diagnosticsVisible by mutableStateOf(false)
 }
 
 @Composable
@@ -382,10 +385,17 @@ private fun PlayerVideoStage(
                     setShutterBackgroundColor(android.graphics.Color.BLACK)
                     setBackgroundColor(android.graphics.Color.BLACK)
                     player = engine.player
+                    hud.seekPreview.surfaceView = videoSurfaceView as? SurfaceView
                 }
             },
-            update = { view -> if (view.player !== engine.player) view.player = engine.player },
-            onRelease = { view -> view.player = null },
+            update = { view ->
+                if (view.player !== engine.player) view.player = engine.player
+                hud.seekPreview.surfaceView = view.videoSurfaceView as? SurfaceView
+            },
+            onRelease = { view ->
+                if (hud.seekPreview.surfaceView === view.videoSurfaceView) hud.seekPreview.surfaceView = null
+                view.player = null
+            },
             modifier = Modifier.fillMaxSize().offset { IntOffset(0, hud.swipeOffsetY.roundToInt()) },
         )
 
@@ -396,13 +406,12 @@ private fun PlayerVideoStage(
             },
         )
 
-        // Danmaku below top bar and controls.
-        AndroidView(
-            factory = { DanmakuOverlayView(it).apply { setComments(danmakuComments) } },
-            update = {
-                it.setComments(danmakuComments)
-                it.updatePlayback(playback.positionMs, playback.isPlaying, danmakuEnabled, playback.speed)
-            },
+        // Frame-synchronised, calm four-lane white danmaku.
+        DanmakuLayer(
+            comments = danmakuComments,
+            enabled = danmakuEnabled,
+            isPlaying = playback.isPlaying,
+            positionMsProvider = { engine.player.currentPosition },
             modifier = Modifier
                 .fillMaxSize()
                 .offset { IntOffset(0, hud.swipeOffsetY.roundToInt()) }
