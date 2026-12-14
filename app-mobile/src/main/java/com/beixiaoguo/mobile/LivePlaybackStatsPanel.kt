@@ -76,7 +76,7 @@ internal fun LivePlaybackStatsPanel(engine: CorePlaybackEngine, playback: Playba
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             StatCell("视频", snapshot.videoCodec.ifBlank { "等待轨道" }, Modifier.weight(1f))
             StatCell("音频", snapshot.audioCodec.ifBlank { "等待轨道" }, Modifier.weight(1f))
-            StatCell("分辨率", if (snapshot.width > 0 && snapshot.height > 0) "\${snapshot.width}×\${snapshot.height}" else "未知", Modifier.weight(1f))
+            StatCell("分辨率", if (snapshot.width > 0 && snapshot.height > 0) snapshot.width.toString() + "×" + snapshot.height.toString() else "未知", Modifier.weight(1f))
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             StatCell("帧率", snapshot.frameRate.takeIf { it > 0f }?.let { String.format(Locale.US, "%.1f fps", it) } ?: "未知", Modifier.weight(1f))
@@ -128,5 +128,5 @@ private fun formatClock(milliseconds: Long): String {
 
 private fun formatSpeed(speed: Float): String {
     val tenths = kotlin.math.round((speed.takeIf { it.isFinite() } ?: 1f).coerceIn(0.5f, 5f) * 10f).toInt()
-    return if (tenths % 10 == 0) (tenths / 10).toString() else "\${tenths / 10}.\${tenths % 10}"
+    return if (tenths % 10 == 0) (tenths / 10).toString() else (tenths / 10).toString() + "." + (tenths % 10).toString()
 }

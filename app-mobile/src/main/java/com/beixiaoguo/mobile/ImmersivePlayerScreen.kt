@@ -30,7 +30,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import android.content.res.Configuration
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.AnnotatedString
@@ -72,6 +74,7 @@ internal fun ImmersivePlayerScreen(
     val context = LocalContext.current
     val activity = context as? Activity
     val clipboard = LocalClipboardManager.current
+    val configuration = LocalConfiguration.current
     var controlsVisible by rememberSaveable { mutableStateOf(true) }
     var showMore by rememberSaveable { mutableStateOf(false) }
     var showSleepTimer by rememberSaveable { mutableStateOf(false) }
@@ -225,6 +228,11 @@ internal fun ImmersivePlayerScreen(
                         controlsVisible = true
                         toastText = if (touchLocked) "已锁定触摸与自动旋转" else "已解除触摸与自动旋转锁"
                     }) { Text(if (touchLocked) "🔓 解锁" else "🔒 锁定", color = Color.White) }
+                    if (landscape || configuration.orientation == Configuration.ORIENTATION_LANDSCAPE ||
+                        configuration.smallestScreenWidthDp >= 600
+                    ) {
+                        PlayerStatusBadge()
+                    }
                     TextButton(onClick = { if (!touchLocked) showMore = true }) { Text("⋯ 更多", color = Color.White) }
                 }
 

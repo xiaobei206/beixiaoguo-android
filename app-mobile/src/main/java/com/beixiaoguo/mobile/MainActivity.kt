@@ -564,10 +564,35 @@ private fun MobileRoot(lifecycleOwner: LifecycleOwner) {
                         val episodeCount = activeDetail?.takeIf { it.card.hardKey == selectedCard?.hardKey }?.episodes?.size
                             ?: selectedCard?.episodeCount ?: 0
                         TextButton(
-                            onClick = { showPlayerBody = true },
-                            enabled = selectedCard != null &&
-                                activeDetail?.card?.hardKey == selectedCard.hardKey &&
-                                activeDetail?.episodes?.isNotEmpty() == true
+                            onClick = {
+                                val card = selectedCard ?: return@TextButton
+                                val current = activeDetail
+                                if (current != null && current.card.hardKey == card.hardKey &&
+                                    playback.workId == card.id && current.episodes.isNotEmpty()
+                                ) {
+                                    showPlayerBody = true
+                                } else {
+                                    scope.launch {
+                                        try {
+                                            val detail = repository.detail(card)
+                                            if (detail.episodes.isEmpty()) {
+                                                throw IllegalStateException("该作品暂时没有可播放剧集")
+                                            }
+                                            activeDetail = detail
+                                            pinnedWork = detail.card
+                                            pendingPinKey = detail.card.hardKey
+                                            val resume = library.progress(card)
+                                            engine.play(detail, resume?.episodeIndex ?: 0, resume?.positionMs ?: 0L)
+                                            showPlayerBody = true
+                                        } catch (cancelled: CancellationException) {
+                                            throw cancelled
+                                        } catch (error: Throwable) {
+                                            loadError = error.message ?: "进入正文失败"
+                                        }
+                                    }
+                                }
+                            },
+                            enabled = selectedCard != null
                         ) {
                             Text("全 " + episodeCount + " 集 · 进入正文 ›", color = Color.White)
                         }
@@ -593,18 +618,29 @@ private fun MobileRoot(lifecycleOwner: LifecycleOwner) {
                         }
                     }
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(formatTime(if (playback.durationMs > 0) playback.positionMs else 0L), color = Color.White, style = MaterialTheme.typography.labelSmall)
                         var seekFraction by remember(playback.episodeId) { mutableFloatStateOf(0f) }
                         var dragging by remember(playback.episodeId) { mutableStateOf(false) }
+                        val seekDurationMs = playback.durationMs.takeIf { it > 0L } ?: 0L
+                        val shownPositionMs = if (dragging && seekDurationMs > 0L) {
+                            (seekDurationMs.toDouble() * seekFraction.coerceIn(0f, 1f)).toLong()
+                        } else playback.positionMs.coerceAtLeast(0L)
+                        Text(formatTime(if (seekDurationMs > 0L) shownPositionMs else 0L),
+                            color = if (dragging) Color(0xFFB6D4FF) else Color.White,
+                            style = MaterialTheme.typography.labelSmall)
                         Slider(
-                            value = if (dragging) seekFraction else if (playback.durationMs > 0) (playback.positionMs.toFloat() / playback.durationMs).coerceIn(0f, 1f) else 0f,
-                            onValueChange = { seekFraction = it; dragging = true },
+                            value = if (dragging) seekFraction else if (seekDurationMs > 0L)
+                                (playback.positionMs.toDouble() / seekDurationMs.toDouble()).toFloat().coerceIn(0f, 1f)
+                            else 0f,
+                            onValueChange = { seekFraction = it.coerceIn(0f, 1f); dragging = true },
                             onValueChangeFinished = {
-                                engine.seekTo((playback.durationMs * seekFraction).toLong())
+                                val duration = playback.durationMs.takeIf { it > 0L }
+                                if (duration != null) {
+                                    engine.seekTo((duration.toDouble() * seekFraction.coerceIn(0f, 1f)).toLong())
+                                }
                                 dragging = false
                             },
-                            enabled = playback.durationMs > 0,
-                            modifier = Modifier.weight(1f)
+                            enabled = seekDurationMs > 0L,
+                            modifier = Modifier.weight(1f).height(48.dp)
                         )
                         Text(formatTime(playback.durationMs), color = Color.White, style = MaterialTheme.typography.labelSmall)
                     }
