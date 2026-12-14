@@ -714,7 +714,7 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
             onDismissRequest = { showAbout = false },
             title = { Text("关于贝小果") },
             text = {
-                Text("贝小果 Android\n版本：0.1.16 · Build 17\n\n基于自有 Rust Core 的短剧播放客户端。投屏、接力与电视接收端需处于可互相发现的同一局域网。")
+                Text("贝小果 Android\n版本：0.1.17 · Build 18\n\n基于自有 Rust Core 的短剧播放客户端。投屏、接力与电视接收端需处于可互相发现的同一局域网。")
             },
             confirmButton = { TextButton(onClick = { showAbout = false }) { Text("知道了") } },
             dismissButton = { TextButton(onClick = { showAbout = false; showLicensePanel() }) { Text("第三方许可证") } }
