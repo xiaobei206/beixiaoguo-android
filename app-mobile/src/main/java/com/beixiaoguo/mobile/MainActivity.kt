@@ -1,6 +1,8 @@
 package com.beixiaoguo.mobile
 
 import android.os.Bundle
+import android.content.Intent
+import android.net.Uri
 import android.view.TextureView
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -73,6 +75,9 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
 import coil.compose.AsyncImage
 import com.beixiaoguo.coreadapter.CoreClientProvider
+import com.beixiaoguo.mobile.cast.PhoneHandoffReceiver
+import com.beixiaoguo.mobile.ui.CastHandoffDialog
+import com.beixiaoguo.mobile.ui.PlaybackLabDialog
 import com.beixiaoguo.domain.CoreCatalogRepository
 import com.beixiaoguo.domain.DanmakuComment
 import com.beixiaoguo.domain.FollowUpNotice
@@ -87,6 +92,7 @@ import com.beixiaoguo.player.CorePlaybackEngine
 import com.beixiaoguo.player.DanmakuOverlayView
 import com.beixiaoguo.player.DecoderCapabilities
 import com.beixiaoguo.player.PlaybackDiagnostics
+import com.beixiaoguo.player.PlaybackLabStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -148,6 +154,82 @@ private fun MobileRoot(lifecycleOwner: LifecycleOwner) {
     var showLicense by rememberSaveable { mutableStateOf(false) }
     var licenseText by remember { mutableStateOf("") }
     var speedValue by remember { mutableFloatStateOf(1f) }
+    var showPlayerBody by rememberSaveable { mutableStateOf(false) }
+    var showCastDialog by rememberSaveable { mutableStateOf(false) }
+    var showPlaybackLab by rememberSaveable { mutableStateOf(false) }
+    var showUpdateResult by rememberSaveable { mutableStateOf(false) }
+    var updateBusy by remember { mutableStateOf(false) }
+    var updateMessage by remember { mutableStateOf("") }
+    var updateUrl by remember { mutableStateOf("https://github.com/xiaobei206/beixiaoguo-android/releases/latest") }
+    var showResetResult by rememberSaveable { mutableStateOf(false) }
+    var resetMessage by remember { mutableStateOf("") }
+    var handoffNotice by remember { mutableStateOf("") }
+    val playbackLabStore = remember { PlaybackLabStore(context) }
+    val playbackLabState by playbackLabStore.state.collectAsState()
+    val phoneHandoffReceiver = remember(context.applicationContext) { PhoneHandoffReceiver(context) }
+
+    LaunchedEffect(playbackLabState.activeConfig) {
+        engine.configurePlaybackLab(playbackLabState.activeConfig)
+    }
+
+    fun showLicensePanel() {
+        licenseText = runCatching {
+            context.assets.open("licenses/CORE_THIRD_PARTY_LICENSES_AND_NOTICES.md")
+                .bufferedReader().use { it.readText() }
+        }.getOrElse {
+            "第三方许可清单尚未下载。运行 scripts/fetch-core-aar.sh 后重新构建即可查看完整声明。 " + it.message
+        }
+        showLicense = true
+    }
+
+    fun checkForUpdates() {
+        updateBusy = true
+        updateMessage = "正在检查 GitHub Release…"
+        updateUrl = "https://github.com/xiaobei206/beixiaoguo-android/releases/latest"
+        showUpdateResult = true
+        scope.launch {
+            try {
+                val release = AppUpdater.checkLatest(context)
+                updateUrl = release.pageUrl
+                val unsigned = release.assets.any { it.contains("unsigned", ignoreCase = true) }
+                updateMessage = buildString {
+                    append(if (release.isNewer) "发现新版本：" else "当前安装版本未低于最新 Release。")
+                    append(release.versionName)
+                    if (release.publishedAt.isNotBlank()) append("\n发布时间：").append(release.publishedAt)
+                    append("\n标签：").append(release.tagName)
+                    if (release.notes.isNotBlank()) append("\n\n更新说明：\n").append(release.notes)
+                    if (unsigned) {
+                        append("\n\n注意：当前 GitHub Release 提供的是 unsigned APK，无法保证覆盖安装现有版本；需要使用与已安装版本相同的签名密钥重新构建签名包。")
+                    }
+                }
+            } catch (error: Throwable) {
+                updateMessage = "检查更新失败：" + (error.message ?: error.javaClass.simpleName)
+            } finally {
+                updateBusy = false
+            }
+        }
+    }
+
+    fun resetAnonymousDevice() {
+        val detail = activeDetail
+        val episodeIndex = playback.episodeIndex
+        val positionMs = playback.positionMs
+        resetMessage = "正在更换 Rust Core 匿名设备身份…"
+        showResetResult = true
+        scope.launch {
+            engine.cancelCurrentAndAwait()
+            val result = withContext(Dispatchers.IO) { CoreClientProvider.resetAnonymousDevice(context) }
+            if (result.isSuccess) {
+                repository.invalidateDeviceReadiness()
+                if (detail != null) engine.play(detail, episodeIndex, positionMs)
+                resetMessage = "匿名设备已更换并重新激活。本机收藏、追更、历史和播放进度均保留。"
+                PlaybackDiagnostics.record("ANONYMOUS_DEVICE_RESET_UI_SUCCESS")
+            } else {
+                resetMessage = "更换失败：" + (result.exceptionOrNull()?.message ?: "Rust Core 未能完成设备重置")
+                PlaybackDiagnostics.recordThrowable("ANONYMOUS_DEVICE_RESET_UI_FAILED", result.exceptionOrNull() ?: IllegalStateException(resetMessage))
+            }
+        }
+    }
 
     suspend fun refreshFeed() {
         PlaybackDiagnostics.record("HOME_REFRESH_START")
@@ -316,6 +398,34 @@ private fun MobileRoot(lifecycleOwner: LifecycleOwner) {
         }
     }
 
+    DisposableEffect(phoneHandoffReceiver) {
+        phoneHandoffReceiver.start(
+            onPlay = { request ->
+                scope.launch {
+                    try {
+                        val detail = repository.detail(request.payload.seriesId)
+                        if (detail.episodes.isEmpty()) throw IllegalStateException("接力目标没有可播放剧集")
+                        val targetIndex = (request.payload.episode - 1).coerceIn(0, detail.episodes.lastIndex)
+                        activeDetail = detail
+                        pinnedWork = detail.card
+                        pendingPinKey = detail.card.hardKey
+                        tab = 0
+                        showPlayerBody = true
+                        engine.play(detail, targetIndex, request.payload.positionMs)
+                        handoffNotice = "已收到来自局域网的接力请求：" + detail.card.title +
+                            " · 第 " + (targetIndex + 1) + " 集"
+                        PlaybackDiagnostics.record("HANDOFF_RECEIVED seriesId=" + detail.card.id +
+                            "; episodeIndex=" + targetIndex + "; positionMs=" + request.payload.positionMs)
+                    } catch (error: Throwable) {
+                        handoffNotice = "接力接收失败：" + (error.message ?: error.javaClass.simpleName)
+                    }
+                }
+            },
+            onFailure = { message -> handoffNotice = "接力接收器异常：" + message }
+        )
+        onDispose { phoneHandoffReceiver.stop() }
+    }
+
     DisposableEffect(lifecycleOwner, engine) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP) {
@@ -343,6 +453,29 @@ private fun MobileRoot(lifecycleOwner: LifecycleOwner) {
         }
     }
 
+    if (showPlayerBody && activeDetail != null) {
+        ImmersivePlayerScreen(
+            engine = engine,
+            playback = playback,
+            activeDetail = activeDetail!!,
+            danmakuComments = danmakuComments,
+            danmakuEnabled = danmakuEnabled,
+            isFavorite = library.isFavorite(activeDetail!!.card),
+            isFollowing = library.isFollowing(activeDetail!!.card),
+            onToggleDanmaku = { danmakuEnabled = !danmakuEnabled },
+            onToggleFavorite = { library.toggleFavorite(activeDetail!!.card); libraryRevision++ },
+            onToggleFollowUp = { library.toggleFollowUp(activeDetail!!.card); libraryRevision++ },
+            onBack = { showPlayerBody = false },
+            onOpenEpisodes = { showEpisodes = true },
+            onOpenQuality = { showQuality = true },
+            onOpenSpeed = { speedValue = playback.speed; showSpeed = true },
+            onOpenPlaybackLab = { showPlaybackLab = true },
+            onOpenCast = { showCastDialog = true },
+            onCheckUpdates = { checkForUpdates() },
+            onResetAnonymousDevice = { resetAnonymousDevice() },
+            onShowLicense = { showLicensePanel() }
+        )
+    } else {
     Box(Modifier.fillMaxSize().background(Color(0xFF08090C))) {
         if (tab == 0) {
             if (selectedCard != null && !playback.isPlaying) {
@@ -421,7 +554,16 @@ private fun MobileRoot(lifecycleOwner: LifecycleOwner) {
                     }
                     Spacer(Modifier.height(8.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {
-                        TextButton(onClick = { showEpisodes = true }, enabled = activeDetail?.episodes?.isNotEmpty() == true) { Text("选集", color = Color.White) }
+                        val episodeCount = activeDetail?.takeIf { it.card.hardKey == selectedCard?.hardKey }?.episodes?.size
+                            ?: selectedCard?.episodeCount ?: 0
+                        TextButton(
+                            onClick = { showPlayerBody = true },
+                            enabled = selectedCard != null &&
+                                activeDetail?.card?.hardKey == selectedCard.hardKey &&
+                                activeDetail?.episodes?.isNotEmpty() == true
+                        ) {
+                            Text("全 " + episodeCount + " 集 · 进入正文 ›", color = Color.White)
+                        }
                         TextButton(onClick = {
                             selectedCard?.let { library.toggleFavorite(it); libraryRevision++ }
                         }, enabled = selectedCard != null) {
@@ -525,6 +667,7 @@ private fun MobileRoot(lifecycleOwner: LifecycleOwner) {
             }
         }
     }
+    }
 
     if (showEpisodes && activeDetail != null) {
         AlertDialog(
@@ -616,6 +759,71 @@ private fun MobileRoot(lifecycleOwner: LifecycleOwner) {
                 }) { Text("查看作品") }
             },
             dismissButton = { TextButton(onClick = { followUpNotices = emptyList() }) { Text("知道了") } }
+        )
+    }
+
+    if (showPlaybackLab) {
+        PlaybackLabDialog(
+            context = context,
+            store = playbackLabStore,
+            engine = engine,
+            onDismiss = { showPlaybackLab = false }
+        )
+    }
+
+    if (showCastDialog && activeDetail != null) {
+        CastHandoffDialog(
+            context = context,
+            detail = activeDetail!!,
+            playback = playback,
+            onDismiss = { showCastDialog = false }
+        )
+    }
+
+    if (showUpdateResult) {
+        AlertDialog(
+            onDismissRequest = { if (!updateBusy) showUpdateResult = false },
+            title = { Text("立即更新") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    if (updateBusy) {
+                        Text("正在检查…")
+                    } else {
+                        Text(updateMessage)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        runCatching {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(updateUrl)))
+                        }
+                        if (!updateBusy) showUpdateResult = false
+                    }
+                ) { Text("打开 GitHub Release") }
+            },
+            dismissButton = {
+                TextButton(onClick = { if (!updateBusy) showUpdateResult = false }) { Text("关闭") }
+            }
+        )
+    }
+
+    if (showResetResult) {
+        AlertDialog(
+            onDismissRequest = { showResetResult = false },
+            title = { Text("更换匿名设备") },
+            text = { Text(resetMessage) },
+            confirmButton = { TextButton(onClick = { showResetResult = false }) { Text("确定") } }
+        )
+    }
+
+    if (handoffNotice.isNotBlank()) {
+        AlertDialog(
+            onDismissRequest = { handoffNotice = "" },
+            title = { Text("接力播放") },
+            text = { Text(handoffNotice) },
+            confirmButton = { TextButton(onClick = { handoffNotice = "" }) { Text("确定") } }
         )
     }
 
