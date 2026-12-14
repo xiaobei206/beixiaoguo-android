@@ -407,7 +407,7 @@ internal fun ImmersivePlayerScreen(
                 Column(Modifier.verticalScroll(rememberScrollState())) {
                     Text(activeDetail.episodes.size.coerceAtLeast(activeDetail.card.episodeCount).toString() + " 集")
                     Spacer(Modifier.height(8.dp))
-                    Text(activeDetail.description.ifBlank { activeDetail.card.description }.ifBlank { "暂无简介" })
+                    Text(activeDetail.card.description.ifBlank { "暂无简介" })
                 }
             },
             confirmButton = { TextButton(onClick = { showSeriesInfo = false }) { Text("关闭") } }
