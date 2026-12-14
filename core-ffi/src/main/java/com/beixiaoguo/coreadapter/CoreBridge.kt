@@ -426,6 +426,7 @@ object CoreClientProvider {
         client.replaceDeviceProfile()
         client.ensureActiveDevice()
         diagnosticSink?.invoke("ANONYMOUS_DEVICE_RESET_DONE")
+        Unit
     }.onFailure { error ->
         diagnosticSink?.invoke("ANONYMOUS_DEVICE_RESET_FAILED type=" + error.javaClass.simpleName +
             "; message=" + (error.message ?: ""))
