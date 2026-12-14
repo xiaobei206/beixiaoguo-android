@@ -1,8 +1,12 @@
 package com.beixiaoguo.mobile
 
 import android.app.Activity
+import android.app.PictureInPictureParams
 import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
 import android.os.Build
+import android.util.Rational
+import android.view.View
 import android.view.TextureView
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
@@ -29,6 +33,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -59,6 +64,7 @@ internal fun ImmersivePlayerScreen(
     onOpenSpeed: () -> Unit,
     onOpenPlaybackLab: () -> Unit,
     onOpenCast: () -> Unit,
+    onOpenSearch: () -> Unit,
     onCheckUpdates: () -> Unit,
     onResetAnonymousDevice: () -> Unit,
     onShowLicense: () -> Unit
@@ -74,10 +80,43 @@ internal fun ImmersivePlayerScreen(
     var showStats by rememberSaveable { mutableStateOf(false) }
     var showSeriesInfo by rememberSaveable { mutableStateOf(false) }
     var landscape by rememberSaveable { mutableStateOf(false) }
+    var holdingSpeed by remember { mutableStateOf(false) }
+    var restoreSpeed by remember { mutableFloatStateOf(playback.speed) }
+    var toastText by remember { mutableStateOf("") }
     var seekFraction by remember(playback.episodeId) { mutableFloatStateOf(0f) }
     var dragging by remember(playback.episodeId) { mutableStateOf(false) }
+    val latestPosition by rememberUpdatedState(playback.positionMs)
+    val latestDuration by rememberUpdatedState(playback.durationMs)
+    val latestSpeed by rememberUpdatedState(playback.speed)
+    val view = LocalView.current
 
     BackHandler { onBack() }
+
+    LaunchedEffect(controlsVisible, playback.isPlaying, showMore, showSleepTimer, showStats) {
+        if (!controlsVisible || !playback.isPlaying || showMore || showSleepTimer || showStats) return@LaunchedEffect
+        delay(3_000L)
+        controlsVisible = false
+    }
+    LaunchedEffect(toastText) {
+        if (toastText.isBlank()) return@LaunchedEffect
+        val shown = toastText
+        delay(2_000L)
+        if (toastText == shown) toastText = ""
+    }
+    DisposableEffect(view, playback.isPlaying) {
+        view.keepScreenOn = playback.isPlaying
+        onDispose { view.keepScreenOn = false }
+    }
+    DisposableEffect(activity, landscape) {
+        val decor = activity?.window?.decorView
+        val previous = decor?.systemUiVisibility ?: 0
+        if (landscape) {
+            decor?.systemUiVisibility = View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_FULLSCREEN or
+                View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+        }
+        onDispose { decor?.systemUiVisibility = previous }
+    }
     DisposableEffect(activity) {
         onDispose {
             activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
@@ -99,7 +138,37 @@ internal fun ImmersivePlayerScreen(
             modifier = Modifier.fillMaxSize()
         )
         Box(Modifier.fillMaxSize().pointerInput(playback.workId, playback.episodeId) {
-            detectTapGestures(onTap = { controlsVisible = !controlsVisible })
+            detectTapGestures(
+                onTap = {
+                    if (!holdingSpeed) controlsVisible = !controlsVisible
+                },
+                onDoubleTap = { offset ->
+                    val duration = latestDuration
+                    if (duration > 0L) {
+                        val delta = if (offset.x < size.width / 2f) -10_000L else 10_000L
+                        val target = (latestPosition + delta).coerceIn(0L, duration)
+                        engine.seekTo(target)
+                        toastText = if (delta < 0L) "快退 10 秒" else "快进 10 秒"
+                        controlsVisible = true
+                    }
+                },
+                onLongPress = {
+                    if (!holdingSpeed) {
+                        restoreSpeed = latestSpeed
+                        holdingSpeed = true
+                        engine.setSpeed(2f)
+                        toastText = "长按临时 2×"
+                    }
+                },
+                onPress = {
+                    tryAwaitRelease()
+                    if (holdingSpeed) {
+                        engine.setSpeed(restoreSpeed)
+                        holdingSpeed = false
+                        toastText = "恢复 " + playerSpeed(restoreSpeed) + "×"
+                    }
+                }
+            )
         })
 
         if (controlsVisible) {
@@ -200,6 +269,9 @@ internal fun ImmersivePlayerScreen(
                             Text(if (playback.autoPlayNext) "连播开" else "连播关", color = Color.White)
                         }
                     }
+                    if (toastText.isNotBlank() && !controlsVisible) {
+                        Text(toastText, color = Color.White, style = MaterialTheme.typography.bodySmall)
+                    }
                     if (playback.status == "failed") {
                         Text(playback.message.ifBlank { "播放失败" }, color = Color(0xFFFFB4AB), style = MaterialTheme.typography.bodySmall)
                         TextButton(onClick = { engine.play(activeDetail, playback.episodeIndex, playback.positionMs) }) { Text("重试", color = Color.White) }
@@ -222,6 +294,20 @@ internal fun ImmersivePlayerScreen(
                     }
                     TextButton(onClick = { showMore = false; onOpenPlaybackLab() }, modifier = Modifier.fillMaxWidth()) { Text("播放实验室") }
                     TextButton(onClick = { showMore = false; onOpenCast() }, modifier = Modifier.fillMaxWidth()) { Text("自建投屏 / 接力播放") }
+                    TextButton(onClick = { showMore = false; onOpenSearch() }, modifier = Modifier.fillMaxWidth()) { Text("播中搜索") }
+                    TextButton(onClick = {
+                        showMore = false
+                        if (Build.VERSION.SDK_INT >= 26 &&
+                            activity?.packageManager?.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE) == true
+                        ) {
+                            activity.enterPictureInPictureMode(
+                                PictureInPictureParams.Builder().setAspectRatio(Rational(16, 9)).build()
+                            )
+                        } else {
+                            toastText = "当前设备不支持画中画"
+                            controlsVisible = true
+                        }
+                    }, modifier = Modifier.fillMaxWidth()) { Text("画中画") }
                     TextButton(onClick = { showMore = false; showStats = true }, modifier = Modifier.fillMaxWidth()) { Text("播放诊断 / Stats for nerds") }
                     TextButton(onClick = { showMore = false; showSeriesInfo = true }, modifier = Modifier.fillMaxWidth()) { Text("剧集详情") }
                     TextButton(onClick = { showMore = false; onCheckUpdates() }, modifier = Modifier.fillMaxWidth()) { Text("立即检查更新") }
