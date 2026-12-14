@@ -71,7 +71,7 @@ jobs:
       - name: Upload debug APKs
         uses: actions/upload-artifact@v4
         with:
-          name: beixiaoguo-android-build16-kaixinguo-ui-rust-core
+          name: beixiaoguo-android-build17-kaixinguo-ui-rust-core
           if-no-files-found: error
           retention-days: 14
           path: |
