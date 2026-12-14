@@ -47,6 +47,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Switch
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
@@ -618,6 +619,8 @@ fun MineScreen(
     onCheckUpdates: () -> Unit = {},
     onRequestResetAnonymousDevice: () -> Unit = {},
     onOpenAbout: () -> Unit = {},
+    receivingHandoff: Boolean = false,
+    onToggleReceivingHandoff: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -653,6 +656,15 @@ fun MineScreen(
                     DropdownMenuItem(
                         text = { Text("更换匿名设备") },
                         onClick = { menuExpanded = false; onRequestResetAnonymousDevice() },
+                    )
+                    DropdownMenuItem(
+                        text = {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text("接力播放接收", modifier = Modifier.weight(1f))
+                                Switch(checked = receivingHandoff, onCheckedChange = null)
+                            }
+                        },
+                        onClick = { menuExpanded = false; onToggleReceivingHandoff(!receivingHandoff) },
                     )
                     DropdownMenuItem(
                         text = { Text("关于贝小果") },
