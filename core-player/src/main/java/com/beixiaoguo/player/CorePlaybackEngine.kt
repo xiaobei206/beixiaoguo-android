@@ -378,6 +378,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
     }
 
     fun play(detail: WorkDetail, episodeIndex: Int = 0, startPositionMs: Long = 0L) {
+        pausePrewarm()
         val previousJob = activeJob
         val needsCoreCancellation = previousJob?.isActive == true
         val token = generation.incrementAndGet()
@@ -1047,6 +1048,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
     private fun fail(error: Throwable, layer: PlaybackFailureLayer) = fail("unspecified", error, layer)
 
     private fun fail(stage: String, error: Throwable, layer: PlaybackFailureLayer) {
+        if (layer == PlaybackFailureLayer.RESOURCE) mediaDiskCache.noteNetworkTrouble()
         val staged = error as? PlaybackStageException
         val effectiveStage = staged?.stageName ?: stage
         val effectiveError = staged?.cause ?: error
