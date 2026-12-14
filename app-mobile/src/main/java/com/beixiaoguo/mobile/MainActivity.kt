@@ -71,6 +71,7 @@ import com.beixiaoguo.domain.LocalLibraryStore
 import com.beixiaoguo.domain.WorkCard
 import com.beixiaoguo.domain.WorkDetail
 import com.beixiaoguo.mobile.AppUpdater
+import com.beixiaoguo.mobile.ui.AboutDialog
 import com.beixiaoguo.mobile.ui.AppRoute
 import com.beixiaoguo.mobile.ui.AppRouter
 import com.beixiaoguo.mobile.ui.AppTab
