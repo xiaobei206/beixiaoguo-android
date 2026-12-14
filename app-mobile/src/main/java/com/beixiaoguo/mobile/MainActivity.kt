@@ -535,6 +535,10 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
                             onOpenSeries = { router.openSeries(it) },
                             onPlayDirect = ::launchFormalPlayerForCard,
                             onRefreshLibrary = { libraryRevision++ },
+                            onOpenPlaybackLab = { showPlaybackLab = true },
+                            onCheckUpdates = ::checkForUpdates,
+                            onRequestResetAnonymousDevice = ::resetAnonymousDevice,
+                            onOpenAbout = { showAbout = true },
                         )
                     }
                 }
