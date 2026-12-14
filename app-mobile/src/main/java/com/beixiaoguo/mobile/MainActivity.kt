@@ -78,6 +78,7 @@ import com.beixiaoguo.coreadapter.CoreClientProvider
 import com.beixiaoguo.mobile.cast.PhoneHandoffReceiver
 import com.beixiaoguo.mobile.ui.CastHandoffDialog
 import com.beixiaoguo.mobile.ui.PlaybackLabDialog
+import com.beixiaoguo.mobile.ui.SearchInPlayerDialog
 import com.beixiaoguo.domain.CoreCatalogRepository
 import com.beixiaoguo.domain.DanmakuComment
 import com.beixiaoguo.domain.FollowUpNotice
@@ -157,6 +158,7 @@ private fun MobileRoot(lifecycleOwner: LifecycleOwner) {
     var showPlayerBody by rememberSaveable { mutableStateOf(false) }
     var showCastDialog by rememberSaveable { mutableStateOf(false) }
     var showPlaybackLab by rememberSaveable { mutableStateOf(false) }
+    var showPlayerSearch by rememberSaveable { mutableStateOf(false) }
     var showUpdateResult by rememberSaveable { mutableStateOf(false) }
     var updateBusy by remember { mutableStateOf(false) }
     var updateMessage by remember { mutableStateOf("") }
@@ -471,6 +473,7 @@ private fun MobileRoot(lifecycleOwner: LifecycleOwner) {
             onOpenSpeed = { speedValue = playback.speed; showSpeed = true },
             onOpenPlaybackLab = { showPlaybackLab = true },
             onOpenCast = { showCastDialog = true },
+            onOpenSearch = { showPlayerSearch = true },
             onCheckUpdates = { checkForUpdates() },
             onResetAnonymousDevice = { resetAnonymousDevice() },
             onShowLicense = { showLicensePanel() }
@@ -780,6 +783,35 @@ private fun MobileRoot(lifecycleOwner: LifecycleOwner) {
         )
     }
 
+    if (showPlayerSearch) {
+        SearchInPlayerDialog(
+            repository = repository,
+            onSelect = { card ->
+                if (activeDetail?.card?.hardKey == card.hardKey) {
+                    showPlayerSearch = false
+                } else {
+                    scope.launch {
+                        try {
+                            val detail = repository.detail(card)
+                            if (detail.episodes.isEmpty()) throw IllegalStateException("目标作品没有可播放剧集")
+                            activeDetail = detail
+                            pinnedWork = detail.card
+                            pendingPinKey = detail.card.hardKey
+                            tab = 0
+                            showPlayerBody = true
+                            engine.play(detail, 0, 0L)
+                            showPlayerSearch = false
+                            PlaybackDiagnostics.record("IN_PLAYER_SEARCH_SELECT id=" + detail.card.id)
+                        } catch (error: Throwable) {
+                            handoffNotice = "搜索后切换播放失败：" + (error.message ?: error.javaClass.simpleName)
+                        }
+                    }
+                }
+            },
+            onDismiss = { showPlayerSearch = false }
+        )
+    }
+
     if (showUpdateResult) {
         AlertDialog(
             onDismissRequest = { if (!updateBusy) showUpdateResult = false },
@@ -821,7 +853,7 @@ private fun MobileRoot(lifecycleOwner: LifecycleOwner) {
     if (handoffNotice.isNotBlank()) {
         AlertDialog(
             onDismissRequest = { handoffNotice = "" },
-            title = { Text("接力播放") },
+            title = { Text("设备与播放通知") },
             text = { Text(handoffNotice) },
             confirmButton = { TextButton(onClick = { handoffNotice = "" }) { Text("确定") } }
         )
