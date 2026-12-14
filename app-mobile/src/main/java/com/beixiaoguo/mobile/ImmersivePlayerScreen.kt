@@ -8,7 +8,6 @@ import android.os.Build
 import android.util.Rational
 import android.view.View
 import android.view.TextureView
-import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -91,7 +90,6 @@ internal fun ImmersivePlayerScreen(
     val latestSpeed by rememberUpdatedState(playback.speed)
     val view = LocalView.current
 
-    BackHandler { onBack() }
 
     LaunchedEffect(controlsVisible, playback.isPlaying, showMore, showSleepTimer, showStats) {
         if (!controlsVisible || !playback.isPlaying || showMore || showSleepTimer || showStats) return@LaunchedEffect
