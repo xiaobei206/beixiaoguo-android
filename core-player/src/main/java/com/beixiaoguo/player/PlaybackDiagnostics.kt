@@ -142,13 +142,13 @@ object PlaybackDiagnostics {
      */
     internal fun sanitizeDiagnosticMessage(message: String): String {
         val jsonSecret = Regex(
-            """(?i)("(?:authorization|proxy-authorization|cookie|set-cookie|access_token|refresh_token|token|secret|password|api[_-]?key|aes[_-]?key|content[_-]?key|key_material|signature|x-signature|x-oss-signature|x-tos-signature|gear[_-]?des[_-]?key|spade_a|kid|x-argus|x-ladon|x-gorgon|x-khronos|x-ss-stub|device[_-]?id|install[_-]?id|session[_-]?id|request[_-]?ip|passport)"\s*:\s*")((?:\\.|[^"\\])*)(")"""
+            """(?i)("(?:authorization|proxy-authorization|cookie|set-cookie|access_token|refresh_token|token|secret|password|api[_-]?key|aes[_-]?key|content[_-]?key|key_material|signature|x-signature|x-oss-signature|x-tos-signature|n80[_-]?tk|klink[_-]?egdi|gear[_-]?des[_-]?key|spade_a|kid|x-argus|x-ladon|x-gorgon|x-khronos|x-ss-stub|x-helios|x-medusa|device[_-]?id|install[_-]?id|device[_-]?id[_-]?str|install[_-]?id[_-]?str|session[_-]?id|request[_-]?ip|x-response-cinfo|passport)"\s*:\s*")((?:\\.|[^"\\])*)(")"""
         )
         val headerSecret = Regex(
-            """(?im)(^|[;\n]\s*)(authorization|proxy-authorization|cookie|set-cookie|x-bxg-capability|x-argus|x-ladon|x-gorgon|x-khronos|x-ss-stub)\s*:\s*([^\r\n;]+)"""
+            """(?im)(^|[;\n]\s*)(authorization|proxy-authorization|cookie|set-cookie|x-bxg-capability|x-argus|x-ladon|x-gorgon|x-khronos|x-ss-stub|x-helios|x-medusa|x-request-ip|x-response-cinfo)\s*:\s*([^\r\n;]+)"""
         )
         val querySecret = Regex(
-            """(?i)([?&](?:access_token|refresh_token|token|password|passwd|secret|api[_-]?key|sign|sig|signature|x-signature|x-oss-signature|x-tos-signature|x-argus|x-ladon|x-gorgon|x-khronos|x-ss-stub|x-bogus|gear[_-]?des[_-]?key|spade_a|kid|authorization|cookie|session[_-]?id|device[_-]?id|install[_-]?id|request[_-]?id|request[_-]?ip|passport|auth)=)[^&#\s,;]+"""
+            """(?i)([?&](?:access_token|refresh_token|token|password|passwd|secret|api[_-]?key|sign|sig|signature|x-signature|x-oss-signature|x-tos-signature|n80[_-]?tk|klink[_-]?egdi|x-argus|x-ladon|x-gorgon|x-khronos|x-ss-stub|x-bogus|gear[_-]?des[_-]?key|spade_a|kid|authorization|cookie|session[_-]?id|device[_-]?id|install[_-]?id|device[_-]?id[_-]?str|install[_-]?id[_-]?str|request[_-]?id|request[_-]?ip|passport|auth)=)[^&#\s,;\x22'<>}\]]+"""
         )
         return querySecret.replace(
             headerSecret.replace(
@@ -195,7 +195,11 @@ object PlaybackDiagnostics {
             normalized.contains("signature") || normalized.contains("accesskey") ||
             normalized.contains("contentkey") || normalized.contains("aeskey") ||
             normalized.contains("keymaterial") || normalized == "key" ||
-            normalized.contains("xssstub") || normalized.contains("passport")
+            normalized.contains("xssstub") || normalized.contains("xhelios") ||
+            normalized.contains("xmedusa") || normalized.contains("klinkegdi") ||
+            normalized.contains("n80tk") || normalized.endsWith("idstr") ||
+            normalized.contains("requestip") || normalized.contains("responsecinfo") ||
+            normalized.contains("passport")
     }
 
     private fun redactText(raw: String): String {

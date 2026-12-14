@@ -676,6 +676,17 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
         }
         val protection = payload.optJSONObject("protection") ?: root.optJSONObject("protection")
         val payloadProtected = protection?.optBoolean("selected_stream_protected", false) ?: false
+        val cencArmed = protection?.optBoolean("cenc_proxy_decryption_armed", false) ?: false
+        if (payloadProtected && !cencArmed) {
+            val failures = protection?.optJSONArray("cenc_key_failures")
+            val firstFailure = failures?.optJSONObject(0)
+            val keyFailure = firstFailure?.optString("reason").orEmpty()
+                .takeIf { it.isNotBlank() && it != "null" }
+            val suffix = keyFailure?.let { "; keySetupError=" + it }.orEmpty()
+            throw IllegalStateException(
+                "CENC fail-closed: selected protected stream has no registered proxy key" + suffix
+            )
+        }
         val parsed = rows.mapNotNull { item ->
             val url = extractStreamUrl(item)
             if (!url.startsWith("https://", true) && !url.startsWith("http://", true)) return@mapNotNull null
@@ -854,6 +865,8 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
         PlaybackDiagnostics.record("Terminal failure; stage=" + effectiveStage + "; layer=" + layer +
             "; errorType=" + effectiveError.javaClass.name + "; msg=" + diagnosticErrorText(effectiveError) + causeText +
             "\nSTACKTRACE_BEGIN\n" + Log.getStackTraceString(effectiveError) + "\nSTACKTRACE_END")
+        // Terminal errors must not leave the local HTTP server issuing more CDN ranges.
+        coreControlScope.launch { runCatching { stopProxySafely() } }
     }
 
     private fun diagnosticErrorText(error: Throwable): String = when (error) {

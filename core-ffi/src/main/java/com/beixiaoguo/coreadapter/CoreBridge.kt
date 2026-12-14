@@ -23,10 +23,10 @@ import java.util.Locale
 object DiagnosticPayloadSummary {
     private const val MAX_JSON_CHARS = 12_000
     private val querySecrets = Regex(
-        """(?i)([?&](?:access_token|refresh_token|token|sign|sig|signature|x-signature|x-oss-signature|x-tos-signature|x-argus|x-ladon|x-gorgon|x-khronos|x-ss-stub|x-bogus|authorization|cookie|password|passwd|secret|api[_-]?key|gear[_-]?des[_-]?key|spade_a|kid|device[_-]?id|install[_-]?id|iid|session[_-]?id|request[_-]?id|request[_-]?ip|passport|auth)=)[^&#\s,;]+"""
+        """(?i)([?&](?:access_token|refresh_token|token|sign|sig|signature|x-signature|x-oss-signature|x-tos-signature|n80[_-]?tk|klink[_-]?egdi|x-argus|x-ladon|x-gorgon|x-khronos|x-ss-stub|x-bogus|authorization|cookie|password|passwd|secret|api[_-]?key|gear[_-]?des[_-]?key|spade_a|kid|device[_-]?id|install[_-]?id|device[_-]?id[_-]?str|install[_-]?id[_-]?str|iid|session[_-]?id|request[_-]?id|request[_-]?ip|passport|auth)=)[^&#\s,;\x22'<>}\]]+"""
     )
     private val headerSecrets = Regex(
-        """(?im)(^|[;\n]\s*)(authorization|proxy-authorization|cookie|set-cookie|x-bxg-capability|x-argus|x-ladon|x-gorgon|x-khronos|x-ss-stub)\s*:\s*([^\r\n;]+)"""
+        """(?im)(^|[;\n]\s*)(authorization|proxy-authorization|cookie|set-cookie|x-bxg-capability|x-argus|x-ladon|x-gorgon|x-khronos|x-ss-stub|x-helios|x-medusa|x-request-ip|x-response-cinfo)\s*:\s*([^\r\n;]+)"""
     )
     private val urls = Regex("""https?://[^\s"'<>]+""")
     private val sensitiveKeys = setOf(
@@ -35,7 +35,8 @@ object DiagnosticPayloadSummary {
         "xargus", "xladon", "xgorgon", "xkhronos", "xssstub", "xbogus", "password", "passwd",
         "secret", "apikey", "geardeskey", "spadea", "kid", "key", "aeskey", "contentkey",
         "keymaterial", "passport", "auth", "deviceid", "installid", "iid", "sessionid",
-        "requestid", "requestip", "capability"
+        "requestid", "requestip", "capability", "n80tk", "klinkegdi",
+        "deviceidstr", "installidstr", "xhelios", "xmedusa", "xrequestip", "xresponsecinfo"
     )
 
     fun isSensitiveKey(name: String): Boolean {
