@@ -540,20 +540,7 @@ private fun PlayerVideoStage(
 
         // Center playback status overlays (pause / buffering / scrub preview / failure).
         when {
-            hud.scrubbing -> Box(
-                Modifier
-                    .align(Alignment.Center)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(Color(0xDD111111))
-                    .padding(horizontal = 20.dp, vertical = 12.dp),
-            ) {
-                Text(
-                    "${formatClockMs(hud.scrubPositionMs)} / ${formatClockMs(playback.durationMs)}",
-                    color = Color.White,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                )
-            }
+            hud.seekPreview.seeking -> Unit
             playback.status == "loading" || playback.status == "buffering" -> {
                 CircularProgressIndicator(color = Color.White, modifier = Modifier.align(Alignment.Center))
             }
@@ -580,6 +567,18 @@ private fun PlayerVideoStage(
                     modifier = Modifier.align(Alignment.Center).size(76.dp),
                 )
             }
+        }
+
+        SeekPreviewOverlay(
+            state = hud.seekPreview,
+            wide = engine.player.videoSize.width > engine.player.videoSize.height,
+        )
+        if (hud.diagnosticsVisible) {
+            PlaybackStatsOverlay(
+                engine = engine,
+                playback = playback,
+                modifier = Modifier.align(Alignment.TopStart).padding(start = 12.dp, top = if (landscape) 12.dp else 76.dp),
+            )
         }
 
         // Top controls, pills & bottom progress bar.
@@ -620,6 +619,7 @@ private fun PlayerVideoStage(
 
             AnimatedVisibility(visible = hud.controlsVisible, enter = fadeIn(tween(180)), exit = fadeOut(tween(220))) {
                 PlayerProgressBar(
+                    engine = engine,
                     playback = playback,
                     hud = hud,
                     onSeek = { engine.seekTo(it) },
@@ -1006,11 +1006,13 @@ private fun sleepTimerLabel(timer: SleepTimer): String = when (timer) {
 
 @Composable
 private fun PlayerProgressBar(
+    engine: CorePlaybackEngine,
     playback: PlaybackSnapshot,
     hud: PlayerHudState,
     onSeek: (Long) -> Unit,
     modifier: Modifier,
 ) {
+    val scope = rememberCoroutineScope()
     val total = playback.durationMs.coerceAtLeast(0L)
     var draggedFraction by remember(playback.episodeId) { mutableStateOf<Float?>(null) }
     val liveFraction = if (total > 0L) (playback.positionMs.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
@@ -1027,8 +1029,9 @@ private fun PlayerProgressBar(
             IconButton(onClick = { onSeek((playback.positionMs - 10_000L).coerceAtLeast(0L)) }, enabled = total > 0L, modifier = Modifier.size(36.dp)) {
                 Icon(Icons.Filled.Replay10, contentDescription = "快退 10 秒", tint = Color.White, modifier = Modifier.size(22.dp))
             }
+            val shownMs = if (draggedFraction != null) (total * draggedFraction!!).toLong() else playback.positionMs
             Text(
-                "${formatClockMs(if (draggedFraction != null) (total * draggedFraction!!).toLong() else playback.positionMs)} / ${formatClockMs(total)}",
+                "${formatClockMs(shownMs)} / ${formatClockMs(total)}",
                 color = Color.White,
                 style = MaterialTheme.typography.labelMedium.merge(ShadowTextStyle),
                 textAlign = TextAlign.Center,
@@ -1039,24 +1042,48 @@ private fun PlayerProgressBar(
             }
         }
         Canvas(
-            Modifier.fillMaxWidth().height(28.dp).pointerInput(total) {
+            Modifier.fillMaxWidth().height(28.dp).pointerInput(total, playback.episodeId) {
                 if (total <= 0L) return@pointerInput
                 awaitEachGesture {
                     val down = awaitFirstDown()
                     down.consume()
+                    val startPos = engine.player.currentPosition.coerceIn(0L, total)
+                    val wasPlaying = engine.player.playWhenReady && engine.player.isPlaying
+                    var targetFraction = (down.position.x / size.width.toFloat().coerceAtLeast(1f)).coerceIn(0f, 1f)
+                    var targetMs = (total * targetFraction).toLong().coerceIn(0L, total)
+                    var lifted = false
+                    var lastSeekAt = Long.MIN_VALUE
+                    draggedFraction = targetFraction
                     hud.controlsPinned = true
+                    hud.seekPreview.begin(startPos, targetMs, total)
+                    engine.pause()
+                    onSeek(targetMs)
+                    requestSeekPreviewFrame(hud.seekPreview, scope)
+                    lastSeekAt = down.uptimeMillis
                     try {
-                        draggedFraction = (down.position.x / size.width).coerceIn(0f, 1f)
                         while (true) {
-                            val c = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
-                            if (!c.pressed) break
-                            c.consume()
-                            draggedFraction = (c.position.x / size.width).coerceIn(0f, 1f)
+                            val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
+                            if (!change.pressed) {
+                                lifted = true
+                                break
+                            }
+                            change.consume()
+                            targetFraction = (change.position.x / size.width.toFloat().coerceAtLeast(1f)).coerceIn(0f, 1f)
+                            targetMs = (total * targetFraction).toLong().coerceIn(0L, total)
+                            draggedFraction = targetFraction
+                            hud.seekPreview.positionMs = targetMs
+                            if (change.uptimeMillis - lastSeekAt >= 140L) {
+                                onSeek(targetMs)
+                                lastSeekAt = change.uptimeMillis
+                                requestSeekPreviewFrame(hud.seekPreview, scope)
+                            }
                         }
-                        draggedFraction?.let { onSeek((total * it).toLong()) }
                     } finally {
+                        onSeek(if (lifted) targetMs else startPos)
+                        hud.seekPreview.end()
                         draggedFraction = null
                         hud.controlsPinned = false
+                        if (wasPlaying) engine.player.play()
                     }
                 }
             },
@@ -1073,7 +1100,6 @@ private fun PlayerProgressBar(
         }
     }
 }
-
 @Composable
 private fun BottomEpisodeBar(total: Int, onOpen: () -> Unit) {
     Row(
