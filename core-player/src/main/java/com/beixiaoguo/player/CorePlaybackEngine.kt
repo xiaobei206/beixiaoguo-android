@@ -694,6 +694,48 @@ class CorePlaybackEngine(
         }
     }
 
+    /**
+     * Resolve one home-feed card's first episode before it becomes visible.
+     * It populates the same short-lived cache consumed by play(), avoiding a
+     * second Core resolver request when the user settles on that card.
+     * Only stream metadata is prepared here; the video body is not downloaded.
+     */
+    suspend fun prewarmFeedEpisode(detail: WorkDetail, episodeIndex: Int): Boolean {
+        val episode = detail.episodes.getOrNull(episodeIndex) ?: return false
+        if (detail.card.id.isBlank() || episode.id.isBlank()) return false
+        val key = detail.card.id + "|" + episode.id
+        val cached = synchronized(prewarmedVariants) {
+            prewarmedVariants[key]
+                ?.takeIf { SystemClock.elapsedRealtime() - it.first in 0L..(4 * 60 * 1000L) }
+                ?.second
+        }
+        if (!cached.isNullOrEmpty()) return true
+        return try {
+            val options = JSONObject().put("quality", "1080p")
+                .put("capabilities", DecoderCapabilities.jsonCapabilities())
+            val raw = withContext(Dispatchers.IO) {
+                core.resolvePlayback(episode.id, options.toString())
+            }
+            val parsed = parseVariants(raw)
+            if (parsed.isEmpty()) {
+                PlaybackDiagnostics.record("FEED_PREWARM_EMPTY; workId=" + detail.card.id + "; episodeId=" + episode.id)
+                false
+            } else {
+                synchronized(prewarmedVariants) {
+                    prewarmedVariants[key] = SystemClock.elapsedRealtime() to parsed
+                }
+                PlaybackDiagnostics.record("FEED_PREWARM_DONE; workId=" + detail.card.id +
+                    "; episodeId=" + episode.id + "; variants=" + parsed.size)
+                true
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            PlaybackDiagnostics.recordThrowable("FEED_PREWARM_FAILED workId=" + detail.card.id, error)
+            false
+        }
+    }
+
     fun setAutoPlayNext(enabled: Boolean) {
         autoPlayNextEnabled = enabled
         update { it.copy(autoPlayNext = enabled) }
