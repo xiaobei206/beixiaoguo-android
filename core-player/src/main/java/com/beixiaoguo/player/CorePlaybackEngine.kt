@@ -322,6 +322,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
             }
             override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) {
                 update { it.copy(videoWidth = videoSize.width, videoHeight = videoSize.height) }
+                LivePlaybackMetrics.beginEpisode(mutableState.value.episodeId, videoSize.width, videoSize.height)
                 PlaybackDiagnostics.record("Video size=" + videoSize.width + "x" + videoSize.height)
             }
             override fun onPlayerError(error: PlaybackException) { handlePlaybackError(error) }
@@ -340,7 +341,37 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
                 initializationDurationMs: Long
             ) {
                 update { it.copy(decoderName = decoderName) }
+                LivePlaybackMetrics.onDecoderInitialized(decoderName)
                 PlaybackDiagnostics.record("Decoder initialized; durationMs=" + initializationDurationMs + "; name=" + decoderName)
+            }
+            override fun onBandwidthEstimate(
+                eventTime: AnalyticsListener.EventTime,
+                totalLoadTimeMs: Int,
+                totalBytesLoaded: Long,
+                bitrateEstimate: Long
+            ) {
+                LivePlaybackMetrics.onBandwidthEstimate(bitrateEstimate)
+            }
+            override fun onVideoInputFormatChanged(
+                eventTime: AnalyticsListener.EventTime,
+                format: androidx.media3.common.Format,
+                decoderReuseEvaluation: androidx.media3.exoplayer.DecoderReuseEvaluation?
+            ) {
+                LivePlaybackMetrics.onVideoFormat(format)
+            }
+            override fun onAudioInputFormatChanged(
+                eventTime: AnalyticsListener.EventTime,
+                format: androidx.media3.common.Format,
+                decoderReuseEvaluation: androidx.media3.exoplayer.DecoderReuseEvaluation?
+            ) {
+                LivePlaybackMetrics.onAudioFormat(format)
+            }
+            override fun onDroppedVideoFrames(
+                eventTime: AnalyticsListener.EventTime,
+                droppedFrames: Int,
+                elapsedMs: Long
+            ) {
+                LivePlaybackMetrics.onDroppedVideoFrames(droppedFrames)
             }
             override fun onVideoCodecError(eventTime: AnalyticsListener.EventTime, videoCodecError: Exception) {
                 PlaybackDiagnostics.recordThrowable("Codec event error=" + videoCodecError.javaClass.simpleName, videoCodecError)
@@ -387,6 +418,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
         player.stop()
         requestStartedAt = SystemClock.elapsedRealtime()
         val episode = detail.episodes.getOrNull(activeEpisodeIndex)
+        LivePlaybackMetrics.beginEpisode(episode?.id.orEmpty())
         PlaybackDiagnostics.record("Stage=play_start; episodeCount=" + detail.episodes.size + "; " + detail.diagnosticSummary)
         update { it.copy(status = "loading", message = "正在载入播放资源…",
             workId = detail.card.id, workTitle = detail.card.title,
@@ -693,6 +725,8 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
      * Media3 Player is application-main-thread confined; callers must capture this
      * snapshot on Dispatchers.Main before handing the resulting String to IO export.
      */
+    fun playbackMetricsSnapshot(): LivePlaybackMetrics.Snapshot = LivePlaybackMetrics.snapshot()
+
     fun diagnosticsSnapshot(): String = buildString {
         val current = mutableState.value
         appendLine("PlaybackSnapshot=" + current)
@@ -822,6 +856,7 @@ class CorePlaybackEngine(context: Context, private val core: BeixiaoguoClient) {
         }
         val httpFactory = DefaultHttpDataSource.Factory().setConnectTimeoutMs(12_000).setReadTimeoutMs(20_000)
             .setAllowCrossProtocolRedirects(false).setDefaultRequestProperties(prepared.headers)
+            .setTransferListener(LivePlaybackMetrics)
         val dataFactory = DefaultDataSource.Factory(appContext, httpFactory)
         diagnosticStage = "media_source_create"
         PlaybackDiagnostics.record("Stage=media_source_create")

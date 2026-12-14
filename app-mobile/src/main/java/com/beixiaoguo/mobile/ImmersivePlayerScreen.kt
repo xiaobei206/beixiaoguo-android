@@ -420,8 +420,13 @@ internal fun ImmersivePlayerScreen(
             onDismissRequest = { showStats = false },
             title = { Text("Stats for nerds / 播放诊断") },
             text = {
-                Text(report, Modifier.fillMaxWidth().height(360.dp).verticalScroll(rememberScrollState()),
-                    style = MaterialTheme.typography.bodySmall)
+                Column(
+                    Modifier.fillMaxWidth().heightIn(max = 520.dp).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    LivePlaybackStatsPanel(engine, playback)
+                    Text(report, style = MaterialTheme.typography.bodySmall)
+                }
             },
             confirmButton = { TextButton(onClick = { clipboard.setText(AnnotatedString(report)) }) { Text("复制诊断") } },
             dismissButton = { TextButton(onClick = { showStats = false }) { Text("关闭") } }
