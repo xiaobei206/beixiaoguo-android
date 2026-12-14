@@ -44,7 +44,7 @@ class DanmakuLanes(
                 val enter = maxOf(clear[lane], c.offsetMs)
                 if (enter - c.offsetMs > MAX_WAIT_MS) continue
                 val w = estimateEms(c.text)
-                clear[lane] = enter + crossingMs(w + GAP_EMS)
+                clear[lane] = enter + crossingMs(screenEms + w + GAP_EMS)
                 out += DanmakuFlight(
                     comment = c,
                     lane = lane,
