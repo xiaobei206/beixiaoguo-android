@@ -432,7 +432,7 @@ private fun MobileRoot(lifecycleOwner: LifecycleOwner) {
     DisposableEffect(lifecycleOwner, engine) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP &&
-                (Build.VERSION.SDK_INT < 26 || (context as? Activity)?.isInPictureInPictureMode != true)
+                (Build.VERSION.SDK_INT < 26 || (lifecycleOwner as? ComponentActivity)?.isInPictureInPictureMode != true)
             ) {
                 engine.pause()
                 val detail = activeDetail
