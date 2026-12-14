@@ -15,6 +15,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -33,6 +35,7 @@ import androidx.compose.material.icons.outlined.StarOutline
 import androidx.compose.material.icons.outlined.ThumbDownOffAlt
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -80,6 +83,9 @@ fun FeedScreen(
     danmakuComments: List<DanmakuComment>,
     danmakuEnabled: Boolean,
     playerAttachedToFeed: Boolean,
+    feedChannel: String,
+    onSelectFeedChannel: (String) -> Unit,
+    onRefreshFeed: () -> Unit,
     library: LocalLibraryStore,
     libraryRevision: Int,
     onRetryRefresh: () -> Unit,
@@ -96,7 +102,7 @@ fun FeedScreen(
             pagerState.scrollToPage(cards.lastIndex)
         }
     }
-    val selectedCard = cards.getOrNull(pagerState.currentPage)
+    val selectedCard = cards.getOrNull(pagerState.settledPage)
     var feedSeekFraction by remember(playback.episodeId) { mutableStateOf<Float?>(null) }
     val isFav = remember(selectedCard?.hardKey, libraryRevision) {
         selectedCard != null && library.isFavorite(selectedCard)
@@ -125,56 +131,13 @@ fun FeedScreen(
             return@Box
         }
 
-        if (playerAttachedToFeed) {
-            AndroidView(
-                factory = { ctx ->
-                    PlayerView(ctx).apply {
-                        useController = false
-                        resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
-                        setShutterBackgroundColor(android.graphics.Color.BLACK)
-                        setBackgroundColor(android.graphics.Color.BLACK)
-                        player = engine.player
-                        seekPreview.surfaceView = videoSurfaceView as? SurfaceView
-                    }
-                },
-                update = { view ->
-                    if (view.player !== engine.player) view.player = engine.player
-                    seekPreview.surfaceView = view.videoSurfaceView as? SurfaceView
-                },
-                onRelease = { view ->
-                    if (seekPreview.surfaceView === view.videoSurfaceView) seekPreview.surfaceView = null
-                    view.player = null
-                },
-                modifier = Modifier.fillMaxSize(),
-            )
-        }
-
-        if (selectedCard != null && !playback.isPlaying && playback.firstFrameMs == 0L) {
-            AsyncImage(
-                model = selectedCard.coverUrl,
-                contentDescription = null,
-                modifier = Modifier.fillMaxSize().alpha(0.45f),
-                contentScale = ContentScale.Crop,
-            )
-        }
-
-        if (playerAttachedToFeed) {
-            DanmakuLayer(
-                comments = danmakuComments,
-                enabled = danmakuEnabled,
-                isPlaying = playback.isPlaying,
-                positionMsProvider = { engine.player.currentPosition.coerceAtLeast(0L) },
-                modifier = Modifier.fillMaxSize().statusBarsPadding().padding(top = 44.dp),
-            )
-        }
-
         VerticalPager(
             state = pagerState,
             modifier = Modifier.fillMaxSize(),
             key = { index -> cards.getOrNull(index)?.hardKey ?: "feed-stale-page-$index" },
         ) { page ->
             val card = cards.getOrNull(page) ?: return@VerticalPager
-            val isCurrent = page == pagerState.currentPage
+            val isCurrent = page == pagerState.settledPage
             Box(
                 Modifier
                     .fillMaxSize()
@@ -183,6 +146,46 @@ fun FeedScreen(
                         indication = null,
                     ) { if (isCurrent) engine.pauseOrResume() },
             ) {
+                // Keep the player attached to the outgoing page until the pager settles;
+                // the native video surface then moves with the page's vertical animation.
+                if (playerAttachedToFeed && isCurrent) {
+                    AndroidView(
+                        factory = { ctx ->
+                            PlayerView(ctx).apply {
+                                useController = false
+                                resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                                setShutterBackgroundColor(android.graphics.Color.BLACK)
+                                setBackgroundColor(android.graphics.Color.BLACK)
+                                player = engine.player
+                                seekPreview.surfaceView = videoSurfaceView as? SurfaceView
+                            }
+                        },
+                        update = { view ->
+                            if (view.player !== engine.player) view.player = engine.player
+                            seekPreview.surfaceView = view.videoSurfaceView as? SurfaceView
+                        },
+                        onRelease = { view ->
+                            if (seekPreview.surfaceView === view.videoSurfaceView) seekPreview.surfaceView = null
+                            if (view.player === engine.player) view.player = null
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+                if (isCurrent && playback.workId != card.id) {
+                    AsyncImage(
+                        model = card.coverUrl,
+                        contentDescription = null,
+                        modifier = Modifier.fillMaxSize(),
+                        contentScale = ContentScale.Crop,
+                    )
+                } else if (isCurrent && !playback.isPlaying && playback.firstFrameMs == 0L) {
+                    AsyncImage(
+                        model = card.coverUrl,
+                        contentDescription = null,
+                        modifier = Modifier.fillMaxSize().alpha(0.5f),
+                        contentScale = ContentScale.Crop,
+                    )
+                }
                 Box(
                     Modifier.fillMaxSize().background(
                         Brush.verticalGradient(
@@ -193,6 +196,16 @@ fun FeedScreen(
                         )
                     )
                 )
+
+                if (isCurrent && playerAttachedToFeed) {
+                    DanmakuLayer(
+                        comments = danmakuComments,
+                        enabled = danmakuEnabled,
+                        isPlaying = playback.isPlaying,
+                        positionMsProvider = { engine.player.currentPosition.coerceAtLeast(0L) },
+                        modifier = Modifier.fillMaxSize().statusBarsPadding().padding(top = 44.dp),
+                    )
+                }
 
                 if (isCurrent && !seekPreview.seeking) {
                     when {
@@ -284,8 +297,6 @@ fun FeedScreen(
                         )
                     }
                 }
-            }
-        }
 
         // Centered Kaixinguo-style seek preview card when dragging the bottom progress line.
         SeekPreviewOverlay(state = seekPreview, wide = isWideVideo)
@@ -357,6 +368,29 @@ fun FeedScreen(
                     drawCircle(Color.White, knob / 2, Offset((w * shownFraction).coerceIn(knob / 2, w - knob / 2), y))
                 }
             }
+        }
+
+            }
+        }
+
+        Row(
+            Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .statusBarsPadding()
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            listOf("推荐", "真人剧", "漫剧", "找剧", "电影", "经典").forEach { channel ->
+                FilterChip(
+                    selected = feedChannel == channel,
+                    onClick = { if (feedChannel != channel) onSelectFeedChannel(channel) },
+                    label = { Text(channel, maxLines = 1) },
+                )
+            }
+            TextButton(onClick = onRefreshFeed) { Text("换一批") }
         }
     }
 }
