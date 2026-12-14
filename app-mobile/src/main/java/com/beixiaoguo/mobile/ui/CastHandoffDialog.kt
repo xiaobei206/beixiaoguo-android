@@ -1,6 +1,7 @@
 package com.beixiaoguo.mobile.ui
 
 import android.content.Context
+import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -33,6 +34,7 @@ import com.beixiaoguo.mobile.cast.TvDiscovery
 import com.beixiaoguo.mobile.cast.TvHandoffClient
 import com.beixiaoguo.mobile.cast.TvHandoffException
 import com.beixiaoguo.mobile.cast.TvHandoffPayload
+import com.beixiaoguo.mobile.cast.TvHandoffResultRecord
 import com.beixiaoguo.player.PlaybackSnapshot
 import kotlinx.coroutines.launch
 
@@ -97,15 +99,23 @@ internal fun CastHandoffDialog(
                                 scope.launch {
                                     try {
                                         val reply = TvHandoffClient.send(target, payload)
-                                        resultMessage = if (reply.accepted) {
-                                            "已收到 " + target.displayName + " 的确认：" + reply.message
+                                        if (reply.accepted) {
+                                            val message = reply.message.ifBlank { "目标设备已确认接力请求" }
+                                            resultMessage = "已收到 " + target.displayName + " 的确认：" + message
+                                            TvHandoffResultRecord.save(appContext, target.displayName, payload, true, false, message)
+                                            Toast.makeText(appContext, "接力成功：${target.displayName} 已接受播放任务", Toast.LENGTH_LONG).show()
+                                            onDismiss()
                                         } else {
-                                            target.displayName + " 拒绝接力：" + reply.message
+                                            val message = reply.message.ifBlank { "目标设备拒绝接力" }
+                                            resultMessage = target.displayName + " 拒绝接力：" + message
+                                            TvHandoffResultRecord.save(appContext, target.displayName, payload, false, false, message)
                                         }
                                     } catch (error: TvHandoffException) {
                                         resultMessage = error.message ?: "接力请求失败"
+                                        TvHandoffResultRecord.save(appContext, target.displayName, payload, false, false, resultMessage)
                                     } catch (error: Exception) {
                                         resultMessage = error.message ?: "接力请求失败"
+                                        TvHandoffResultRecord.save(appContext, target.displayName, payload, false, false, resultMessage)
                                     } finally {
                                         sendingKey = null
                                     }

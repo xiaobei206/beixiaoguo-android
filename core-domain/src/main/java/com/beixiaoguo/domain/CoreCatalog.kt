@@ -926,7 +926,6 @@ class CoreCatalogRepository(
             require(q.length <= 256) { "Search text is too long" }
             require(pageSize in 1..50) { "Search page size must be between 1 and 50" }
             require(cursor.length <= 1024) { "Search cursor is too long" }
-
             val started = android.os.SystemClock.elapsedRealtime()
             val queryKey = q.lowercase(Locale.ROOT)
             try {
@@ -934,26 +933,12 @@ class CoreCatalogRepository(
                 library.recordSearch(q)
                 diagnostic("CATALOG_SEARCH_START queryChars=" + q.length +
                     "; cursorLength=" + cursor.length + "; pageSize=" + pageSize)
-
                 fun callStrategy(strategy: String): CatalogPage? = runCatching {
                     val raw = when (strategy) {
-                        "snake_tab_series" -> core.searchCatalogWithOptions(
-                            JSONObject().put("query", q).put("cursor", cursor)
-                                .put("page_size", pageSize).put("tab", "剧集").toString()
-                        )
-                        "pascal_tab_series" -> core.searchCatalogWithOptions(
+                        // Matches Rust CatalogSearchOptions' serde-renamed field names.
+                        "options" -> core.searchCatalogWithOptions(
                             JSONObject().put("Query", q).put("Cursor", cursor)
-                                .put("PageSize", pageSize).put("Tab", "剧集").toString()
-                        )
-                        "snake_short_play" -> core.searchCatalogWithOptions(
-                            JSONObject().put("query", q).put("cursor", cursor)
-                                .put("page_size", pageSize)
-                                .put("filters", JSONArray().put("content_type_short_play")).toString()
-                        )
-                        "pascal_short_play" -> core.searchCatalogWithOptions(
-                            JSONObject().put("Query", q).put("Cursor", cursor)
-                                .put("PageSize", pageSize)
-                                .put("Filters", JSONArray().put("content_type_short_play")).toString()
+                                .put("PageSize", pageSize).toString()
                         )
                         else -> core.searchCatalog(q, cursor, pageSize)
                     }
@@ -963,54 +948,33 @@ class CoreCatalogRepository(
                     diagnosticError("CATALOG_SEARCH_STRATEGY_FAILED strategy=$strategy", it)
                 }.getOrNull()
 
-                // Cursors belong to the strategy that created them. Never silently switch APIs
-                // halfway through a paginated search, or the result set can jump to unrelated works.
-                val orderedStrategies = if (cursor.isNotBlank()) {
-                    listOfNotNull(searchStrategies[queryKey])
-                } else {
-                    listOf("snake_tab_series", "pascal_tab_series", "snake_short_play", "pascal_short_play", "unfiltered")
-                }
+                // Keep cursor pagination on the strategy that created the cursor. Do not discard
+                // Core-returned related results with an Android-side exact title filter.
+                val orderedStrategies = if (cursor.isNotBlank()) listOfNotNull(searchStrategies[queryKey])
+                    else listOf("options", "unfiltered")
                 if (orderedStrategies.isEmpty()) {
                     throw IllegalStateException("No search strategy was pinned for this pagination cursor")
                 }
-
                 var bestStrategy = ""
                 var bestPage: CatalogPage? = null
-                var bestScore = -1
                 for (strategy in orderedStrategies) {
-                    val rawCandidate = callStrategy(strategy) ?: continue
-                    val candidate = rawCandidate.copy(
-                        items = CatalogSearchRelevance.filterRelevant(rawCandidate.items, q)
-                    )
-                    val score = candidate.items.size
-                    diagnostic("CATALOG_SEARCH_CANDIDATE strategy=$strategy; rawItems=${rawCandidate.items.size}; relevantItems=$score")
-                    if (cursor.isNotBlank()) {
-                        bestStrategy = strategy
-                        bestPage = candidate
-                        bestScore = score
-                        break
-                    }
-                    if (candidate.items.isNotEmpty() && score > bestScore) {
-                        bestPage = candidate
-                        bestStrategy = strategy
-                        bestScore = score
-                    }
-                    if (candidate.items.isNotEmpty() && score > 0) break
+                    val candidate = callStrategy(strategy) ?: continue
+                    diagnostic("CATALOG_SEARCH_CANDIDATE strategy=$strategy; rawItems=${candidate.items.size}")
+                    bestStrategy = strategy
+                    bestPage = candidate
+                    if (candidate.items.isNotEmpty() || cursor.isNotBlank()) break
                 }
-
-                if (bestPage == null || (cursor.isBlank() && bestScore <= 0)) {
-                    diagnostic("CATALOG_SEARCH_NO_RELEVANT_RESULTS queryChars=" + q.length +
-                        "; bestScore=" + bestScore + "; tried=" + orderedStrategies.joinToString(","))
+                if (bestPage == null) {
+                    diagnostic("CATALOG_SEARCH_NO_RESULTS queryChars=" + q.length +
+                        "; tried=" + orderedStrategies.joinToString(","))
                     return@withContext CatalogPage(emptyList(), "", false)
                 }
                 if (cursor.isBlank()) searchStrategies[queryKey] = bestStrategy
-
                 val ordered = bestPage.copy(items = CatalogSearchRelevance.orderSeasons(bestPage.items))
                 diagnostic("CATALOG_SEARCH_DONE elapsedMs=" +
                     (android.os.SystemClock.elapsedRealtime() - started) +
-                    "; strategy=" + bestStrategy + "; items=" + ordered.items.size +
-                    "; relevantMatches=" + bestScore + "; hasMore=" + ordered.hasMore +
-                    "; nextCursorLength=" + ordered.cursor.length)
+                    "; strategy=" + bestStrategy + "; items=${ordered.items.size}" +
+                    "; hasMore=" + ordered.hasMore + "; nextCursorLength=" + ordered.cursor.length)
                 ordered
             } catch (error: Throwable) {
                 diagnosticError("CATALOG_SEARCH_FAILED queryChars=" + q.length +
@@ -1060,6 +1024,50 @@ class CoreCatalogRepository(
                 diagnosticError("CATALOG_DETAIL_FAILED workId=" + workId, error)
                 throw error
             }
+        }
+    }
+
+    /** Parses the FFI's top-level JSON array of Rust CatalogAlbumSeason rows. */
+    suspend fun seriesSeasons(card: WorkCard): List<WorkCard> = withContext(Dispatchers.IO) {
+        if (card.id.isBlank()) return@withContext emptyList()
+        try {
+            ensureReady()
+            val raw = core.seriesSeasons(card.id)
+            diagnostic("CATALOG_SERIES_SEASONS_RAW " + DiagnosticPayloadSummary.summarizeJson(raw))
+            val trimmed = raw.trim()
+            val rows = when {
+                trimmed.startsWith("[") -> JSONArray(trimmed)
+                trimmed.startsWith("{") -> {
+                    val root = JSONObject(trimmed)
+                    root.optJSONArray("data") ?: root.optJSONArray("seasons")
+                        ?: root.optJSONObject("data")?.optJSONArray("seasons") ?: JSONArray()
+                }
+                else -> JSONArray()
+            }
+            buildList {
+                for (index in 0 until rows.length()) {
+                    val row = rows.optJSONObject(index) ?: continue
+                    val seasonId = listOf("series_id", "seriesId", "id")
+                        .mapNotNull { row.optString(it).trim().takeIf(String::isNotBlank) }
+                        .firstOrNull() ?: continue
+                    val seasonIndex = row.optInt("index", row.optInt("season_index", 0))
+                    val title = listOf("title", "series_title", "name")
+                        .mapNotNull { row.optString(it).trim().takeIf(String::isNotBlank) }
+                        .firstOrNull() ?: if (seasonIndex > 0) "第${seasonIndex}季" else "剧集"
+                    add(WorkCard(
+                        id = seasonId,
+                        title = title,
+                        coverUrl = listOf("cover_url", "coverUrl", "cover")
+                            .mapNotNull { row.optString(it).trim().takeIf(String::isNotBlank) }.firstOrNull().orEmpty(),
+                        episodeCount = row.optInt("episode_count", row.optInt("episodeCount", row.optInt("episode_cnt", 0))).coerceAtLeast(0),
+                        sourceId = card.sourceId,
+                        rawJson = row.toString(),
+                    ))
+                }
+            }.also { diagnostic("CATALOG_SERIES_SEASONS_DONE count=" + it.size) }
+        } catch (error: Throwable) {
+            diagnosticError("CATALOG_SERIES_SEASONS_FAILED", error)
+            emptyList()
         }
     }
 
