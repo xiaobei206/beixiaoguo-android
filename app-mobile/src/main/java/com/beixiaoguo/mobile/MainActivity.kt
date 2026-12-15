@@ -173,6 +173,7 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
     var feedError by remember { mutableStateOf("") }
     var feedChannel by rememberSaveable { mutableStateOf("推荐") }
     var feedRefreshEpoch by rememberSaveable { mutableIntStateOf(0) }
+    var feedRetryEpoch by remember { mutableIntStateOf(0) }
     val feedHistoryPrefs = remember(context.applicationContext) {
         context.applicationContext.getSharedPreferences("home_feed_randomizer", Context.MODE_PRIVATE)
     }
@@ -549,13 +550,13 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
     // Never let feed lookahead resolve streams before the selected card has rendered its first frame.
     // Detail requests are serialized; only the two nearest upcoming cards get stream pre-resolution.
     LaunchedEffect(
-        feedVisible, feedChannel, pagerState.settledPage, feed.size, homeFeedBufferCount,
+        feedVisible, feedLoading, feedChannel, pagerState.settledPage, feed.size, homeFeedBufferCount,
         playback.workId, playback.firstFrameMs, playback.status,
     ) {
         val currentIndex = pagerState.settledPage.coerceAtLeast(0)
         val lookahead = homeFeedBufferCount.coerceIn(0, 8)
         val currentCard = feed.getOrNull(currentIndex)
-        val currentPlaybackReady = currentCard != null && playback.workId == currentCard.id &&
+        val currentPlaybackReady = !feedLoading && currentCard != null && playback.workId == currentCard.id &&
             playback.firstFrameMs > 0L && playback.status != "failed"
         val keepKeys = (listOfNotNull(currentCard?.hardKey) +
             feed.drop(currentIndex + 1).take(lookahead).map { it.hardKey }).toSet()
@@ -571,7 +572,7 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
 
         // Wait for a stable visible frame before issuing optional lookahead traffic.
         delay(800L)
-        if (!feedVisible || feed.getOrNull(pagerState.settledPage)?.hardKey != currentCard?.hardKey ||
+        if (!feedVisible || feedLoading || feed.getOrNull(pagerState.settledPage)?.hardKey != currentCard?.hardKey ||
             playback.workId != currentCard?.id || playback.firstFrameMs <= 0L || playback.status == "failed") {
             return@LaunchedEffect
         }
@@ -605,7 +606,7 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
 
     // Start the next card only after the swipe settles. This keeps the outgoing video's
     // surface attached to the moving page and avoids firing duplicate loads during a drag.
-    LaunchedEffect(feedVisible, selectedFeedCard?.hardKey) {
+    LaunchedEffect(feedVisible, selectedFeedCard?.hardKey, feedRetryEpoch) {
         if (playerPresented) return@LaunchedEffect
         if (!feedVisible) {
             engine.pause()
@@ -751,6 +752,7 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
                             library = library,
                             libraryRevision = libraryRevision,
                             onRetryRefresh = { scope.launch { refreshFeed(feedChannel) } },
+                            onRetryCurrentCard = { feedRetryEpoch += 1 },
                             onOpenSeries = { router.openSeries(it) },
                             onOpenFullscreenPlayer = ::launchFormalPlayerForCard,
                             onToggleFavorite = { library.toggleFavorite(it); libraryRevision++ },
