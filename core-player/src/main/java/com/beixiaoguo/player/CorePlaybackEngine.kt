@@ -48,7 +48,7 @@ import java.util.ArrayDeque
 import java.util.LinkedHashMap
 import java.util.Date
 import java.util.Locale
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 data class DecoderRecord(val name: String, val hardware: Boolean, val mimeTypes: List<String>, val details: List<String>)
@@ -285,7 +285,7 @@ class CorePlaybackEngine(
     private val resolvePlaybackMutex = Mutex()
     // Includes background jobs queued for or executing the native resolver, allowing a new
     // foreground play request to invoke Core's explicit cancellation path.
-    private val activeBackgroundResolve = AtomicBoolean(false)
+    private val activeBackgroundResolve = AtomicInteger(0)
     private val generation = AtomicLong(0L)
     private var activeJob: Job? = null
     private var cancellationJob: Job? = null
@@ -432,7 +432,7 @@ class CorePlaybackEngine(
     fun play(detail: WorkDetail, episodeIndex: Int = 0, startPositionMs: Long = 0L) {
         pausePrewarm()
         val previousJob = activeJob
-        val needsCoreCancellation = previousJob?.isActive == true || activeBackgroundResolve.get()
+        val needsCoreCancellation = previousJob?.isActive == true || activeBackgroundResolve.get() > 0
         val token = generation.incrementAndGet()
         activeJobGeneration.incrementAndGet()
         previousJob?.cancel()
@@ -890,7 +890,7 @@ class CorePlaybackEngine(
             if (activeJob?.isActive == true || mutableState.value.status in setOf("loading", "buffering")) {
                 throw CancellationException("Yielding native resolver to foreground playback")
             }
-            activeBackgroundResolve.set(true)
+            activeBackgroundResolve.incrementAndGet()
         }
         return try {
             resolvePlaybackMutex.withLock {
@@ -902,7 +902,7 @@ class CorePlaybackEngine(
                 withContext(Dispatchers.IO) { core.resolvePlayback(episodeId, optionsJson) }
             }
         } finally {
-            if (isBackground) activeBackgroundResolve.set(false)
+            if (isBackground) activeBackgroundResolve.decrementAndGet()
         }
     }
 
