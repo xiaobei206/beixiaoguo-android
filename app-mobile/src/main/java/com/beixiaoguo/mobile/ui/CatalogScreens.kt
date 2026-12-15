@@ -451,15 +451,18 @@ fun SearchScreen(
     }
 
     LaunchedEffect(Unit) {
+        if (router.searchQuery.isNotBlank() && results.isEmpty()) {
+            executeSearch(router.searchQuery, reset = true)
+        }
+        // Let a user-entered query take priority over optional hot-board requests at screen entry.
+        delay(500L)
+        if (router.searchQuery.isNotBlank() || router.searchText.isNotBlank()) return@LaunchedEffect
         hotLoading = true
         hotBoards = runCatching { repository.hotSearchBoards() }.getOrDefault(emptyList())
         if (hotBoards.isEmpty()) {
             hotKeywords = runCatching { repository.hotSearch() }.getOrDefault(emptyList())
         }
         hotLoading = false
-        if (router.searchQuery.isNotBlank() && results.isEmpty()) {
-            executeSearch(router.searchQuery, reset = true)
-        }
     }
 
     LaunchedEffect(router.searchText) {
@@ -478,7 +481,7 @@ fun SearchScreen(
             suggestions = emptyList()
             return@LaunchedEffect
         }
-        delay(280)
+        delay(450)
         val nextSuggestions = runCatching { repository.suggestions(text) }.getOrDefault(emptyList())
         if (router.searchText == text && router.searchQuery != text) suggestions = nextSuggestions
     }

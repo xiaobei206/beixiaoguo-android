@@ -66,6 +66,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
+import org.json.JSONArray
+import org.json.JSONObject
 import com.beixiaoguo.coreadapter.CoreClientProvider
 import com.beixiaoguo.domain.CoreCatalogRepository
 import com.beixiaoguo.domain.DanmakuComment
@@ -164,14 +166,31 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
     val router = remember { AppRouter() }
     val scope = rememberCoroutineScope()
 
-    // Feed state (Hongguo-style vertical stream).
-    var feed by remember { mutableStateOf<List<WorkCard>>(emptyList()) }
+    // Feed state (Hongguo-style vertical stream). Keep the last successful batch locally,
+    // so a temporarily slow Core/network startup does not leave Home as a blank spinner.
+    var feedChannel by rememberSaveable { mutableStateOf("推荐") }
+    val feedCachePrefs = remember(context.applicationContext) {
+        context.applicationContext.getSharedPreferences("home_feed_cache_v1", Context.MODE_PRIVATE)
+    }
+    var feed by remember(feedCachePrefs, feedChannel) {
+        mutableStateOf<List<WorkCard>>(
+            runCatching {
+                if (feedCachePrefs.getString("channel", "") != feedChannel) {
+                    emptyList()
+                } else {
+                    val saved = JSONArray(feedCachePrefs.getString("cards", "[]").orEmpty())
+                    (0 until saved.length()).mapNotNull { index ->
+                        saved.optJSONObject(index)?.let { WorkCard.fromStoredJson(it) }
+                    }
+                }
+            }.getOrDefault(emptyList())
+        )
+    }
     var feedLoading by remember { mutableStateOf(true) }
     var feedCursor by remember { mutableStateOf("") }
     var feedHasMore by remember { mutableStateOf(false) }
     var feedLoadingMore by remember { mutableStateOf(false) }
     var feedError by remember { mutableStateOf("") }
-    var feedChannel by rememberSaveable { mutableStateOf("推荐") }
     var feedRefreshEpoch by rememberSaveable { mutableIntStateOf(0) }
     var feedRetryEpoch by remember { mutableIntStateOf(0) }
     val feedHistoryPrefs = remember(context.applicationContext) {
@@ -182,6 +201,15 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
             feedHistoryPrefs.getString("recent_feed_keys", "").orEmpty()
                 .lineSequence().filter { it.isNotBlank() }.take(100).toList()
         )
+    }
+
+    fun persistFeedSnapshot(cards: List<WorkCard>) {
+        val encoded = JSONArray()
+        cards.take(80).forEach { card -> encoded.put(JSONObject(card.storedJson())) }
+        feedCachePrefs.edit()
+            .putString("channel", feedChannel)
+            .putString("cards", encoded.toString())
+            .apply()
     }
     var preloadedFeedDetails by remember { mutableStateOf<Map<String, WorkDetail>>(emptyMap()) }
     val feedPrefetchJobs = remember { linkedMapOf<String, Job>() }
@@ -295,6 +323,7 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
                 // fails, already-loaded cards remain visible rather than becoming a blank feed.
                 if (!publishedFirstPage && collected.isNotEmpty()) {
                     feed = HomeFeedOrdering.shuffle(collected.values.toList(), recentFeedKeys.toSet())
+                    persistFeedSnapshot(feed)
                     publishedFirstPage = true
                 } else if (publishedFirstPage && newItems.isNotEmpty()) {
                     val displayedKeys = feed.map { it.hardKey }.toSet()
@@ -304,6 +333,7 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
                             append,
                             recentFeedKeys.toSet() + displayedKeys,
                         )
+                        persistFeedSnapshot(feed)
                     }
                 }
 
@@ -344,6 +374,7 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
                 recentFeedKeys.toSet() + currentKeys,
             )
             feed = (feed + nextCards).distinctBy { it.hardKey }
+            persistFeedSnapshot(feed)
             feedCursor = page.cursor
             feedHasMore = page.hasMore && page.cursor.isNotBlank() && page.cursor != prev
         } catch (cancelled: CancellationException) {
@@ -517,6 +548,8 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
     LaunchedEffect(Unit) {
         // Let the first recommendation page and its first video frame win cold-start resources.
         delay(6_000L)
+        // Never let optional followed-series scans compete with a still-loading first feed page.
+        while (feedLoading) delay(500L)
         followUpNotices = runCatching { repository.scanFollowUps() }.getOrDefault(emptyList())
     }
 
@@ -530,12 +563,16 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
         refreshFeed(feedChannel)
     }
 
+    var lastFeedChannel by remember { mutableStateOf(feedChannel) }
     LaunchedEffect(feedChannel) {
-        preloadedFeedDetails = emptyMap()
-        feedPrefetchJobs.values.forEach { it.cancel() }
-        feedPrefetchJobs.clear()
-        feed = emptyList()
-        engine.pause()
+        if (lastFeedChannel != feedChannel) {
+            preloadedFeedDetails = emptyMap()
+            feedPrefetchJobs.values.forEach { it.cancel() }
+            feedPrefetchJobs.clear()
+            feed = emptyList()
+            engine.pause()
+        }
+        lastFeedChannel = feedChannel
     }
 
     // Load before the end of the visible batch, but never race the initial refresh cursor.
@@ -760,6 +797,7 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
                             onNotInterested = { card ->
                                 library.markNotInterested(card)
                                 feed = feed.filterNot { it.hardKey == card.hardKey }
+                                persistFeedSnapshot(feed)
                                 libraryRevision++
                             },
                         )

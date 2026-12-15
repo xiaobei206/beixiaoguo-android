@@ -884,6 +884,8 @@ class CoreCatalogRepository(
     private val detailLoadCoordinator = DetailLoadCoordinator<WorkDetail>()
     private val shortRankCursors = ConcurrentHashMap<String, String>()
     private val searchStrategies = ConcurrentHashMap<String, String>()
+    private data class SearchSuggestionCacheEntry(val savedAtMs: Long, val items: List<String>)
+    private val searchSuggestionCache = ConcurrentHashMap<String, SearchSuggestionCacheEntry>()
 
     suspend fun discover(channel: String = "推荐"): List<WorkCard> = discoverPage(channel, "").items
 
@@ -971,21 +973,24 @@ class CoreCatalogRepository(
                 // Short prefixes can have rich autocomplete suggestions but no direct catalog hits.
                 // Expand only an empty first page; pagination remains pinned to its original query.
                 if (CatalogSearchExpansion.shouldExpand(q, cursor, bestPage?.items.orEmpty())) {
-                    val terms = CatalogSearchExpansion.matchingTerms(
-                        q, runCatching { suggestions(q) }.getOrDefault(emptyList())
-                    )
+                    val expansionSuggestions = try {
+                        suggestions(q)
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
+                    } catch (_: Throwable) {
+                        emptyList()
+                    }
+                    val terms = CatalogSearchExpansion.matchingTerms(q, expansionSuggestions)
                     diagnostic("CATALOG_SEARCH_EXPANSION queryChars=" + q.length + "; terms=" + terms.size)
                     val expandedResults = LinkedHashMap<String, WorkCard>()
-                    // Suggestions are already relevance-filtered autocomplete terms. Query a small
-                    // bounded batch concurrently instead of serially issuing up to 24 Core calls.
-                    val expansionSemaphore = Semaphore(4)
+                    // The original query has already tried both strategies. Keep fallback cheap:
+                    // at most three autocomplete terms, one default-tab request per term.
+                    val expansionSemaphore = Semaphore(3)
                     val expandedPages = coroutineScope {
                         terms.map { expandedTerm ->
                             async(Dispatchers.IO) {
                                 expansionSemaphore.withPermit {
-                                    val tabPage = callStrategy("tab_drama", expandedTerm, "")
-                                    if (tabPage?.items?.isNotEmpty() == true) tabPage
-                                    else callStrategy("default", expandedTerm, "")
+                                    callStrategy("default", expandedTerm, "")
                                 }
                             }
                         }.awaitAll()
@@ -1123,7 +1128,26 @@ class CoreCatalogRepository(
     suspend fun suggestions(prefix: String): List<String> = withContext(Dispatchers.IO) {
         if (prefix.isBlank()) return@withContext library.searchHistory().take(12)
         val q = prefix.trim().take(128)
+        if (q.isBlank()) return@withContext emptyList()
+        val queryKey = q.lowercase(Locale.ROOT)
+        val now = android.os.SystemClock.elapsedRealtime()
+        searchSuggestionCache[queryKey]?.let { cached ->
+            if (now >= cached.savedAtMs && now - cached.savedAtMs < 45_000L) {
+                return@withContext cached.items
+            }
+            searchSuggestionCache.remove(queryKey, cached)
+        }
+
         val local = library.searchHistory().filter { it.contains(q, true) }
+        // Single-character prefixes change frequently during IME composition; local history is
+        // instant and avoids a native/network round-trip for every intermediate character.
+        if (q.codePointCount(0, q.length) < 2) {
+            val localOnly = local.distinctBy { it.trim().lowercase(Locale.ROOT) }.take(12)
+            if (searchSuggestionCache.size >= 64) searchSuggestionCache.clear()
+            searchSuggestionCache[queryKey] = SearchSuggestionCacheEntry(now, localOnly)
+            return@withContext localOnly
+        }
+
         var remote = emptyList<String>()
         try {
             ensureReady()
@@ -1131,23 +1155,20 @@ class CoreCatalogRepository(
             remote = parseStrings(raw)
             diagnostic("CATALOG_SUGGESTIONS_DONE prefixChars=" + q.length +
                 "; remote=" + remote.size + "; " + DiagnosticPayloadSummary.summarizeJson(raw))
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (error: Throwable) {
             diagnosticError("CATALOG_SUGGESTIONS_FAILED prefixChars=" + q.length, error)
         }
 
-        val merged = try {
-            ensureReady()
-            val request = JSONObject().put("primary", JSONArray(remote.map { JSONObject().put("text", it) }))
-                .put("secondary", JSONArray(local.map { JSONObject().put("text", it) })).put("limit", 12)
-            val raw = core.mergeSearchSuggestions(request.toString())
-            val parsed = parseStrings(raw, "suggestions")
-            diagnostic("CATALOG_SUGGESTIONS_MERGED count=" + parsed.size)
-            parsed.ifEmpty { remote + local }
-        } catch (error: Throwable) {
-            diagnosticError("CATALOG_SUGGESTIONS_MERGE_FAILED prefixChars=" + q.length, error)
-            remote + local
-        }
-        merged.distinctBy { it.trim().lowercase(Locale.ROOT) }.take(12)
+        // Merge in Kotlin: the second Core merge call added latency but no required data.
+        val merged = (remote + local)
+            .distinctBy { it.trim().lowercase(Locale.ROOT) }
+            .take(12)
+        if (searchSuggestionCache.size >= 64) searchSuggestionCache.clear()
+        searchSuggestionCache[queryKey] = SearchSuggestionCacheEntry(now, merged)
+        diagnostic("CATALOG_SUGGESTIONS_MERGED count=" + merged.size)
+        merged
     }
 
     suspend fun hotSearch(): List<String> = withContext(Dispatchers.IO) {
@@ -1549,7 +1570,7 @@ internal object CatalogSearchExpansion {
             .map { it.trim() }
             .filter { it.length > needle.length && it.contains(needle, ignoreCase = true) }
             .distinctBy { it.lowercase(Locale.ROOT) }
-            .take(5)
+            .take(3)
             .toList()
     }
 }

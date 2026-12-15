@@ -105,6 +105,14 @@ fun FeedScreen(
         }
     }
     val selectedCard = cards.getOrNull(pagerState.settledPage)
+    var loadingAttempt by remember { mutableStateOf(0) }
+    var loadingTimedOut by remember { mutableStateOf(false) }
+    LaunchedEffect(loading, loadingAttempt) {
+        loadingTimedOut = false
+        if (!loading) return@LaunchedEffect
+        kotlinx.coroutines.delay(20_000L)
+        if (loading) loadingTimedOut = true
+    }
     var feedSeekFraction by remember(playback.episodeId) { mutableStateOf<Float?>(null) }
     val isFav = remember(selectedCard?.hardKey, libraryRevision) {
         selectedCard != null && library.isFavorite(selectedCard)
@@ -121,13 +129,21 @@ fun FeedScreen(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                if (loading) {
+                if (loading && !loadingTimedOut) {
                     CircularProgressIndicator(color = Color.White)
                     Text("正在加载推荐短剧…", color = Color.White.copy(alpha = 0.85f))
                 } else {
                     Text("贝小果", color = Color.White, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
-                    Text(error.ifBlank { "暂时没有可展示的短剧" }, color = Color.White.copy(alpha = 0.78f))
-                    Button(onClick = onRetryRefresh) { Text("重新加载") }
+                    Text(
+                        error.ifBlank {
+                            if (loadingTimedOut) "推荐加载超过 20 秒，网络或 Core 请求没有及时返回。可以重试；如持续失败，请导出诊断日志。"
+                            else "暂时没有可展示的短剧"
+                        },
+                        color = Color.White.copy(alpha = 0.78f),
+                    )
+                    Button(onClick = { loadingAttempt += 1; onRetryRefresh() }) {
+                        Text(if (loadingTimedOut) "重试加载" else "重新加载")
+                    }
                 }
             }
             return@Box
