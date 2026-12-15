@@ -530,7 +530,7 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
                     feedPrefetchSemaphore.withPermit {
                         val detail = preloadedFeedDetails[card.hardKey] ?: repository.detail(card)
                         preloadedFeedDetails = (preloadedFeedDetails + (card.hardKey to detail))
-                            .entries.takeLast(32).associate { it.toPair() }
+                            .entries.toList().takeLast(32).associate { entry -> entry.toPair() }
                         val firstEpisode = detail.episodes.indexOfFirst { it.playable }.let { if (it >= 0) it else 0 }
                         engine.prewarmFeedEpisode(detail, firstEpisode)
                     }
