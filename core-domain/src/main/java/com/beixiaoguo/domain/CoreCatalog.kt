@@ -10,8 +10,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -935,10 +939,11 @@ class CoreCatalogRepository(
                     "; cursorLength=" + cursor.length + "; pageSize=" + pageSize)
                 fun callStrategy(strategy: String, term: String = q, requestCursor: String = cursor): CatalogPage? = runCatching {
                     val raw = when (strategy) {
-                        // Matches Rust CatalogSearchOptions' serde-renamed field names.
-                        "options" -> core.searchCatalogWithOptions(
+                        // Use the drama tab first: the default/comprehensive tab may return
+                        // suggestions without usable drama IDs for short Chinese queries.
+                        "tab_drama" -> core.searchCatalogWithOptions(
                             JSONObject().put("Query", term).put("Cursor", requestCursor)
-                                .put("PageSize", pageSize).toString()
+                                .put("PageSize", pageSize).put("Tab", "剧集").toString()
                         )
                         else -> core.searchCatalog(term, requestCursor, pageSize)
                     }
@@ -951,7 +956,7 @@ class CoreCatalogRepository(
                 // Keep cursor pagination on the strategy that created the cursor. Do not discard
                 // Core-returned related results with an Android-side exact title filter.
                 val orderedStrategies = if (cursor.isNotBlank()) listOfNotNull(searchStrategies[queryKey])
-                    else listOf("options", "unfiltered")
+                    else listOf("tab_drama", "default")
                 if (orderedStrategies.isEmpty()) {
                     throw IllegalStateException("No search strategy was pinned for this pagination cursor")
                 }
@@ -972,10 +977,21 @@ class CoreCatalogRepository(
                     )
                     diagnostic("CATALOG_SEARCH_EXPANSION queryChars=" + q.length + "; terms=" + terms.size)
                     val expandedResults = LinkedHashMap<String, WorkCard>()
-                    for (expandedTerm in terms) {
-                        val optionPage = callStrategy("options", expandedTerm, "")
-                        val candidate = if (optionPage?.items?.isNotEmpty() == true) optionPage
-                            else callStrategy("unfiltered", expandedTerm, "")
+                    // Suggestions are already relevance-filtered autocomplete terms. Query a small
+                    // bounded batch concurrently instead of serially issuing up to 24 Core calls.
+                    val expansionSemaphore = Semaphore(4)
+                    val expandedPages = coroutineScope {
+                        terms.map { expandedTerm ->
+                            async(Dispatchers.IO) {
+                                expansionSemaphore.withPermit {
+                                    val tabPage = callStrategy("tab_drama", expandedTerm, "")
+                                    if (tabPage?.items?.isNotEmpty() == true) tabPage
+                                    else callStrategy("default", expandedTerm, "")
+                                }
+                            }
+                        }.awaitAll()
+                    }
+                    for (candidate in expandedPages) {
                         candidate?.items.orEmpty()
                             .filter { CatalogSearchRelevance.isRelevant(it, q) }
                             .forEach { expandedResults.putIfAbsent(it.hardKey, it) }
@@ -1005,23 +1021,35 @@ class CoreCatalogRepository(
             }
         }
 
-    /** Fill absent poster metadata without replacing the identity or search relevance of a result. */
+    /** Fill missing posters with bounded concurrency; callers must not block first-result rendering. */
     suspend fun hydrateMissingCovers(cards: List<WorkCard>, maxCount: Int = 16): Map<String, WorkCard> =
         withContext(Dispatchers.IO) {
             val missing = cards.filter { it.coverUrl.isBlank() }.take(maxCount.coerceIn(1, 30))
             if (missing.isEmpty()) return@withContext emptyMap()
-            val updated = LinkedHashMap<String, WorkCard>()
-            for (card in missing) {
-                val hydrated = runCatching { detail(card).card }.getOrNull() ?: continue
-                if (hydrated.coverUrl.isNotBlank() || hydrated.episodeCount > card.episodeCount) {
-                    updated[card.hardKey] = card.copy(
-                        coverUrl = hydrated.coverUrl.ifBlank { card.coverUrl },
-                        episodeCount = maxOf(card.episodeCount, hydrated.episodeCount),
-                        description = card.description.ifBlank { hydrated.description },
-                    )
-                }
+            val semaphore = Semaphore(4)
+            val resolved = coroutineScope {
+                missing.map { card ->
+                    async(Dispatchers.IO) {
+                        semaphore.withPermit {
+                            val hydrated = try {
+                                detail(card).card
+                            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                                throw cancelled
+                            } catch (_: Throwable) {
+                                null
+                            } ?: return@withPermit null
+                            if (hydrated.coverUrl.isNotBlank() || hydrated.episodeCount > card.episodeCount) {
+                                card.hardKey to card.copy(
+                                    coverUrl = hydrated.coverUrl.ifBlank { card.coverUrl },
+                                    episodeCount = maxOf(card.episodeCount, hydrated.episodeCount),
+                                    description = card.description.ifBlank { hydrated.description },
+                                )
+                            } else null
+                        }
+                    }
+                }.awaitAll()
             }
-            updated
+            resolved.filterNotNull().toMap(LinkedHashMap())
         }
 
     suspend fun detail(card: WorkCard): WorkDetail = detail(card.id, card)
@@ -1393,8 +1421,9 @@ class CoreCatalogRepository(
             .put("items", JSONArray().apply { cards.forEach { put(runCatching { JSONObject(it.rawJson) }.getOrDefault(JSONObject().put("id", it.id).put("title", it.title))) } })
             .put("seen_ids", JSONArray(seenIds.toList())).put("limit", 40).put("max_seen_ids", 5000)
         val filtered = runCatching { parseCards(core.filterForYouFeed(request.toString())) }.getOrDefault(cards)
-        // A first-run optional filter must not erase a valid Core recommendation page.
-        val candidates = if (filtered.isEmpty() && cards.isNotEmpty() && seenIds.isEmpty()) cards else filtered
+        // An optional personalization filter must never erase a valid recommendation page,
+        // including after the user has accumulated viewing history.
+        val candidates = if (filtered.isEmpty() && cards.isNotEmpty()) cards else filtered
         val keys = HashSet<String>()
         return candidates.filter { card -> !library.isIgnored(card) }.filter { card ->
             val key = ContentIdentity.softDedupKey(card.title, card.episodeCount)
@@ -1521,7 +1550,7 @@ internal object CatalogSearchExpansion {
             .map { it.trim() }
             .filter { it.length > needle.length && it.contains(needle, ignoreCase = true) }
             .distinctBy { it.lowercase(Locale.ROOT) }
-            .take(12)
+            .take(5)
             .toList()
     }
 }
