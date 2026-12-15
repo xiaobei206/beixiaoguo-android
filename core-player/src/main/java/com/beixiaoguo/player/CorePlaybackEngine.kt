@@ -265,6 +265,9 @@ class CorePlaybackEngine(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val coreControlScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val proxyMutex = Mutex()
+    // The native Core resolver is shared by playback and background prewarm jobs.
+    // Serialize requests so feed lookahead cannot race an episode transition.
+    private val resolvePlaybackMutex = Mutex()
     private val generation = AtomicLong(0L)
     private var activeJob: Job? = null
     private var cancellationJob: Job? = null
@@ -282,6 +285,8 @@ class CorePlaybackEngine(
     @Volatile var onAutoSeasonChanged: ((WorkDetail) -> Unit)? = null
     private var activeEpisodeIndex = 0
     private var variants: List<PlaybackVariant> = emptyList()
+    private var activeVariantsFromPrewarm = false
+    private var prewarmResolveRetryUsed = false
     private var activeVariantIndex = 0
     private var decoderFallbacks = 0
     private var networkRetries = 0
@@ -420,6 +425,8 @@ class CorePlaybackEngine(
         activeEpisodeIndex = episodeIndex.coerceIn(0, (detail.episodes.size - 1).coerceAtLeast(0))
         mediaDiskCache.setActiveEpisode(detail.card.id, activeEpisodeIndex, labConfig.backCacheEpisodes)
         variants = emptyList()
+        activeVariantsFromPrewarm = false
+        prewarmResolveRetryUsed = false
         activeVariantIndex = 0
         decoderFallbacks = 0
         networkRetries = 0
@@ -471,11 +478,13 @@ class CorePlaybackEngine(
                         ?.second
                 }
                 val parsed = if (!warmedVariants.isNullOrEmpty()) {
+                    activeVariantsFromPrewarm = true
                     PlaybackDiagnostics.record("PREWARM_CACHE_HIT episodeIndex=" + activeEpisodeIndex + "; variants=" + warmedVariants.size)
                     warmedVariants
                 } else {
+                    activeVariantsFromPrewarm = false
                     PlaybackDiagnostics.record("Stage=resolve_playback_start")
-                    val raw = withContext(Dispatchers.IO) { core.resolvePlayback(episode.id, options.toString()) }
+                    val raw = resolvePlaybackJson(episode.id, options.toString())
                     if (token != generation.get()) return@launch
                     PlaybackDiagnostics.record("Stage=resolve_playback_done; " + summarizeCoreJson(raw))
                     stage = "parse_variants"
@@ -493,9 +502,26 @@ class CorePlaybackEngine(
                 throw cancelled
             } catch (error: Throwable) {
                 if (token == generation.get()) {
-                    val staged = error as? PlaybackStageException
-                    val failure = staged?.cause ?: error
-                    fail(staged?.stageName ?: stage, failure, PlaybackRecoveryPolicy.classify(failure))
+                    if (activeVariantsFromPrewarm && !prewarmResolveRetryUsed) {
+                        prewarmResolveRetryUsed = true
+                        activeVariantsFromPrewarm = false
+                        PlaybackDiagnostics.recordThrowable("PREWARM_CACHE_START_FAILED; retrying fresh resolve", error)
+                        try {
+                            resolveAndActivateFresh(token, episode.id)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (freshError: Throwable) {
+                            if (token == generation.get()) {
+                                val staged = freshError as? PlaybackStageException
+                                val failure = staged?.cause ?: freshError
+                                fail(staged?.stageName ?: "prewarm_refresh_resolve", failure, PlaybackRecoveryPolicy.classify(failure))
+                            }
+                        }
+                    } else {
+                        val staged = error as? PlaybackStageException
+                        val failure = staged?.cause ?: error
+                        fail(staged?.stageName ?: stage, failure, PlaybackRecoveryPolicy.classify(failure))
+                    }
                 }
             } finally {
                 if (token == generation.get() && taskEpoch == activeJobGeneration.get()) activeJob = null
@@ -668,7 +694,7 @@ class CorePlaybackEngine(
                 try {
                     val options = JSONObject().put("quality", "1080p")
                         .put("capabilities", DecoderCapabilities.jsonCapabilities())
-                    val raw = withContext(Dispatchers.IO) { core.resolvePlayback(episode.id, options.toString()) }
+                    val raw = resolvePlaybackJson(episode.id, options.toString())
                     if (token != generation.get()) break
                     val parsed = parseVariants(raw)
                     if (parsed.isEmpty()) {
@@ -713,9 +739,7 @@ class CorePlaybackEngine(
         return try {
             val options = JSONObject().put("quality", "1080p")
                 .put("capabilities", DecoderCapabilities.jsonCapabilities())
-            val raw = withContext(Dispatchers.IO) {
-                core.resolvePlayback(episode.id, options.toString())
-            }
+            val raw = resolvePlaybackJson(episode.id, options.toString())
             val parsed = parseVariants(raw)
             if (parsed.isEmpty()) {
                 PlaybackDiagnostics.record("FEED_PREWARM_EMPTY; workId=" + detail.card.id + "; episodeId=" + episode.id)
@@ -833,6 +857,28 @@ class CorePlaybackEngine(
             runCatching { proxyMutex.withLock { core.stopMediaProxy() } }
             coreControlScope.cancel()
         }
+    }
+
+    private suspend fun resolvePlaybackJson(episodeId: String, optionsJson: String): String =
+        resolvePlaybackMutex.withLock {
+            withContext(Dispatchers.IO) { core.resolvePlayback(episodeId, optionsJson) }
+        }
+
+    private suspend fun resolveAndActivateFresh(token: Long, episodeId: String) {
+        if (token != generation.get()) return
+        val options = JSONObject().put("quality", "1080p")
+            .put("capabilities", DecoderCapabilities.jsonCapabilities())
+        val raw = resolvePlaybackJson(episodeId, options.toString())
+        if (token != generation.get()) return
+        val fresh = parseVariants(raw)
+        if (fresh.isEmpty()) throw IllegalStateException("Core returned no playable variants after prewarm retry")
+        variants = fresh
+        activeVariantIndex = 0
+        decoderFallbacks = 0
+        networkRetries = 0
+        activeVariantsFromPrewarm = false
+        PlaybackDiagnostics.record("PREWARM_CACHE_FRESH_RESOLVE_OK; episodeId=" + episodeId + "; variants=" + fresh.size)
+        activateVariantLocked(token, 0)
     }
 
     private suspend fun stopProxySafely() {
@@ -1062,6 +1108,33 @@ class CorePlaybackEngine(
             PlaybackDiagnostics.record("CORE_MEDIA_PROXY_STATUS " + DiagnosticPayloadSummary.summarizeJson(raw))
         }
         val token = generation.get()
+        if (activeVariantsFromPrewarm && !prewarmResolveRetryUsed) {
+            val detail = activeDetail
+            val episode = detail?.episodes?.getOrNull(activeEpisodeIndex)
+            if (episode != null) {
+                prewarmResolveRetryUsed = true
+                activeVariantsFromPrewarm = false
+                PlaybackDiagnostics.record("PREWARM_CACHE_PLAYER_ERROR; retrying with fresh resolve; episodeIndex=" + activeEpisodeIndex)
+                activeJob?.cancel()
+                val taskEpoch = activeJobGeneration.incrementAndGet()
+                activeJob = scope.launch {
+                    try {
+                        resolveAndActivateFresh(token, episode.id)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (freshError: Throwable) {
+                        if (token == generation.get()) {
+                            val staged = freshError as? PlaybackStageException
+                            val failure = staged?.cause ?: freshError
+                            fail(staged?.stageName ?: "prewarm_refresh_resolve", failure, PlaybackRecoveryPolicy.classify(failure))
+                        }
+                    } finally {
+                        if (token == generation.get() && taskEpoch == activeJobGeneration.get()) activeJob = null
+                    }
+                }
+                return
+            }
+        }
         if (layer == PlaybackFailureLayer.DECODER) {
             val next = PlaybackRecoveryPolicy.nextDecoderFallback(activeVariantIndex, variants.size, decoderFallbacks)
             if (next != null) {

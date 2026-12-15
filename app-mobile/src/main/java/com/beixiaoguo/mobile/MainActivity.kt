@@ -268,7 +268,6 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
     suspend fun refreshFeed(channel: String = feedChannel) {
         feedLoading = true
         feedError = ""
-        feed = emptyList()
         feedCursor = ""
         feedHasMore = false
         try {
@@ -277,26 +276,56 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
             var hasMore = false
             var attempts = 0
             var freshCount = 0
+            var publishedFirstPage = false
             val targetFreshCount = maxOf(12, playbackLabState.activeConfig.homeFeedBufferCount * 2 + 4)
             do {
                 val previousCursor = cursor
                 val page = repository.discoverPage(channel, cursor)
-                page.items.forEach { collected.putIfAbsent(it.hardKey, it) }
+                val newItems = page.items.filter { card ->
+                    if (collected.containsKey(card.hardKey)) {
+                        false
+                    } else {
+                        collected[card.hardKey] = card
+                        true
+                    }
+                }
+
+                // Show the first successful page immediately. If a later page request
+                // fails, already-loaded cards remain visible rather than becoming a blank feed.
+                if (!publishedFirstPage && collected.isNotEmpty()) {
+                    feed = HomeFeedOrdering.shuffle(collected.values.toList(), recentFeedKeys.toSet())
+                    publishedFirstPage = true
+                } else if (publishedFirstPage && newItems.isNotEmpty()) {
+                    val displayedKeys = feed.map { it.hardKey }.toSet()
+                    val append = newItems.filterNot { it.hardKey in displayedKeys }
+                    if (append.isNotEmpty()) {
+                        feed = feed + HomeFeedOrdering.shuffle(
+                            append,
+                            recentFeedKeys.toSet() + displayedKeys,
+                        )
+                    }
+                }
+
                 cursor = page.cursor
                 hasMore = page.hasMore && cursor.isNotBlank() && cursor != previousCursor
+                feedCursor = cursor
+                feedHasMore = hasMore
                 attempts++
                 freshCount = collected.keys.count { it !in recentFeedKeys }
             } while (hasMore && attempts < 4 && freshCount < targetFreshCount)
 
-            feed = HomeFeedOrdering.shuffle(collected.values.toList(), recentFeedKeys.toSet())
-            feedCursor = cursor
-            feedHasMore = hasMore
             if (feed.isEmpty()) feedError = "推荐接口暂未返回可展示作品"
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Throwable) {
-            PlaybackDiagnostics.recordThrowable("HOME_REFRESH_FAILED", error)
-            feedError = error.message ?: "推荐目录请求失败"
+            if (feed.isEmpty()) {
+                feedError = error.message ?: "推荐目录请求失败"
+            } else {
+                PlaybackDiagnostics.recordThrowable(
+                    "HOME_REFRESH_PARTIAL_FAILED channel=" + channel + "; visibleCards=" + feed.size,
+                    error,
+                )
+            }
         } finally {
             feedLoading = false
         }
@@ -311,15 +340,16 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
             val currentKeys = feed.map { it.hardKey }.toSet()
             val nextCards = HomeFeedOrdering.shuffle(
                 page.items.filterNot { it.hardKey in currentKeys },
-                recentFeedKeys.toSet(),
+                recentFeedKeys.toSet() + currentKeys,
             )
             feed = (feed + nextCards).distinctBy { it.hardKey }
             feedCursor = page.cursor
             feedHasMore = page.hasMore && page.cursor.isNotBlank() && page.cursor != prev
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (_: Throwable) {
-            feedHasMore = false
+        } catch (error: Throwable) {
+            // A transient page failure must not permanently disable infinite scrolling.
+            PlaybackDiagnostics.recordThrowable("HOME_LOAD_MORE_FAILED cursor=" + prev, error)
         } finally {
             feedLoadingMore = false
         }
