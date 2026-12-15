@@ -44,6 +44,9 @@ internal class PlaybackMediaCache(context: Context) : ComponentCallbacks2 {
             "token", "access_token", "refresh_token", "signature", "sign", "sig",
             "expires", "expire", "auth", "auth_key", "authorization", "credential",
             "security-token", "hdnea", "__gda__",
+            "n80_tk", "n80-tk", "klink_egdi", "klink-egdi",
+            "x-argus", "x-ladon", "x-gorgon", "x-khronos", "x-ss-stub", "x-bogus",
+            "spade_a", "kid",
             "x-amz-signature", "x-amz-expires", "x-amz-credential", "x-amz-date", "x-amz-security-token",
             "x-oss-signature", "x-oss-expires", "x-oss-credential", "x-oss-date", "x-oss-security-token",
             "x-tos-signature", "x-tos-expires", "x-tos-credential", "x-tos-date", "x-tos-security-token",
@@ -66,7 +69,7 @@ internal class PlaybackMediaCache(context: Context) : ComponentCallbacks2 {
     private val evictor = AdaptiveCacheEvictor(config.diskLimitMiB.toLong() * MIB)
     private val cacheDelegate = lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         directory.mkdirs()
-        SimpleCache(directory, evictor)
+        SimpleCache(directory, evictor, androidx.media3.database.StandaloneDatabaseProvider(appContext))
     }
 
     init {
@@ -281,6 +284,7 @@ internal class PlaybackMediaCache(context: Context) : ComponentCallbacks2 {
 
         fun updateMaxBytes(value: Long) {
             maxBytes = value.coerceAtLeast(0L)
+            if (cacheDelegate.isInitialized()) runCatching { evict(cacheDelegate.value, 0L) }
         }
 
         override fun onCacheInitialized() = Unit

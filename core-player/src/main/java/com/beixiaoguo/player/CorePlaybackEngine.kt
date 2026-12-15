@@ -6,6 +6,7 @@ import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Build
 import android.os.SystemClock
+import androidx.annotation.MainThread
 import android.util.Log
 import android.view.SurfaceView
 import android.view.TextureView
@@ -320,6 +321,7 @@ class CorePlaybackEngine(
                 if (isPlaying) schedulePrewarm() else pausePrewarm()
             }
             override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == Player.STATE_READY) endedHandledGeneration = -1L
                 val next = when (playbackState) {
                     Player.STATE_BUFFERING -> "buffering"
                     Player.STATE_READY -> if (player.isPlaying) "playing" else "ready"
@@ -608,6 +610,7 @@ class CorePlaybackEngine(
         } ?: snapshot.durationMs.takeIf { it > 0L }
         val requested = positionMs.coerceAtLeast(0L)
         val target = if (duration != null) requested.coerceAtMost(duration) else requested
+        if (duration == null || target < duration) endedHandledGeneration = -1L
         player.seekTo(target)
         update { it.copy(positionMs = target) }
     }
@@ -701,6 +704,7 @@ class CorePlaybackEngine(
             for (index in (baseEpisodeIndex + 1)..lastIndex) {
                 if (token != generation.get() || !player.isPlaying || activeDetail?.card?.id != detail.card.id) break
                 val episode = detail.episodes.getOrNull(index) ?: continue
+                if (episode.playabilityKnown && !episode.playable) continue
                 val key = detail.card.id + "|" + episode.id
                 val cached = synchronized(prewarmedVariants) {
                     prewarmedVariants[key]?.takeIf { SystemClock.elapsedRealtime() - it.first in 0L..(4 * 60 * 1000L) }
@@ -749,6 +753,7 @@ class CorePlaybackEngine(
         // Never let optional lookahead work enter the native resolver while foreground startup is active.
         if (activeJob?.isActive == true || mutableState.value.status in setOf("loading", "buffering")) return false
         val episode = detail.episodes.getOrNull(episodeIndex) ?: return false
+        if (episode.playabilityKnown && !episode.playable) return false
         if (detail.card.id.isBlank() || episode.id.isBlank()) return false
         val key = detail.card.id + "|" + episode.id
         val cached = synchronized(prewarmedVariants) {
@@ -817,6 +822,7 @@ class CorePlaybackEngine(
      * Media3 Player is application-main-thread confined; callers must capture this
      * snapshot on Dispatchers.Main before handing the resulting String to IO export.
      */
+    @MainThread
     fun diagnosticsSnapshot(): String = buildString {
         val current = mutableState.value
         appendLine("PlaybackSnapshot=" + current)
@@ -919,6 +925,7 @@ class CorePlaybackEngine(
         decoderFallbacks = 0
         networkRetries = 0
         activeVariantsFromPrewarm = false
+        update { it.copy(availableVariants = fresh.map { item -> item.title }) }
         PlaybackDiagnostics.record("PREWARM_CACHE_FRESH_RESOLVE_OK; episodeId=" + episodeId + "; variants=" + fresh.size)
         activateVariantLocked(token, 0)
     }
@@ -1146,8 +1153,10 @@ class CorePlaybackEngine(
     private fun handlePlaybackError(error: PlaybackException) {
         val layer = PlaybackRecoveryPolicy.classify(error)
         PlaybackDiagnostics.recordThrowable("Playback error; stage=exo_player_error; layer=" + layer + "; type=" + error.javaClass.simpleName + "; code=" + error.errorCode + "; msg=" + (error.message ?: ""), error)
-        runCatching { core.mediaProxyStatus() }.getOrNull()?.let { raw ->
-            PlaybackDiagnostics.record("CORE_MEDIA_PROXY_STATUS " + DiagnosticPayloadSummary.summarizeJson(raw))
+        coreControlScope.launch {
+            runCatching { core.mediaProxyStatus() }.getOrNull()?.let { raw ->
+                PlaybackDiagnostics.record("CORE_MEDIA_PROXY_STATUS " + DiagnosticPayloadSummary.summarizeJson(raw))
+            }
         }
         val token = generation.get()
         if (activeVariantsFromPrewarm && !prewarmResolveRetryUsed) {

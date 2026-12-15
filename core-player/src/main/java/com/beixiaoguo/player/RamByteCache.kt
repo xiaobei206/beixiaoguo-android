@@ -62,7 +62,7 @@ internal class RamByteCache(private val chunkBytes: Int = DEFAULT_CHUNK_BYTES) {
         val keep = backCacheEpisodes.coerceIn(0, 50)
         val minEpisode = (episodeIndex - keep).coerceAtLeast(0)
         val retain: (String) -> Boolean = { scope ->
-            val index = scope.takeIf { it.startsWith(prefix) }?.substringAfterLast('#')?.toIntOrNull()
+            val index = if (scope.startsWith(prefix)) scope.removePrefix(prefix).toIntOrNull() else null
             index != null && index <= episodeIndex && (keep == 0 || index >= minEpisode)
         }
         val chunkIterator = chunks.entries.iterator()
