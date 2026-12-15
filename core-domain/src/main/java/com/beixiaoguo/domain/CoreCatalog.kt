@@ -635,10 +635,9 @@ internal object CatalogSearchPayloadParser {
             metadata, "cursor", "next_cursor", "nextCursor", "next_offset", "nextOffset",
             "page_token", "pageToken", "page_cursor", "pageCursor", "next"
         )
-        val hasMore = firstBoolean(metadata, "has_more", "hasMore") ?: cursor.isNotBlank()
-        if (hasMore && cursor.isBlank()) {
-            throw IllegalStateException("Search response says more results exist but provides no continuation cursor")
-        }
+        val rawHasMore = firstBoolean(metadata, "has_more", "hasMore") ?: cursor.isNotBlank()
+        // Keep a valid first-page result even when a provider omits its continuation token.
+        val hasMore = rawHasMore && cursor.isNotBlank() && chosen.cards.isNotEmpty()
         return CatalogPage(chosen.cards, if (hasMore) cursor else "", hasMore)
     }
 
