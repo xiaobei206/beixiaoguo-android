@@ -1125,11 +1125,11 @@ class CoreCatalogRepository(
         }
     }
 
-    suspend fun suggestions(prefix: String): List<String> = withContext(Dispatchers.IO) {
+    suspend fun suggestions(prefix: String, queryRemote: Boolean = true): List<String> = withContext(Dispatchers.IO) {
         if (prefix.isBlank()) return@withContext library.searchHistory().take(12)
         val q = prefix.trim().take(128)
         if (q.isBlank()) return@withContext emptyList()
-        val queryKey = q.lowercase(Locale.ROOT)
+        val queryKey = q.lowercase(Locale.ROOT) + if (queryRemote) "|remote" else "|local"
         val now = android.os.SystemClock.elapsedRealtime()
         searchSuggestionCache[queryKey]?.let { cached ->
             if (now >= cached.savedAtMs && now - cached.savedAtMs < 45_000L) {
@@ -1141,7 +1141,7 @@ class CoreCatalogRepository(
         val local = library.searchHistory().filter { it.contains(q, true) }
         // Single-character prefixes change frequently during IME composition; local history is
         // instant and avoids a native/network round-trip for every intermediate character.
-        if (q.codePointCount(0, q.length) < 2) {
+        if (!queryRemote || q.codePointCount(0, q.length) < 2) {
             val localOnly = local.distinctBy { it.trim().lowercase(Locale.ROOT) }.take(12)
             if (searchSuggestionCache.size >= 64) searchSuggestionCache.clear()
             searchSuggestionCache[queryKey] = SearchSuggestionCacheEntry(now, localOnly)

@@ -397,6 +397,15 @@ fun SearchScreen(
     var searchError by remember { mutableStateOf("") }
     var searchJob by remember { mutableStateOf<Job?>(null) }
     var searchGeneration by remember { mutableIntStateOf(0) }
+    LaunchedEffect(searching, searchGeneration) {
+        if (!searching) return@LaunchedEffect
+        val requestGeneration = searchGeneration
+        delay(15_000L)
+        if (searching && requestGeneration == searchGeneration) {
+            searching = false
+            searchError = "搜索超过 15 秒仍未返回，可能是网络或 Core 响应慢。请重试；若持续发生，请导出播放/网络诊断日志。"
+        }
+    }
 
     fun executeSearch(term: String, reset: Boolean = true) {
         val q = term.trim()
@@ -481,8 +490,8 @@ fun SearchScreen(
             suggestions = emptyList()
             return@LaunchedEffect
         }
-        delay(450)
-        val nextSuggestions = runCatching { repository.suggestions(text) }.getOrDefault(emptyList())
+        delay(250)
+        val nextSuggestions = runCatching { repository.suggestions(text, queryRemote = false) }.getOrDefault(emptyList())
         if (router.searchText == text && router.searchQuery != text) suggestions = nextSuggestions
     }
 
