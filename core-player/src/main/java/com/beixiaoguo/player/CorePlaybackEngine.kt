@@ -793,7 +793,7 @@ class CorePlaybackEngine(
         networkRetries = 0
         val token = generation.incrementAndGet()
         val previous = activeJob
-        val needsCoreCancellation = previous?.isActive == true || activeBackgroundResolve.get()
+        val needsCoreCancellation = previous?.isActive == true || activeBackgroundResolve.get() > 0
         previous?.cancel()
         val cancellation = if (needsCoreCancellation) scheduleCoreCancellation() else cancellationJob
         val taskEpoch = activeJobGeneration.incrementAndGet()
