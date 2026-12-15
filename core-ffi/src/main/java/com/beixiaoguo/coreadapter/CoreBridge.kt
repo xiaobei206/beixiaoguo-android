@@ -332,15 +332,18 @@ class AndroidHttpHostCallbacks(private val diagnosticSink: ((String) -> Unit)? =
                         DiagnosticPayloadSummary.summarizeHttpBody(requestBodyForLog, "application/json"))
             }
             val requestHeaders = request.optJSONArray("headers") ?: JSONArray()
+            val seenHeaderNames = HashSet<String>()
             for (i in 0 until requestHeaders.length()) {
                 val pair = requestHeaders.optJSONArray(i) ?: continue
                 if (pair.length() < 2) continue
                 val name = pair.optString(0)
                 val value = pair.optString(1)
-                if (name.isBlank() || name.contains('\r') || name.contains('\n')) continue
-                if (name.equals("host", true) || name.equals("content-length", true) ||
-                    name.equals("connection", true)) continue
-                connection.setRequestProperty(name, value)
+                if (name.isBlank() || name.contains('\r') || name.contains('\n') ||
+                    value.contains('\r') || value.contains('\n')) continue
+                val lower = name.lowercase(Locale.ROOT)
+                if (lower == "host" || lower == "content-length" || lower == "connection") continue
+                if (seenHeaderNames.add(lower)) connection.setRequestProperty(name, value)
+                else connection.addRequestProperty(name, value)
             }
             if (requestBodyForLog.isNotEmpty()) {
                 val maxRequest = request.optInt("max_request_body_bytes", 3 * 1024 * 1024)
@@ -405,12 +408,15 @@ class AndroidHttpHostCallbacks(private val diagnosticSink: ((String) -> Unit)? =
                     "; rangeRequest=" + mediaInfo.range.orEmpty().ifBlank { "none" } +
                     "; elapsedMs=" + elapsedMs + "; type=" + error.javaClass.name +
                     "; message=" + DiagnosticPayloadSummary.sanitizeText(error.message.orEmpty()).take(512) +
-                    "\\n" + DiagnosticPayloadSummary.boundText(DiagnosticPayloadSummary.sanitizeText(android.util.Log.getStackTraceString(error)), 3_000))
+                    "\n" + DiagnosticPayloadSummary.boundText(DiagnosticPayloadSummary.sanitizeText(android.util.Log.getStackTraceString(error)), 3_000))
             } else {
                 diagnosticSink?.invoke("HTTP_EXCEPTION url=" + DiagnosticPayloadSummary.safeUrl(rawUrl) +
                     "; elapsedMs=" + elapsedMs +
-                    "; type=" + error.javaClass.name + "; message=" + error.message +
-                    "\\n" + android.util.Log.getStackTraceString(error))
+                    "; type=" + error.javaClass.name +
+                    "; message=" + DiagnosticPayloadSummary.sanitizeText(error.message.orEmpty()).take(512) +
+                    "\n" + DiagnosticPayloadSummary.boundText(
+                        DiagnosticPayloadSummary.sanitizeText(android.util.Log.getStackTraceString(error)), 3_000
+                    ))
             }
             throw error
         } finally {

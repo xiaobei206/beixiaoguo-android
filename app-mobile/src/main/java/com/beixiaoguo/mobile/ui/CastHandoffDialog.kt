@@ -112,7 +112,7 @@ internal fun CastHandoffDialog(
                                         }
                                     } catch (error: TvHandoffException) {
                                         resultMessage = error.message ?: "接力请求失败"
-                                        TvHandoffResultRecord.save(appContext, target.displayName, payload, false, false, resultMessage)
+                                        TvHandoffResultRecord.save(appContext, target.displayName, payload, false, error.outcomeUnknown, resultMessage)
                                     } catch (error: Exception) {
                                         resultMessage = error.message ?: "接力请求失败"
                                         TvHandoffResultRecord.save(appContext, target.displayName, payload, false, false, resultMessage)

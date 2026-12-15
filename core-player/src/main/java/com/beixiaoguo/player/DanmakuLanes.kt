@@ -73,6 +73,7 @@ class DanmakuLanes(
         if (ms < 0L || screenEms <= 0f) return
         for (i in flights.indices) {
             val f = flights[i]
+            if (f.comment.offsetMs > ms) break
             if (ms < f.enterMs || ms >= f.leaveMs) continue
             each(i, screenEms - (ms - f.enterMs) * screenEms / CROSSING_MS)
         }

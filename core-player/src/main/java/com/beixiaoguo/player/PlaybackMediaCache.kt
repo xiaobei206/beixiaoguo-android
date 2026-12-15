@@ -2,7 +2,9 @@
 
 package com.beixiaoguo.player
 
+import android.content.ComponentCallbacks2
 import android.content.Context
+import android.content.res.Configuration
 import android.net.Uri
 import android.os.SystemClock
 import androidx.media3.common.C
@@ -32,7 +34,8 @@ import java.util.concurrent.atomic.AtomicLong
  * ON_DEMAND keeps disk I/O disabled until a resource error opens a short recovery window.
  * ACTIVE reads/writes the cache for eligible direct HTTPS media; OFF always uses the upstream.
  */
-internal class PlaybackMediaCache(context: Context) {
+internal class PlaybackMediaCache(context: Context) : ComponentCallbacks2 {
+    private val appContext = context.applicationContext
     companion object {
         private const val MIB = 1024L * 1024L
         private const val DISK_FRAGMENT_BYTES = 4L * MIB
@@ -41,6 +44,9 @@ internal class PlaybackMediaCache(context: Context) {
             "token", "access_token", "refresh_token", "signature", "sign", "sig",
             "expires", "expire", "auth", "auth_key", "authorization", "credential",
             "security-token", "hdnea", "__gda__",
+            "n80_tk", "n80-tk", "klink_egdi", "klink-egdi",
+            "x-argus", "x-ladon", "x-gorgon", "x-khronos", "x-ss-stub", "x-bogus",
+            "spade_a", "kid",
             "x-amz-signature", "x-amz-expires", "x-amz-credential", "x-amz-date", "x-amz-security-token",
             "x-oss-signature", "x-oss-expires", "x-oss-credential", "x-oss-date", "x-oss-security-token",
             "x-tos-signature", "x-tos-expires", "x-tos-credential", "x-tos-date", "x-tos-security-token",
@@ -51,7 +57,7 @@ internal class PlaybackMediaCache(context: Context) {
         )
     }
 
-    private val directory = File(context.applicationContext.cacheDir, "beixiaoguo-clear-media")
+    private val directory = File(appContext.cacheDir, "beixiaoguo-clear-media")
     @Volatile private var config = PlaybackLabConfig()
     @Volatile private var diskWriteUntilElapsedMs = 0L
     @Volatile private var diskError = ""
@@ -63,8 +69,22 @@ internal class PlaybackMediaCache(context: Context) {
     private val evictor = AdaptiveCacheEvictor(config.diskLimitMiB.toLong() * MIB)
     private val cacheDelegate = lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         directory.mkdirs()
-        SimpleCache(directory, evictor)
+        SimpleCache(directory, evictor, androidx.media3.database.StandaloneDatabaseProvider(appContext))
     }
+
+    init {
+        appContext.registerComponentCallbacks(this)
+    }
+
+    override fun onTrimMemory(level: Int) {
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) ramCache.clear()
+    }
+
+    override fun onLowMemory() {
+        ramCache.clear()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) = Unit
 
     private val networkCounter = object : TransferListener {
         override fun onTransferInitializing(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) = Unit
@@ -230,6 +250,7 @@ internal class PlaybackMediaCache(context: Context) {
     fun clearRam() = ramCache.clear()
 
     fun release() {
+        runCatching { appContext.unregisterComponentCallbacks(this) }
         if (cacheDelegate.isInitialized()) runCatching { cacheDelegate.value.release() }
         ramCache.clear()
     }
@@ -263,6 +284,7 @@ internal class PlaybackMediaCache(context: Context) {
 
         fun updateMaxBytes(value: Long) {
             maxBytes = value.coerceAtLeast(0L)
+            if (cacheDelegate.isInitialized()) runCatching { evict(cacheDelegate.value, 0L) }
         }
 
         override fun onCacheInitialized() = Unit

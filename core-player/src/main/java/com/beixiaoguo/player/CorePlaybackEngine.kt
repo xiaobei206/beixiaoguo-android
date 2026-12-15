@@ -6,16 +6,20 @@ import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Build
 import android.os.SystemClock
+import androidx.annotation.MainThread
 import android.util.Log
 import android.view.SurfaceView
 import android.view.TextureView
 import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import com.beixiaoguo.core.BeixiaoguoClient
@@ -45,6 +49,7 @@ import java.util.ArrayDeque
 import java.util.LinkedHashMap
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 data class DecoderRecord(val name: String, val hardware: Boolean, val mimeTypes: List<String>, val details: List<String>)
@@ -261,13 +266,27 @@ class CorePlaybackEngine(
     private val resolveNextSeason: suspend (WorkDetail) -> WorkDetail? = { null },
 ) {
     private val appContext = context.applicationContext
-    val player: ExoPlayer = ExoPlayer.Builder(appContext).build()
+    val player: ExoPlayer = ExoPlayer.Builder(appContext)
+        .setRenderersFactory(DefaultRenderersFactory(appContext).setEnableDecoderFallback(true))
+        .setAudioAttributes(
+            AudioAttributes.Builder()
+                .setUsage(C.USAGE_MEDIA)
+                .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+                .build(),
+            true,
+        )
+        .setHandleAudioBecomingNoisy(true)
+        .setWakeMode(C.WAKE_MODE_NETWORK)
+        .build()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val coreControlScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val proxyMutex = Mutex()
     // The native Core resolver is shared by playback and background prewarm jobs.
     // Serialize requests so feed lookahead cannot race an episode transition.
     private val resolvePlaybackMutex = Mutex()
+    // Includes background jobs queued for or executing the native resolver, allowing a new
+    // foreground play request to invoke Core's explicit cancellation path.
+    private val activeBackgroundResolve = AtomicInteger(0)
     private val generation = AtomicLong(0L)
     private var activeJob: Job? = null
     private var cancellationJob: Job? = null
@@ -302,6 +321,7 @@ class CorePlaybackEngine(
                 if (isPlaying) schedulePrewarm() else pausePrewarm()
             }
             override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == Player.STATE_READY) endedHandledGeneration = -1L
                 val next = when (playbackState) {
                     Player.STATE_BUFFERING -> "buffering"
                     Player.STATE_READY -> if (player.isPlaying) "playing" else "ready"
@@ -414,7 +434,7 @@ class CorePlaybackEngine(
     fun play(detail: WorkDetail, episodeIndex: Int = 0, startPositionMs: Long = 0L) {
         pausePrewarm()
         val previousJob = activeJob
-        val needsCoreCancellation = previousJob?.isActive == true
+        val needsCoreCancellation = previousJob?.isActive == true || activeBackgroundResolve.get() > 0
         val token = generation.incrementAndGet()
         activeJobGeneration.incrementAndGet()
         previousJob?.cancel()
@@ -546,6 +566,7 @@ class CorePlaybackEngine(
 
     /** Cancel the resolver/native HTTP callbacks without waiting behind their playback lock. */
     fun cancelCurrent() {
+        pausePrewarm()
         generation.incrementAndGet()
         activeJobGeneration.incrementAndGet()
         activeJob?.cancel()
@@ -589,6 +610,7 @@ class CorePlaybackEngine(
         } ?: snapshot.durationMs.takeIf { it > 0L }
         val requested = positionMs.coerceAtLeast(0L)
         val target = if (duration != null) requested.coerceAtMost(duration) else requested
+        if (duration == null || target < duration) endedHandledGeneration = -1L
         player.seekTo(target)
         update { it.copy(positionMs = target) }
     }
@@ -682,6 +704,7 @@ class CorePlaybackEngine(
             for (index in (baseEpisodeIndex + 1)..lastIndex) {
                 if (token != generation.get() || !player.isPlaying || activeDetail?.card?.id != detail.card.id) break
                 val episode = detail.episodes.getOrNull(index) ?: continue
+                if (episode.playabilityKnown && !episode.playable) continue
                 val key = detail.card.id + "|" + episode.id
                 val cached = synchronized(prewarmedVariants) {
                     prewarmedVariants[key]?.takeIf { SystemClock.elapsedRealtime() - it.first in 0L..(4 * 60 * 1000L) }
@@ -694,7 +717,7 @@ class CorePlaybackEngine(
                 try {
                     val options = JSONObject().put("quality", "1080p")
                         .put("capabilities", DecoderCapabilities.jsonCapabilities())
-                    val raw = resolvePlaybackJson(episode.id, options.toString())
+                    val raw = resolvePlaybackJson(episode.id, options.toString(), isBackground = true)
                     if (token != generation.get()) break
                     val parsed = parseVariants(raw)
                     if (parsed.isEmpty()) {
@@ -727,7 +750,10 @@ class CorePlaybackEngine(
      * Only stream metadata is prepared here; the video body is not downloaded.
      */
     suspend fun prewarmFeedEpisode(detail: WorkDetail, episodeIndex: Int): Boolean {
+        // Never let optional lookahead work enter the native resolver while foreground startup is active.
+        if (activeJob?.isActive == true || mutableState.value.status in setOf("loading", "buffering")) return false
         val episode = detail.episodes.getOrNull(episodeIndex) ?: return false
+        if (episode.playabilityKnown && !episode.playable) return false
         if (detail.card.id.isBlank() || episode.id.isBlank()) return false
         val key = detail.card.id + "|" + episode.id
         val cached = synchronized(prewarmedVariants) {
@@ -739,7 +765,7 @@ class CorePlaybackEngine(
         return try {
             val options = JSONObject().put("quality", "1080p")
                 .put("capabilities", DecoderCapabilities.jsonCapabilities())
-            val raw = resolvePlaybackJson(episode.id, options.toString())
+            val raw = resolvePlaybackJson(episode.id, options.toString(), isBackground = true)
             val parsed = parseVariants(raw)
             if (parsed.isEmpty()) {
                 PlaybackDiagnostics.record("FEED_PREWARM_EMPTY; workId=" + detail.card.id + "; episodeId=" + episode.id)
@@ -767,11 +793,12 @@ class CorePlaybackEngine(
 
     fun selectVariant(index: Int) {
         if (index !in variants.indices) return
+        pausePrewarm()
         decoderFallbacks = 0
         networkRetries = 0
         val token = generation.incrementAndGet()
         val previous = activeJob
-        val needsCoreCancellation = previous?.isActive == true
+        val needsCoreCancellation = previous?.isActive == true || activeBackgroundResolve.get() > 0
         previous?.cancel()
         val cancellation = if (needsCoreCancellation) scheduleCoreCancellation() else cancellationJob
         val taskEpoch = activeJobGeneration.incrementAndGet()
@@ -795,6 +822,7 @@ class CorePlaybackEngine(
      * Media3 Player is application-main-thread confined; callers must capture this
      * snapshot on Dispatchers.Main before handing the resulting String to IO export.
      */
+    @MainThread
     fun diagnosticsSnapshot(): String = buildString {
         val current = mutableState.value
         appendLine("PlaybackSnapshot=" + current)
@@ -859,10 +887,30 @@ class CorePlaybackEngine(
         }
     }
 
-    private suspend fun resolvePlaybackJson(episodeId: String, optionsJson: String): String =
-        resolvePlaybackMutex.withLock {
-            withContext(Dispatchers.IO) { core.resolvePlayback(episodeId, optionsJson) }
+    private suspend fun resolvePlaybackJson(
+        episodeId: String,
+        optionsJson: String,
+        isBackground: Boolean = false,
+    ): String {
+        if (isBackground) {
+            if (activeJob?.isActive == true || mutableState.value.status in setOf("loading", "buffering")) {
+                throw CancellationException("Yielding native resolver to foreground playback")
+            }
+            activeBackgroundResolve.incrementAndGet()
         }
+        return try {
+            resolvePlaybackMutex.withLock {
+                if (isBackground && (activeJob?.isActive == true ||
+                        mutableState.value.status in setOf("loading", "buffering"))
+                ) {
+                    throw CancellationException("Yielding native resolver to foreground playback")
+                }
+                withContext(Dispatchers.IO) { core.resolvePlayback(episodeId, optionsJson) }
+            }
+        } finally {
+            if (isBackground) activeBackgroundResolve.decrementAndGet()
+        }
+    }
 
     private suspend fun resolveAndActivateFresh(token: Long, episodeId: String) {
         if (token != generation.get()) return
@@ -877,6 +925,7 @@ class CorePlaybackEngine(
         decoderFallbacks = 0
         networkRetries = 0
         activeVariantsFromPrewarm = false
+        update { it.copy(availableVariants = fresh.map { item -> item.title }) }
         PlaybackDiagnostics.record("PREWARM_CACHE_FRESH_RESOLVE_OK; episodeId=" + episodeId + "; variants=" + fresh.size)
         activateVariantLocked(token, 0)
     }
@@ -1104,8 +1153,10 @@ class CorePlaybackEngine(
     private fun handlePlaybackError(error: PlaybackException) {
         val layer = PlaybackRecoveryPolicy.classify(error)
         PlaybackDiagnostics.recordThrowable("Playback error; stage=exo_player_error; layer=" + layer + "; type=" + error.javaClass.simpleName + "; code=" + error.errorCode + "; msg=" + (error.message ?: ""), error)
-        runCatching { core.mediaProxyStatus() }.getOrNull()?.let { raw ->
-            PlaybackDiagnostics.record("CORE_MEDIA_PROXY_STATUS " + DiagnosticPayloadSummary.summarizeJson(raw))
+        coreControlScope.launch {
+            runCatching { core.mediaProxyStatus() }.getOrNull()?.let { raw ->
+                PlaybackDiagnostics.record("CORE_MEDIA_PROXY_STATUS " + DiagnosticPayloadSummary.summarizeJson(raw))
+            }
         }
         val token = generation.get()
         if (activeVariantsFromPrewarm && !prewarmResolveRetryUsed) {

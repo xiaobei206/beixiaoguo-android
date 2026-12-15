@@ -66,6 +66,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
+import org.json.JSONArray
+import org.json.JSONObject
 import com.beixiaoguo.coreadapter.CoreClientProvider
 import com.beixiaoguo.domain.CoreCatalogRepository
 import com.beixiaoguo.domain.DanmakuComment
@@ -164,15 +166,33 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
     val router = remember { AppRouter() }
     val scope = rememberCoroutineScope()
 
-    // Feed state (Hongguo-style vertical stream).
-    var feed by remember { mutableStateOf<List<WorkCard>>(emptyList()) }
+    // Feed state (Hongguo-style vertical stream). Keep the last successful batch locally,
+    // so a temporarily slow Core/network startup does not leave Home as a blank spinner.
+    var feedChannel by rememberSaveable { mutableStateOf("推荐") }
+    val feedCachePrefs = remember(context.applicationContext) {
+        context.applicationContext.getSharedPreferences("home_feed_cache_v1", Context.MODE_PRIVATE)
+    }
+    var feed by remember(feedCachePrefs, feedChannel) {
+        mutableStateOf<List<WorkCard>>(
+            runCatching {
+                if (feedCachePrefs.getString("channel", "") != feedChannel) {
+                    emptyList()
+                } else {
+                    val saved = JSONArray(feedCachePrefs.getString("cards", "[]").orEmpty())
+                    (0 until saved.length()).mapNotNull { index ->
+                        saved.optJSONObject(index)?.let { WorkCard.fromStoredJson(it) }
+                    }
+                }
+            }.getOrDefault(emptyList())
+        )
+    }
     var feedLoading by remember { mutableStateOf(true) }
     var feedCursor by remember { mutableStateOf("") }
     var feedHasMore by remember { mutableStateOf(false) }
     var feedLoadingMore by remember { mutableStateOf(false) }
     var feedError by remember { mutableStateOf("") }
-    var feedChannel by rememberSaveable { mutableStateOf("推荐") }
     var feedRefreshEpoch by rememberSaveable { mutableIntStateOf(0) }
+    var feedRetryEpoch by remember { mutableIntStateOf(0) }
     val feedHistoryPrefs = remember(context.applicationContext) {
         context.applicationContext.getSharedPreferences("home_feed_randomizer", Context.MODE_PRIVATE)
     }
@@ -182,9 +202,18 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
                 .lineSequence().filter { it.isNotBlank() }.take(100).toList()
         )
     }
+
+    fun persistFeedSnapshot(cards: List<WorkCard>) {
+        val encoded = JSONArray()
+        cards.take(80).forEach { card -> encoded.put(JSONObject(card.storedJson())) }
+        feedCachePrefs.edit()
+            .putString("channel", feedChannel)
+            .putString("cards", encoded.toString())
+            .apply()
+    }
     var preloadedFeedDetails by remember { mutableStateOf<Map<String, WorkDetail>>(emptyMap()) }
     val feedPrefetchJobs = remember { linkedMapOf<String, Job>() }
-    val feedPrefetchSemaphore = remember { Semaphore(2) }
+    val feedPrefetchSemaphore = remember { Semaphore(1) }
 
     // Formal full-screen player state (Kaixinguo-style overlay).
     var formalPlayerDetail by remember { mutableStateOf<WorkDetail?>(null) }
@@ -294,6 +323,7 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
                 // fails, already-loaded cards remain visible rather than becoming a blank feed.
                 if (!publishedFirstPage && collected.isNotEmpty()) {
                     feed = HomeFeedOrdering.shuffle(collected.values.toList(), recentFeedKeys.toSet())
+                    persistFeedSnapshot(feed)
                     publishedFirstPage = true
                 } else if (publishedFirstPage && newItems.isNotEmpty()) {
                     val displayedKeys = feed.map { it.hardKey }.toSet()
@@ -303,6 +333,7 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
                             append,
                             recentFeedKeys.toSet() + displayedKeys,
                         )
+                        persistFeedSnapshot(feed)
                     }
                 }
 
@@ -332,7 +363,7 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
     }
 
     suspend fun loadMoreFeed() {
-        if (feedLoadingMore || !feedHasMore || feedCursor.isBlank()) return
+        if (feedLoading || feedLoadingMore || !feedHasMore || feedCursor.isBlank()) return
         val prev = feedCursor
         feedLoadingMore = true
         try {
@@ -343,6 +374,7 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
                 recentFeedKeys.toSet() + currentKeys,
             )
             feed = (feed + nextCards).distinctBy { it.hardKey }
+            persistFeedSnapshot(feed)
             feedCursor = page.cursor
             feedHasMore = page.hasMore && page.cursor.isNotBlank() && page.cursor != prev
         } catch (cancelled: CancellationException) {
@@ -514,6 +546,10 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
     }
 
     LaunchedEffect(Unit) {
+        // Let the first recommendation page and its first video frame win cold-start resources.
+        delay(6_000L)
+        // Never let optional followed-series scans compete with a still-loading first feed page.
+        while (feedLoading) delay(500L)
         followUpNotices = runCatching { repository.scanFollowUps() }.getOrDefault(emptyList())
     }
 
@@ -527,42 +563,70 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
         refreshFeed(feedChannel)
     }
 
+    var lastFeedChannel by remember { mutableStateOf(feedChannel) }
     LaunchedEffect(feedChannel) {
-        preloadedFeedDetails = emptyMap()
-        feedPrefetchJobs.values.forEach { it.cancel() }
-        feedPrefetchJobs.clear()
+        if (lastFeedChannel != feedChannel) {
+            preloadedFeedDetails = emptyMap()
+            feedPrefetchJobs.values.forEach { it.cancel() }
+            feedPrefetchJobs.clear()
+            feed = emptyList()
+            engine.pause()
+        }
+        lastFeedChannel = feedChannel
     }
 
-    // Load before the end of the visible batch, leaving time for the next page and player warmup.
-    LaunchedEffect(feedVisible, pagerState.settledPage, feed.size, feedHasMore, homeFeedBufferCount) {
+    // Load before the end of the visible batch, but never race the initial refresh cursor.
+    LaunchedEffect(feedVisible, feedLoading, pagerState.settledPage, feed.size, feedHasMore, homeFeedBufferCount) {
         val threshold = (feed.size - maxOf(3, homeFeedBufferCount + 2)).coerceAtLeast(0)
-        if (feedVisible && feed.isNotEmpty() && pagerState.settledPage >= threshold && feedHasMore && !feedLoadingMore) {
+        if (feedVisible && !feedLoading && feed.isNotEmpty() && pagerState.settledPage >= threshold &&
+            feedHasMore && !feedLoadingMore) {
             loadMoreFeed()
         }
     }
 
-    // Resolve upcoming card details and first-episode playback variants in the background.
-    // Limit concurrency, and cancel jobs that are no longer in the current lookahead window.
-    LaunchedEffect(feedVisible, feedChannel, pagerState.settledPage, feed.size, homeFeedBufferCount) {
+    // Never let feed lookahead resolve streams before the selected card has rendered its first frame.
+    // Detail requests are serialized; only the two nearest upcoming cards get stream pre-resolution.
+    LaunchedEffect(
+        feedVisible, feedLoading, feedChannel, pagerState.settledPage, feed.size, homeFeedBufferCount,
+        playback.workId, playback.firstFrameMs, playback.status,
+    ) {
         val currentIndex = pagerState.settledPage.coerceAtLeast(0)
         val lookahead = homeFeedBufferCount.coerceIn(0, 8)
-        val keepKeys = (listOfNotNull(feed.getOrNull(currentIndex)?.hardKey) +
+        val currentCard = feed.getOrNull(currentIndex)
+        val currentPlaybackReady = !feedLoading && currentCard != null && playback.workId == currentCard.id &&
+            playback.firstFrameMs > 0L && playback.status != "failed"
+        val keepKeys = (listOfNotNull(currentCard?.hardKey) +
             feed.drop(currentIndex + 1).take(lookahead).map { it.hardKey }).toSet()
         feedPrefetchJobs.entries.toList().filter { it.key !in keepKeys }.forEach { (key, job) ->
             job.cancel()
             feedPrefetchJobs.remove(key)
         }
-        if (!feedVisible || lookahead <= 0) return@LaunchedEffect
-        feed.drop(currentIndex + 1).take(lookahead).forEach { card ->
-            if (preloadedFeedDetails.containsKey(card.hardKey) || feedPrefetchJobs.containsKey(card.hardKey)) return@forEach
+        if (!feedVisible || lookahead <= 0 || !currentPlaybackReady) {
+            feedPrefetchJobs.values.forEach { it.cancel() }
+            feedPrefetchJobs.clear()
+            return@LaunchedEffect
+        }
+
+        // Wait for a stable visible frame before issuing optional lookahead traffic.
+        delay(800L)
+        if (!feedVisible || feedLoading || feed.getOrNull(pagerState.settledPage)?.hardKey != currentCard?.hardKey ||
+            playback.workId != currentCard?.id || playback.firstFrameMs <= 0L || playback.status == "failed") {
+            return@LaunchedEffect
+        }
+        val upcoming = feed.drop(currentIndex + 1).take(lookahead)
+        upcoming.forEachIndexed { offset, card ->
+            if (preloadedFeedDetails.containsKey(card.hardKey) || feedPrefetchJobs.containsKey(card.hardKey)) return@forEachIndexed
+            val shouldPrewarmStream = offset < 2
             val job = scope.launch {
                 try {
                     feedPrefetchSemaphore.withPermit {
                         val detail = preloadedFeedDetails[card.hardKey] ?: repository.detail(card)
                         preloadedFeedDetails = (preloadedFeedDetails + (card.hardKey to detail))
                             .entries.toList().takeLast(32).associate { entry -> entry.toPair() }
-                        val firstEpisode = detail.episodes.indexOfFirst { it.playable }.let { if (it >= 0) it else 0 }
-                        engine.prewarmFeedEpisode(detail, firstEpisode)
+                        if (shouldPrewarmStream) {
+                            val firstEpisode = detail.episodes.indexOfFirst { it.playable }.let { if (it >= 0) it else 0 }
+                            engine.prewarmFeedEpisode(detail, firstEpisode)
+                        }
                     }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
@@ -579,7 +643,7 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
 
     // Start the next card only after the swipe settles. This keeps the outgoing video's
     // surface attached to the moving page and avoids firing duplicate loads during a drag.
-    LaunchedEffect(feedVisible, selectedFeedCard?.hardKey) {
+    LaunchedEffect(feedVisible, selectedFeedCard?.hardKey, feedRetryEpoch) {
         if (playerPresented) return@LaunchedEffect
         if (!feedVisible) {
             engine.pause()
@@ -591,7 +655,8 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
         }
         recordFeedSeen(listOf(card))
         if (playback.workId != card.id || playback.status == "idle" || playback.status == "failed") {
-            if (playback.workId != card.id) engine.cancelCurrentAndAwait()
+            // A cold-start player has no previous work to cancel. Avoid a needless Core cancel round-trip.
+            if (playback.workId.isNotBlank() && playback.workId != card.id) engine.cancelCurrentAndAwait()
             try {
                 val detail = preloadedFeedDetails[card.hardKey] ?: repository.detail(card)
                 currentCoroutineContext().ensureActive()
@@ -724,6 +789,7 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
                             library = library,
                             libraryRevision = libraryRevision,
                             onRetryRefresh = { scope.launch { refreshFeed(feedChannel) } },
+                            onRetryCurrentCard = { feedRetryEpoch += 1 },
                             onOpenSeries = { router.openSeries(it) },
                             onOpenFullscreenPlayer = ::launchFormalPlayerForCard,
                             onToggleFavorite = { library.toggleFavorite(it); libraryRevision++ },
@@ -731,6 +797,7 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
                             onNotInterested = { card ->
                                 library.markNotInterested(card)
                                 feed = feed.filterNot { it.hardKey == card.hardKey }
+                                persistFeedSnapshot(feed)
                                 libraryRevision++
                             },
                         )

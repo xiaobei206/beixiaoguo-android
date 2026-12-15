@@ -10,8 +10,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -631,10 +635,9 @@ internal object CatalogSearchPayloadParser {
             metadata, "cursor", "next_cursor", "nextCursor", "next_offset", "nextOffset",
             "page_token", "pageToken", "page_cursor", "pageCursor", "next"
         )
-        val hasMore = firstBoolean(metadata, "has_more", "hasMore") ?: cursor.isNotBlank()
-        if (hasMore && cursor.isBlank()) {
-            throw IllegalStateException("Search response says more results exist but provides no continuation cursor")
-        }
+        val rawHasMore = firstBoolean(metadata, "has_more", "hasMore") ?: cursor.isNotBlank()
+        // Keep a valid first-page result even when a provider omits its continuation token.
+        val hasMore = rawHasMore && cursor.isNotBlank() && chosen.cards.isNotEmpty()
         return CatalogPage(chosen.cards, if (hasMore) cursor else "", hasMore)
     }
 
@@ -863,6 +866,15 @@ internal object CatalogSearchPayloadParser {
 }
 
 /** Calls Rust catalog/search/feed services; no parallel Go implementation is embedded. */
+private fun JSONObject.optCleanString(key: String, fallback: String = ""): String {
+    if (!has(key) || isNull(key)) return fallback
+    return when (val value = opt(key)) {
+        is String -> value
+        is Number -> value.toString()
+        else -> fallback
+    }
+}
+
 class CoreCatalogRepository(
     private val core: BeixiaoguoClient,
     private val library: LocalLibraryStore,
@@ -881,6 +893,8 @@ class CoreCatalogRepository(
     private val detailLoadCoordinator = DetailLoadCoordinator<WorkDetail>()
     private val shortRankCursors = ConcurrentHashMap<String, String>()
     private val searchStrategies = ConcurrentHashMap<String, String>()
+    private data class SearchSuggestionCacheEntry(val savedAtMs: Long, val items: List<String>)
+    private val searchSuggestionCache = ConcurrentHashMap<String, SearchSuggestionCacheEntry>()
 
     suspend fun discover(channel: String = "推荐"): List<WorkCard> = discoverPage(channel, "").items
 
@@ -933,25 +947,31 @@ class CoreCatalogRepository(
                 library.recordSearch(q)
                 diagnostic("CATALOG_SEARCH_START queryChars=" + q.length +
                     "; cursorLength=" + cursor.length + "; pageSize=" + pageSize)
-                fun callStrategy(strategy: String, term: String = q, requestCursor: String = cursor): CatalogPage? = runCatching {
-                    val raw = when (strategy) {
-                        // Matches Rust CatalogSearchOptions' serde-renamed field names.
-                        "options" -> core.searchCatalogWithOptions(
-                            JSONObject().put("Query", term).put("Cursor", requestCursor)
-                                .put("PageSize", pageSize).toString()
-                        )
-                        else -> core.searchCatalog(term, requestCursor, pageSize)
+                var lastStrategyError: Throwable? = null
+                fun callStrategy(strategy: String, term: String = q, requestCursor: String = cursor): CatalogPage? {
+                    return try {
+                        val raw = when (strategy) {
+                            "tab_drama" -> core.searchCatalogWithOptions(
+                                JSONObject().put("Query", term).put("Cursor", requestCursor)
+                                    .put("PageSize", pageSize).put("Tab", "剧集").toString()
+                            )
+                            else -> core.searchCatalog(term, requestCursor, pageSize)
+                        }
+                        diagnostic("CATALOG_SEARCH_RAW strategy=$strategy; " + DiagnosticPayloadSummary.summarizeJson(raw))
+                        CatalogSearchPayloadParser.parsePage(raw)
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
+                    } catch (error: Throwable) {
+                        lastStrategyError = error
+                        diagnosticError("CATALOG_SEARCH_STRATEGY_FAILED strategy=$strategy", error)
+                        null
                     }
-                    diagnostic("CATALOG_SEARCH_RAW strategy=$strategy; " + DiagnosticPayloadSummary.summarizeJson(raw))
-                    CatalogSearchPayloadParser.parsePage(raw)
-                }.onFailure {
-                    diagnosticError("CATALOG_SEARCH_STRATEGY_FAILED strategy=$strategy", it)
-                }.getOrNull()
+                }
 
                 // Keep cursor pagination on the strategy that created the cursor. Do not discard
                 // Core-returned related results with an Android-side exact title filter.
                 val orderedStrategies = if (cursor.isNotBlank()) listOfNotNull(searchStrategies[queryKey])
-                    else listOf("options", "unfiltered")
+                    else listOf("tab_drama", "default")
                 if (orderedStrategies.isEmpty()) {
                     throw IllegalStateException("No search strategy was pinned for this pagination cursor")
                 }
@@ -967,15 +987,29 @@ class CoreCatalogRepository(
                 // Short prefixes can have rich autocomplete suggestions but no direct catalog hits.
                 // Expand only an empty first page; pagination remains pinned to its original query.
                 if (CatalogSearchExpansion.shouldExpand(q, cursor, bestPage?.items.orEmpty())) {
-                    val terms = CatalogSearchExpansion.matchingTerms(
-                        q, runCatching { suggestions(q) }.getOrDefault(emptyList())
-                    )
+                    val expansionSuggestions = try {
+                        suggestions(q)
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
+                    } catch (_: Throwable) {
+                        emptyList()
+                    }
+                    val terms = CatalogSearchExpansion.matchingTerms(q, expansionSuggestions)
                     diagnostic("CATALOG_SEARCH_EXPANSION queryChars=" + q.length + "; terms=" + terms.size)
                     val expandedResults = LinkedHashMap<String, WorkCard>()
-                    for (expandedTerm in terms) {
-                        val optionPage = callStrategy("options", expandedTerm, "")
-                        val candidate = if (optionPage?.items?.isNotEmpty() == true) optionPage
-                            else callStrategy("unfiltered", expandedTerm, "")
+                    // The original query has already tried both strategies. Keep fallback cheap:
+                    // at most three autocomplete terms, one default-tab request per term.
+                    val expansionSemaphore = Semaphore(3)
+                    val expandedPages = coroutineScope {
+                        terms.map { expandedTerm ->
+                            async(Dispatchers.IO) {
+                                expansionSemaphore.withPermit {
+                                    callStrategy("default", expandedTerm, "")
+                                }
+                            }
+                        }.awaitAll()
+                    }
+                    for (candidate in expandedPages) {
                         candidate?.items.orEmpty()
                             .filter { CatalogSearchRelevance.isRelevant(it, q) }
                             .forEach { expandedResults.putIfAbsent(it.hardKey, it) }
@@ -986,12 +1020,16 @@ class CoreCatalogRepository(
                         bestPage = CatalogPage(items = expandedResults.values.toList().take(60), cursor = "", hasMore = false)
                     }
                 }
+                if (bestPage == null && lastStrategyError != null) throw lastStrategyError!!
                 if (bestPage == null) {
                     diagnostic("CATALOG_SEARCH_NO_RESULTS queryChars=" + q.length +
                         "; tried=" + orderedStrategies.joinToString(","))
                     return@withContext CatalogPage(emptyList(), "", false)
                 }
-                if (cursor.isBlank() && bestStrategy != "suggestion-expansion") searchStrategies[queryKey] = bestStrategy
+                if (cursor.isBlank() && bestStrategy != "suggestion-expansion") {
+                    if (searchStrategies.size >= 128) searchStrategies.clear()
+                    searchStrategies[queryKey] = bestStrategy
+                }
                 val ordered = bestPage.copy(items = CatalogSearchRelevance.orderSeasons(bestPage.items))
                 diagnostic("CATALOG_SEARCH_DONE elapsedMs=" +
                     (android.os.SystemClock.elapsedRealtime() - started) +
@@ -1005,23 +1043,35 @@ class CoreCatalogRepository(
             }
         }
 
-    /** Fill absent poster metadata without replacing the identity or search relevance of a result. */
+    /** Fill missing posters with bounded concurrency; callers must not block first-result rendering. */
     suspend fun hydrateMissingCovers(cards: List<WorkCard>, maxCount: Int = 16): Map<String, WorkCard> =
         withContext(Dispatchers.IO) {
             val missing = cards.filter { it.coverUrl.isBlank() }.take(maxCount.coerceIn(1, 30))
             if (missing.isEmpty()) return@withContext emptyMap()
-            val updated = LinkedHashMap<String, WorkCard>()
-            for (card in missing) {
-                val hydrated = runCatching { detail(card).card }.getOrNull() ?: continue
-                if (hydrated.coverUrl.isNotBlank() || hydrated.episodeCount > card.episodeCount) {
-                    updated[card.hardKey] = card.copy(
-                        coverUrl = hydrated.coverUrl.ifBlank { card.coverUrl },
-                        episodeCount = maxOf(card.episodeCount, hydrated.episodeCount),
-                        description = card.description.ifBlank { hydrated.description },
-                    )
-                }
+            val semaphore = Semaphore(4)
+            val resolved = coroutineScope {
+                missing.map { card ->
+                    async(Dispatchers.IO) {
+                        semaphore.withPermit {
+                            val hydrated = try {
+                                detail(card).card
+                            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                                throw cancelled
+                            } catch (_: Throwable) {
+                                null
+                            } ?: return@withPermit null
+                            if (hydrated.coverUrl.isNotBlank() || hydrated.episodeCount > card.episodeCount) {
+                                card.hardKey to card.copy(
+                                    coverUrl = hydrated.coverUrl.ifBlank { card.coverUrl },
+                                    episodeCount = maxOf(card.episodeCount, hydrated.episodeCount),
+                                    description = card.description.ifBlank { hydrated.description },
+                                )
+                            } else null
+                        }
+                    }
+                }.awaitAll()
             }
-            updated
+            resolved.filterNotNull().toMap(LinkedHashMap())
         }
 
     suspend fun detail(card: WorkCard): WorkDetail = detail(card.id, card)
@@ -1057,46 +1107,64 @@ class CoreCatalogRepository(
             val raw = core.seriesSeasons(card.id)
             diagnostic("CATALOG_SERIES_SEASONS_RAW " + DiagnosticPayloadSummary.summarizeJson(raw))
             val trimmed = raw.trim()
+            val root = if (trimmed.startsWith("{")) JSONObject(trimmed) else JSONObject()
+            if (trimmed.startsWith("{")) throwIfExplicitCoreFailure(root, "catalog.series_seasons")
+            val outerData = root.optJSONObject("data")
+            val data = outerData?.optJSONObject("data") ?: outerData ?: root
             val rows = when {
                 trimmed.startsWith("[") -> JSONArray(trimmed)
-                trimmed.startsWith("{") -> {
-                    val root = JSONObject(trimmed)
-                    root.optJSONArray("data") ?: root.optJSONArray("seasons")
-                        ?: root.optJSONObject("data")?.optJSONArray("seasons") ?: JSONArray()
-                }
-                else -> JSONArray()
+                else -> root.optJSONArray("data") ?: data.optJSONArray("seasons")
+                    ?: data.optJSONArray("items") ?: data.optJSONArray("list") ?: root.optJSONArray("seasons") ?: JSONArray()
             }
             CatalogSeasonOrder.order(buildList {
                 for (index in 0 until rows.length()) {
                     val row = rows.optJSONObject(index) ?: continue
-                    val seasonId = listOf("series_id", "seriesId", "id")
-                        .mapNotNull { row.optString(it).trim().takeIf(String::isNotBlank) }
-                        .firstOrNull() ?: continue
+                    val seasonId = firstText(listOf(row), "series_id", "seriesId", "id").trim()
+                    if (seasonId.isBlank()) continue
                     val seasonIndex = row.optInt("index", row.optInt("season_index", 0))
-                    val title = listOf("title", "series_title", "name")
-                        .mapNotNull { row.optString(it).trim().takeIf(String::isNotBlank) }
-                        .firstOrNull() ?: if (seasonIndex > 0) "第${seasonIndex}季" else "剧集"
+                    val title = firstText(listOf(row), "title", "series_title", "name").trim()
+                        .ifBlank { if (seasonIndex > 0) "第${seasonIndex}季" else "剧集" }
                     add(WorkCard(
                         id = seasonId,
                         title = title,
-                        coverUrl = listOf("cover_url", "coverUrl", "cover")
-                            .mapNotNull { row.optString(it).trim().takeIf(String::isNotBlank) }.firstOrNull().orEmpty(),
-                        episodeCount = row.optInt("episode_count", row.optInt("episodeCount", row.optInt("episode_cnt", 0))).coerceAtLeast(0),
+                        coverUrl = firstText(listOf(row), "cover_url", "coverUrl", "cover").trim(),
+                        episodeCount = firstInt(listOf(row), "episode_count", "episodeCount", "episode_cnt"),
                         sourceId = card.sourceId,
                         rawJson = row.toString(),
                     ))
                 }
             }).also { diagnostic("CATALOG_SERIES_SEASONS_DONE count=" + it.size) }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (error: Throwable) {
             diagnosticError("CATALOG_SERIES_SEASONS_FAILED", error)
             emptyList()
         }
     }
 
-    suspend fun suggestions(prefix: String): List<String> = withContext(Dispatchers.IO) {
+    suspend fun suggestions(prefix: String, queryRemote: Boolean = true): List<String> = withContext(Dispatchers.IO) {
         if (prefix.isBlank()) return@withContext library.searchHistory().take(12)
         val q = prefix.trim().take(128)
+        if (q.isBlank()) return@withContext emptyList()
+        val queryKey = q.lowercase(Locale.ROOT) + if (queryRemote) "|remote" else "|local"
+        val now = android.os.SystemClock.elapsedRealtime()
+        searchSuggestionCache[queryKey]?.let { cached ->
+            if (now >= cached.savedAtMs && now - cached.savedAtMs < 45_000L) {
+                return@withContext cached.items
+            }
+            searchSuggestionCache.remove(queryKey, cached)
+        }
+
         val local = library.searchHistory().filter { it.contains(q, true) }
+        // Single-character prefixes change frequently during IME composition; local history is
+        // instant and avoids a native/network round-trip for every intermediate character.
+        if (!queryRemote || q.codePointCount(0, q.length) < 2) {
+            val localOnly = local.distinctBy { it.trim().lowercase(Locale.ROOT) }.take(12)
+            if (searchSuggestionCache.size >= 64) searchSuggestionCache.clear()
+            searchSuggestionCache[queryKey] = SearchSuggestionCacheEntry(now, localOnly)
+            return@withContext localOnly
+        }
+
         var remote = emptyList<String>()
         try {
             ensureReady()
@@ -1104,23 +1172,20 @@ class CoreCatalogRepository(
             remote = parseStrings(raw)
             diagnostic("CATALOG_SUGGESTIONS_DONE prefixChars=" + q.length +
                 "; remote=" + remote.size + "; " + DiagnosticPayloadSummary.summarizeJson(raw))
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (error: Throwable) {
             diagnosticError("CATALOG_SUGGESTIONS_FAILED prefixChars=" + q.length, error)
         }
 
-        val merged = try {
-            ensureReady()
-            val request = JSONObject().put("primary", JSONArray(remote.map { JSONObject().put("text", it) }))
-                .put("secondary", JSONArray(local.map { JSONObject().put("text", it) })).put("limit", 12)
-            val raw = core.mergeSearchSuggestions(request.toString())
-            val parsed = parseStrings(raw, "suggestions")
-            diagnostic("CATALOG_SUGGESTIONS_MERGED count=" + parsed.size)
-            parsed.ifEmpty { remote + local }
-        } catch (error: Throwable) {
-            diagnosticError("CATALOG_SUGGESTIONS_MERGE_FAILED prefixChars=" + q.length, error)
-            remote + local
-        }
-        merged.distinctBy { it.trim().lowercase(Locale.ROOT) }.take(12)
+        // Merge in Kotlin: the second Core merge call added latency but no required data.
+        val merged = (remote + local)
+            .distinctBy { it.trim().lowercase(Locale.ROOT) }
+            .take(12)
+        if (searchSuggestionCache.size >= 64) searchSuggestionCache.clear()
+        searchSuggestionCache[queryKey] = SearchSuggestionCacheEntry(now, merged)
+        diagnostic("CATALOG_SUGGESTIONS_MERGED count=" + merged.size)
+        merged
     }
 
     suspend fun hotSearch(): List<String> = withContext(Dispatchers.IO) {
@@ -1161,41 +1226,49 @@ class CoreCatalogRepository(
     suspend fun newReleasePage(date: String = "", cursor: String = ""): ReleasePage = withContext(Dispatchers.IO) {
         ensureReady()
         val root = safeObject(core.newReleases(date, cursor))
-        val data = root.optJSONObject("data") ?: root
-        val array = data.optJSONArray("items") ?: JSONArray()
+        throwIfExplicitCoreFailure(root, "catalog.new_releases")
+        val outerData = root.optJSONObject("data")
+        val data = outerData?.optJSONObject("data") ?: outerData ?: root
+        val array = data.optJSONArray("items") ?: outerData?.optJSONArray("items") ?: root.optJSONArray("items") ?: JSONArray()
         val entries = (0 until array.length()).mapNotNull { index ->
             val item = array.optJSONObject(index) ?: return@mapNotNull null
             val id = firstText(listOf(item), "series_id", "id", "seriesId", "book_id")
             val title = firstText(listOf(item), "title", "series_title", "name")
             if (id.isBlank() || title.isBlank()) return@mapNotNull null
             val categories = item.optJSONArray("categories")?.let { values ->
-                (0 until values.length()).mapNotNull { values.optString(it).takeIf(String::isNotBlank) }
+                (0 until values.length()).mapNotNull { i ->
+                    if (values.isNull(i)) null else values.optString(i).takeIf(String::isNotBlank)
+                }
             }.orEmpty()
             val card = WorkCard(
-                id = id,
-                title = title,
+                id = id, title = title,
                 description = firstText(listOf(item), "description", "intro", "synopsis"),
                 coverUrl = firstText(listOf(item), "cover_url", "cover", "image_url"),
                 episodeCount = firstInt(listOf(item), "episode_count", "episode_cnt"),
-                sourceId = "beixiaoguo-core",
-                rawJson = item.toString()
+                sourceId = "beixiaoguo-core", rawJson = item.toString()
             )
             ReleaseEntry(
-                card = card,
-                online = item.optBoolean("online", true),
+                card = card, online = item.optBoolean("online", true),
                 publishAt = firstText(listOf(item), "publish_at", "publish_time"),
                 heat = firstText(listOf(item), "heat", "rank_score"),
-                note = firstText(listOf(item), "note", "status_text"),
-                categories = categories
+                note = firstText(listOf(item), "note", "status_text"), categories = categories
             )
         }
         val datesArray = data.optJSONArray("dates") ?: JSONArray()
+        val nextCursor = data.optCleanString("cursor").ifBlank {
+            outerData?.optCleanString("cursor") ?: root.optCleanString("cursor")
+        }
+        val currentDate = data.optCleanString("date").ifBlank {
+            outerData?.optCleanString("date") ?: root.optCleanString("date")
+        }
+        val hasMoreValue = data.optBoolean("has_more", outerData?.optBoolean("has_more") ?: root.optBoolean("has_more"))
+        val hasMore = hasMoreValue && nextCursor.isNotBlank() && nextCursor != cursor
         ReleasePage(
-            date = data.optString("date"),
-            dates = (0 until datesArray.length()).mapNotNull { datesArray.optString(it).takeIf(String::isNotBlank) },
-            items = entries,
-            hasMore = data.optBoolean("has_more"),
-            cursor = data.optString("cursor")
+            date = currentDate,
+            dates = (0 until datesArray.length()).mapNotNull { i ->
+                if (datesArray.isNull(i)) null else datesArray.optString(i).takeIf(String::isNotBlank)
+            },
+            items = entries, hasMore = hasMore, cursor = nextCursor
         )
     }
 
@@ -1303,6 +1376,7 @@ class CoreCatalogRepository(
                 if (items.isEmpty() || nextCursor.isBlank()) {
                     throw IllegalStateException("Short-rank response has_more without rows or a continuation cursor")
                 }
+                if (shortRankCursors.size >= 256) shortRankCursors.clear()
                 shortRankCursors["$groupId|${requestedOffset + items.size}"] = nextCursor
             }
             RankPage(items, hasMore, requestedOffset + items.size).also { page ->
@@ -1323,29 +1397,37 @@ class CoreCatalogRepository(
     suspend fun danmakuPage(card: WorkCard, episode: Episode, cursor: String = ""): DanmakuPage =
         withContext(Dispatchers.IO) {
             ensureReady()
-            val raw = core.listDanmaku(card.id, episode.id, cursor, 0L, 200)
-            val root = safeObject(raw)
-            val array = root.optJSONArray("items") ?: root.optJSONObject("data")?.optJSONArray("items") ?: JSONArray()
+            val root = safeObject(core.listDanmaku(card.id, episode.id, cursor, 0L, 200))
+            throwIfExplicitCoreFailure(root, "catalog.danmaku")
+            val outerData = root.optJSONObject("data")
+            val data = outerData?.optJSONObject("data") ?: outerData ?: root
+            val array = data.optJSONArray("items") ?: root.optJSONArray("items") ?: JSONArray()
             val items = (0 until array.length()).mapNotNull { index ->
                 val value = array.optJSONObject(index) ?: return@mapNotNull null
-                val text = value.optString("text").trim()
+                val text = value.optCleanString("text").trim()
                 val offset = value.optLong("offset_ms", -1L)
                 if (text.isBlank() || offset < 0L) return@mapNotNull null
                 DanmakuComment(
-                    id = value.optString("id").ifBlank { "$offset:$text" },
-                    text = text.take(180),
-                    offsetMs = offset,
+                    id = value.optCleanString("id").ifBlank { "$offset:$text" },
+                    text = text.take(180), offsetMs = offset,
                     likes = value.optLong("likes").coerceAtLeast(0L),
                     plusOnes = value.optLong("plus_ones").coerceAtLeast(0L)
                 )
             }
+            val nextCursor = data.optCleanString("cursor").ifBlank {
+                outerData?.optCleanString("cursor") ?: root.optCleanString("cursor")
+            }
+            val hasMoreValue = when {
+                data.has("has_more") && !data.isNull("has_more") -> data.optBoolean("has_more")
+                outerData?.has("has_more") == true && !outerData.isNull("has_more") -> outerData.optBoolean("has_more")
+                else -> root.optBoolean("has_more")
+            }
             DanmakuPage(
-                items = items,
-                cursor = root.optString("cursor"),
-                hasMore = root.optBoolean("has_more"),
-                startMs = root.optLong("start_ms").coerceAtLeast(0L),
-                endMs = root.optLong("end_ms").coerceAtLeast(0L),
-                total = root.optLong("total").coerceAtLeast(0L)
+                items = items, cursor = nextCursor,
+                hasMore = hasMoreValue && nextCursor.isNotBlank() && nextCursor != cursor,
+                startMs = (if (data.has("start_ms")) data.optLong("start_ms") else root.optLong("start_ms")).coerceAtLeast(0L),
+                endMs = (if (data.has("end_ms")) data.optLong("end_ms") else root.optLong("end_ms")).coerceAtLeast(0L),
+                total = (if (data.has("total")) data.optLong("total") else root.optLong("total")).coerceAtLeast(0L)
             )
         }
 
@@ -1393,8 +1475,9 @@ class CoreCatalogRepository(
             .put("items", JSONArray().apply { cards.forEach { put(runCatching { JSONObject(it.rawJson) }.getOrDefault(JSONObject().put("id", it.id).put("title", it.title))) } })
             .put("seen_ids", JSONArray(seenIds.toList())).put("limit", 40).put("max_seen_ids", 5000)
         val filtered = runCatching { parseCards(core.filterForYouFeed(request.toString())) }.getOrDefault(cards)
-        // A first-run optional filter must not erase a valid Core recommendation page.
-        val candidates = if (filtered.isEmpty() && cards.isNotEmpty() && seenIds.isEmpty()) cards else filtered
+        // An optional personalization filter must never erase a valid recommendation page,
+        // including after the user has accumulated viewing history.
+        val candidates = if (filtered.isEmpty() && cards.isNotEmpty()) cards else filtered
         val keys = HashSet<String>()
         return candidates.filter { card -> !library.isIgnored(card) }.filter { card ->
             val key = ContentIdentity.softDedupKey(card.title, card.episodeCount)
@@ -1428,7 +1511,7 @@ class CoreCatalogRepository(
             val durationMs = firstInt(episodeRows, "duration_ms", "durationMs").toLong().takeIf { it > 0 }
                 ?: firstInt(episodeRows, "duration_seconds", "durationSeconds").toLong().takeIf { it > 0 }?.times(1000L)
                 ?: firstInt(episodeRows, "duration").toLong().coerceAtLeast(0L) * 1000L
-            Episode(obj.optString("id").ifBlank { episodeId }, titleValue, index, durationMs, obj.toString(),
+            Episode(episodeId, titleValue, index, durationMs, obj.toString(),
                 playable = obj.optBoolean("playable", true),
                 playabilityKnown = obj.optBoolean("playability_known", obj.optBoolean("playabilityKnown", false)))
         }
@@ -1521,7 +1604,7 @@ internal object CatalogSearchExpansion {
             .map { it.trim() }
             .filter { it.length > needle.length && it.contains(needle, ignoreCase = true) }
             .distinctBy { it.lowercase(Locale.ROOT) }
-            .take(12)
+            .take(3)
             .toList()
     }
 }

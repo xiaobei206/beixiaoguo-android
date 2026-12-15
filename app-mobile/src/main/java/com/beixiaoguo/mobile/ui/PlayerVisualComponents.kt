@@ -10,6 +10,7 @@ import android.os.Handler
 import android.os.Looper
 import android.view.PixelCopy
 import android.view.SurfaceView
+import android.view.TextureView
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -95,6 +96,7 @@ class SeekPreviewState {
     var bitmap by mutableStateOf<Bitmap?>(null)
     var requestId by mutableLongStateOf(0L)
     var surfaceView: SurfaceView? = null
+    var textureView: TextureView? = null
 
     fun begin(startMs: Long, initialTargetMs: Long, durationMs: Long) {
         this.startMs = startMs.coerceIn(0L, durationMs)
@@ -106,41 +108,44 @@ class SeekPreviewState {
     fun end() {
         seeking = false
         requestId += 1L
-        bitmap?.takeIf { !it.isRecycled }?.recycle()
+        // Do not recycle a bitmap that Compose's RenderThread may still be drawing.
         bitmap = null
     }
 }
 
-/** Captures a small real video frame from PlayerView's SurfaceView via PixelCopy (API 24+). */
+/** Captures a small video frame from TextureView directly, or SurfaceView through PixelCopy. */
 fun requestSeekPreviewFrame(state: SeekPreviewState, scope: CoroutineScope) {
     val requestId = ++state.requestId
     scope.launch {
         delay(110L)
-        val surface = state.surfaceView ?: return@launch
-        if (!state.seeking || !surface.isAttachedToWindow || surface.width <= 0 || surface.height <= 0) {
+        val texture = state.textureView
+        if (texture != null) {
+            if (!state.seeking || !texture.isAttachedToWindow || !texture.isAvailable || texture.width <= 0 || texture.height <= 0) {
+                return@launch
+            }
+            val aspect = texture.width.toFloat() / texture.height.toFloat()
+            val width = if (aspect >= 1f) 320 else (320 * aspect).roundToInt().coerceAtLeast(1)
+            val height = if (aspect >= 1f) (320 / aspect).roundToInt().coerceAtLeast(1) else 320
+            val frame = runCatching { texture.getBitmap(width, height) }.getOrNull() ?: return@launch
+            if (state.seeking && state.requestId == requestId) state.bitmap = frame
             return@launch
         }
+
+        val surface = state.surfaceView ?: return@launch
+        if (!state.seeking || !surface.isAttachedToWindow || surface.width <= 0 || surface.height <= 0) return@launch
         val aspect = surface.width.toFloat() / surface.height.toFloat()
         val bitmapWidth = if (aspect >= 1f) 320 else (320 * aspect).roundToInt().coerceAtLeast(1)
         val bitmapHeight = if (aspect >= 1f) (320 / aspect).roundToInt().coerceAtLeast(1) else 320
         val frame = runCatching {
             Bitmap.createBitmap(bitmapWidth, bitmapHeight, Bitmap.Config.ARGB_8888)
         }.getOrNull() ?: return@launch
-
         val callback = PixelCopy.OnPixelCopyFinishedListener { result ->
             if (result == PixelCopy.SUCCESS && state.seeking && state.requestId == requestId) {
-                val old = state.bitmap
                 state.bitmap = frame
-                if (old !== frame && old?.isRecycled == false) old.recycle()
-            } else if (!frame.isRecycled) {
-                frame.recycle()
             }
+            // Stale frames are left for GC; manually recycling can race Compose's renderer.
         }
-        runCatching {
-            PixelCopy.request(surface, frame, callback, Handler(Looper.getMainLooper()))
-        }.onFailure {
-            if (!frame.isRecycled) frame.recycle()
-        }
+        runCatching { PixelCopy.request(surface, frame, callback, Handler(Looper.getMainLooper())) }
     }
 }
 

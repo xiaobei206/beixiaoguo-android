@@ -109,6 +109,10 @@ class CoreCatalogTest {
             listOf("伪人降临", "降临伪人"),
             CatalogSearchExpansion.matchingTerms("伪人", listOf("伪人降临", "降临伪人", "其他剧名", "伪人降临"))
         )
+        assertEquals(
+            3,
+            CatalogSearchExpansion.matchingTerms("小", listOf("小猫", "小狗", "小山", "小海", "小鱼")).size
+        )
     }
 
     @Test fun seasonOrderNumbersFullTitleRowsAndTreatsUnnumberedSeasonAsFirst() {
@@ -130,6 +134,15 @@ class CoreCatalogTest {
         assertEquals(24, page.items.single().episodeCount)
         assertEquals("30", page.cursor)
         assertTrue(page.hasMore)
+    }
+
+    @Test fun searchPageParserKeepsValidItemsWhenHasMoreHasNoCursor() {
+        val page = CatalogSearchPayloadParser.parsePage(
+            """{"items":[{"id":"91","title":"伪人降临"}],"has_more":true}"""
+        )
+        assertEquals("91", page.items.single().id)
+        assertFalse(page.hasMore)
+        assertEquals("", page.cursor)
     }
 
     @Test fun searchPageParserSupportsWrappedAndDirectArrayPayloads() {
