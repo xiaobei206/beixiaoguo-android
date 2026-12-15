@@ -224,7 +224,7 @@ internal fun PlaybackLabDialog(
                                     }
                                     Text(preset.summary, style = MaterialTheme.typography.bodySmall, color = LabMuted)
                                     Text(
-                                        "延时 ${preset.delaySeconds} 秒  ·  资源预热 ${preset.resourceDepth} 集",
+                                        "延时 ${preset.delaySeconds} 秒  ·  资源预热 ${preset.resourceDepth} 集  ·  首页缓冲 ${preset.homeFeedBufferCount} 部",
                                         style = MaterialTheme.typography.labelMedium,
                                         color = if (selected) LabGold else LabText,
                                     )
@@ -295,6 +295,26 @@ internal fun PlaybackLabDialog(
                                 activeTickColor = LabBackground,
                                 inactiveTickColor = Color(0xFF686868),
                             ),
+                        )
+                    }
+
+                    HorizontalDivider(color = LabDivider)
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("首页向后缓冲", modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, color = LabText)
+                            Text(if (draft.homeFeedBufferCount == 0) "关闭" else "${draft.homeFeedBufferCount} 部", style = MaterialTheme.typography.titleMedium, color = LabGold, fontWeight = FontWeight.SemiBold)
+                        }
+                        Text(
+                            "预取后续短剧的详情和首集播放资源，滑动到下一部时更容易接上。0 表示关闭；最多 8 部。不是整集下载。设置写入本机配置，重启后保留；视频字节是否落闪存仍由下方闪存缓存策略决定。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = LabMuted,
+                        )
+                        Slider(
+                            value = draft.homeFeedBufferCount.toFloat(),
+                            onValueChange = { draft = draft.copy(profileId = PlaybackLabPreset.CUSTOM.id, homeFeedBufferCount = it.roundToInt().coerceIn(0, 8)) },
+                            valueRange = 0f..8f,
+                            steps = 7,
+                            colors = SliderDefaults.colors(thumbColor = LabGold, activeTrackColor = LabGold, inactiveTrackColor = Color(0xFF484848)),
                         )
                     }
 
