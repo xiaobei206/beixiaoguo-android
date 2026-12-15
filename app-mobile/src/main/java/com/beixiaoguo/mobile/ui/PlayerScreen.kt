@@ -457,7 +457,7 @@ private fun PlayerVideoStage(
                         when {
                             outcome == null -> {
                                 // Long press -> 2x speed while held.
-                                val baseSpeed = playback.speed
+                                val baseSpeed = engine.state.value.speed
                                 hud.holding2x = true
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                 engine.setSpeed(2f)
