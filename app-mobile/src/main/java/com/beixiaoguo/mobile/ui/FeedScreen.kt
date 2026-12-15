@@ -1,6 +1,6 @@
 package com.beixiaoguo.mobile.ui
 
-import android.view.SurfaceView
+import android.view.TextureView
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -9,6 +9,7 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -20,6 +21,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.pager.PagerState
 import androidx.compose.foundation.pager.VerticalPager
 import androidx.compose.foundation.shape.CircleShape
@@ -64,8 +66,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.media3.ui.AspectRatioFrameLayout
-import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import com.beixiaoguo.domain.DanmakuComment
 import com.beixiaoguo.domain.LocalLibraryStore
@@ -90,6 +90,7 @@ fun FeedScreen(
     library: LocalLibraryStore,
     libraryRevision: Int,
     onRetryRefresh: () -> Unit,
+    onRetryCurrentCard: () -> Unit = {},
     onOpenSeries: (WorkCard) -> Unit,
     onOpenFullscreenPlayer: (WorkCard) -> Unit,
     onToggleFavorite: (WorkCard) -> Unit,
@@ -147,43 +148,46 @@ fun FeedScreen(
                         indication = null,
                     ) { if (isCurrent) engine.pauseOrResume() },
             ) {
-                // Keep the player attached to the outgoing page until the pager settles;
-                // the native video surface then moves with the page's vertical animation.
+                // TextureView participates in Compose pager transforms; unlike SurfaceView, its
+                // video pixels follow the same vertical animation as the card's controls.
                 if (playerAttachedToFeed && isCurrent) {
-                    AndroidView(
-                        factory = { ctx ->
-                            PlayerView(ctx).apply {
-                                useController = false
-                                resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
-                                setShutterBackgroundColor(android.graphics.Color.BLACK)
-                                setBackgroundColor(android.graphics.Color.BLACK)
-                                player = engine.player
-                                seekPreview.surfaceView = videoSurfaceView as? SurfaceView
-                            }
-                        },
-                        update = { view ->
-                            if (view.player !== engine.player) view.player = engine.player
-                            seekPreview.surfaceView = view.videoSurfaceView as? SurfaceView
-                        },
-                        onRelease = { view ->
-                            if (seekPreview.surfaceView === view.videoSurfaceView) seekPreview.surfaceView = null
-                            if (view.player === engine.player) view.player = null
-                        },
-                        modifier = Modifier.fillMaxSize(),
-                    )
+                    val aspect = if (playback.videoWidth > 0 && playback.videoHeight > 0) {
+                        playback.videoWidth.toFloat() / playback.videoHeight.toFloat()
+                    } else 9f / 16f
+                    BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        val availableRatio = if (maxHeight.value > 0f) maxWidth.value / maxHeight.value else aspect
+                        val videoWidth = if (aspect > availableRatio) maxWidth else maxHeight * aspect
+                        val videoHeight = if (aspect > availableRatio) maxWidth / aspect else maxHeight
+                        AndroidView(
+                            factory = { ctx ->
+                                TextureView(ctx).apply {
+                                    isOpaque = false
+                                    engine.attach(this)
+                                    seekPreview.textureView = this
+                                }
+                            },
+                            update = { view ->
+                                engine.attach(view)
+                                seekPreview.textureView = view
+                            },
+                            onRelease = { view ->
+                                if (seekPreview.textureView === view) seekPreview.textureView = null
+                                engine.detach(view)
+                            },
+                            modifier = Modifier.width(videoWidth).height(videoHeight),
+                        )
+                    }
                 }
-                if (isCurrent && playback.workId != card.id) {
+                val videoReadyForCard = isCurrent && playback.workId == card.id &&
+                    playback.firstFrameMs > 0L && playback.status != "failed"
+                // Keep a poster on every off-screen page and until this card's first frame renders.
+                if (!videoReadyForCard && card.coverUrl.isNotBlank()) {
                     AsyncImage(
                         model = card.coverUrl,
                         contentDescription = null,
-                        modifier = Modifier.fillMaxSize(),
-                        contentScale = ContentScale.Crop,
-                    )
-                } else if (isCurrent && !playback.isPlaying && playback.firstFrameMs == 0L) {
-                    AsyncImage(
-                        model = card.coverUrl,
-                        contentDescription = null,
-                        modifier = Modifier.fillMaxSize().alpha(0.5f),
+                        modifier = Modifier.fillMaxSize().alpha(
+                            if (isCurrent && playback.status in setOf("loading", "buffering")) 0.6f else 1f
+                        ),
                         contentScale = ContentScale.Crop,
                     )
                 }
@@ -296,14 +300,16 @@ fun FeedScreen(
                             color = Color(0xFFFFB4AB),
                             style = MaterialTheme.typography.labelSmall,
                         )
+                        TextButton(onClick = onRetryCurrentCard) { Text("重试", color = Color.White) }
                     }
                 }
 
-        // Centered Kaixinguo-style seek preview card when dragging the bottom progress line.
-        SeekPreviewOverlay(state = seekPreview, wide = isWideVideo)
+        if (isCurrent) {
+            // Centered Kaixinguo-style seek preview card when dragging the bottom progress line.
+            SeekPreviewOverlay(state = seekPreview, wide = isWideVideo)
 
-        // Seekable progress line with live frame preview and generous touch target.
-        if (playback.durationMs > 0L) {
+            // Seekable progress line with live frame preview and generous touch target.
+            if (playback.durationMs > 0L) {
             val total = playback.durationMs
             val liveFraction = (playback.positionMs.toFloat() / total.toFloat()).coerceIn(0f, 1f)
             val shownFraction = (feedSeekFraction ?: liveFraction).coerceIn(0f, 1f)
@@ -369,6 +375,7 @@ fun FeedScreen(
                     drawCircle(Color.White, knob / 2, Offset((w * shownFraction).coerceIn(knob / 2, w - knob / 2), y))
                 }
             }
+            }
         }
 
             }
@@ -388,10 +395,10 @@ fun FeedScreen(
                 FilterChip(
                     selected = feedChannel == channel,
                     onClick = { if (feedChannel != channel) onSelectFeedChannel(channel) },
-                    label = { Text(channel, maxLines = 1) },
+                    label = { Text(channel, maxLines = 1, color = Color.White) },
                 )
             }
-            TextButton(onClick = onRefreshFeed) { Text("换一批") }
+            TextButton(onClick = onRefreshFeed) { Text("换一批", color = Color.White) }
         }
     }
 }
