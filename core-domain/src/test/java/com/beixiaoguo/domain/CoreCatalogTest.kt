@@ -132,6 +132,15 @@ class CoreCatalogTest {
         assertTrue(page.hasMore)
     }
 
+    @Test fun searchPageParserKeepsValidItemsWhenHasMoreHasNoCursor() {
+        val page = CatalogSearchPayloadParser.parsePage(
+            """{"items":[{"id":"91","title":"伪人降临"}],"has_more":true}"""
+        )
+        assertEquals("91", page.items.single().id)
+        assertFalse(page.hasMore)
+        assertEquals("", page.cursor)
+    }
+
     @Test fun searchPageParserSupportsWrappedAndDirectArrayPayloads() {
         val wrapped = CatalogSearchPayloadParser.parsePage(
             """{"success":true,"data":{"data":{"items":[{"series_id":"73","series_title":"套壳结果"}],"has_more":false}}}"""
