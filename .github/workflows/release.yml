@@ -2,6 +2,7 @@ name: Android Release
 
 on:
   push:
+    branches: [main]
     tags:
       - 'v*'
 permissions:
@@ -9,6 +10,7 @@ permissions:
 
 jobs:
   build:
+    if: startsWith(github.ref, 'refs/tags/v') || (github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, 'publish-release'))
     runs-on: ubuntu-latest
     env:
       ANDROID_HOME: /usr/local/lib/android/sdk
@@ -56,6 +58,33 @@ jobs:
       - name: Assemble APKs
         run: ./gradlew --no-daemon :app-mobile:assembleRelease :app-tv:assembleRelease
 
+      - name: Read and verify release version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(sed -n 's/.*versionName = "\([^"]*\)".*/\1/p' app-mobile/build.gradle.kts | head -n 1)"
+          CODE="$(sed -n 's/.*versionCode = \([0-9]*\).*/\1/p' app-mobile/build.gradle.kts | head -n 1)"
+          test -n "$VERSION" && test -n "$CODE"
+          if [[ "$GITHUB_REF" == refs/tags/v* && "${GITHUB_REF#refs/tags/v}" != "$VERSION" ]]; then
+            echo "::error::Tag $GITHUB_REF does not match mobile version $VERSION"
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "version_code=$CODE" >> "$GITHUB_OUTPUT"
+
+      - name: Check whether release already exists
+        id: release_check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          if gh release view "v${{ steps.version.outputs.version }}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Generate checksums
         run: |
           cd app-mobile/build/outputs/apk/release
@@ -64,8 +93,11 @@ jobs:
           sha256sum app-tv-release-unsigned.apk > SHA256SUMS-tv.txt
 
       - name: Publish GitHub Release
+        if: steps.release_check.outputs.exists == 'false'
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: v${{ steps.version.outputs.version }}
+          target_commitish: ${{ github.sha }}
           generate_release_notes: true
           files: |
             app-mobile/build/outputs/apk/release/app-mobile-release-unsigned.apk
