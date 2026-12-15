@@ -573,7 +573,7 @@ class CorePlaybackEngine(
             if (previous?.isActive == true) runCatching { previous.join() }
             // Cancel only playback resolution. Catalog detail requests share this Core
             // client's HTTP host and must not be disconnected by a navigation transition.
-            runCatching { core.cancelPlayback() }
+            runCatching { core.cancel() }
             runCatching {
                 proxyMutex.withLock {
                     runCatching { core.stopMediaProxy() }
