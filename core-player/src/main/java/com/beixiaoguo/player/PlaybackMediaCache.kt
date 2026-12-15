@@ -2,7 +2,9 @@
 
 package com.beixiaoguo.player
 
+import android.content.ComponentCallbacks2
 import android.content.Context
+import android.content.res.Configuration
 import android.net.Uri
 import android.os.SystemClock
 import androidx.media3.common.C
@@ -32,7 +34,8 @@ import java.util.concurrent.atomic.AtomicLong
  * ON_DEMAND keeps disk I/O disabled until a resource error opens a short recovery window.
  * ACTIVE reads/writes the cache for eligible direct HTTPS media; OFF always uses the upstream.
  */
-internal class PlaybackMediaCache(context: Context) {
+internal class PlaybackMediaCache(context: Context) : ComponentCallbacks2 {
+    private val appContext = context.applicationContext
     companion object {
         private const val MIB = 1024L * 1024L
         private const val DISK_FRAGMENT_BYTES = 4L * MIB
@@ -51,7 +54,7 @@ internal class PlaybackMediaCache(context: Context) {
         )
     }
 
-    private val directory = File(context.applicationContext.cacheDir, "beixiaoguo-clear-media")
+    private val directory = File(appContext.cacheDir, "beixiaoguo-clear-media")
     @Volatile private var config = PlaybackLabConfig()
     @Volatile private var diskWriteUntilElapsedMs = 0L
     @Volatile private var diskError = ""
@@ -65,6 +68,20 @@ internal class PlaybackMediaCache(context: Context) {
         directory.mkdirs()
         SimpleCache(directory, evictor)
     }
+
+    init {
+        appContext.registerComponentCallbacks(this)
+    }
+
+    override fun onTrimMemory(level: Int) {
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) ramCache.clear()
+    }
+
+    override fun onLowMemory() {
+        ramCache.clear()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) = Unit
 
     private val networkCounter = object : TransferListener {
         override fun onTransferInitializing(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) = Unit
@@ -230,6 +247,7 @@ internal class PlaybackMediaCache(context: Context) {
     fun clearRam() = ramCache.clear()
 
     fun release() {
+        runCatching { appContext.unregisterComponentCallbacks(this) }
         if (cacheDelegate.isInitialized()) runCatching { cacheDelegate.value.release() }
         ramCache.clear()
     }
