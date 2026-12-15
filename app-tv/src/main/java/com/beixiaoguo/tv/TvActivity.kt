@@ -101,6 +101,8 @@ import kotlin.math.roundToInt
 class TvActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        PlaybackDiagnostics.initialize(applicationContext)
+        CoreClientProvider.setDiagnosticSink(PlaybackDiagnostics::record)
         window.statusBarColor = android.graphics.Color.BLACK
         window.navigationBarColor = android.graphics.Color.BLACK
         setContent { MaterialTheme(colorScheme = darkColorScheme()) { TvRoot(lifecycleOwner = this@TvActivity) } }
