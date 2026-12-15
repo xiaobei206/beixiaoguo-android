@@ -405,12 +405,15 @@ class AndroidHttpHostCallbacks(private val diagnosticSink: ((String) -> Unit)? =
                     "; rangeRequest=" + mediaInfo.range.orEmpty().ifBlank { "none" } +
                     "; elapsedMs=" + elapsedMs + "; type=" + error.javaClass.name +
                     "; message=" + DiagnosticPayloadSummary.sanitizeText(error.message.orEmpty()).take(512) +
-                    "\\n" + DiagnosticPayloadSummary.boundText(DiagnosticPayloadSummary.sanitizeText(android.util.Log.getStackTraceString(error)), 3_000))
+                    "\n" + DiagnosticPayloadSummary.boundText(DiagnosticPayloadSummary.sanitizeText(android.util.Log.getStackTraceString(error)), 3_000))
             } else {
                 diagnosticSink?.invoke("HTTP_EXCEPTION url=" + DiagnosticPayloadSummary.safeUrl(rawUrl) +
                     "; elapsedMs=" + elapsedMs +
-                    "; type=" + error.javaClass.name + "; message=" + error.message +
-                    "\\n" + android.util.Log.getStackTraceString(error))
+                    "; type=" + error.javaClass.name +
+                    "; message=" + DiagnosticPayloadSummary.sanitizeText(error.message.orEmpty()).take(512) +
+                    "\n" + DiagnosticPayloadSummary.boundText(
+                        DiagnosticPayloadSummary.sanitizeText(android.util.Log.getStackTraceString(error)), 3_000
+                    ))
             }
             throw error
         } finally {
