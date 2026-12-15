@@ -539,7 +539,7 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
     }
 
     // Load before the end of the visible batch, but never race the initial refresh cursor.
-    LaunchedEffect(feedVisible, feedLoading, feedLoadingMore, pagerState.settledPage, feed.size, feedHasMore, homeFeedBufferCount) {
+    LaunchedEffect(feedVisible, feedLoading, pagerState.settledPage, feed.size, feedHasMore, homeFeedBufferCount) {
         val threshold = (feed.size - maxOf(3, homeFeedBufferCount + 2)).coerceAtLeast(0)
         if (feedVisible && !feedLoading && feed.isNotEmpty() && pagerState.settledPage >= threshold &&
             feedHasMore && !feedLoadingMore) {
