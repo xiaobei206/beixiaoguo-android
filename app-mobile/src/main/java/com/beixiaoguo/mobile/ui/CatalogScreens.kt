@@ -265,22 +265,39 @@ fun NewReleasesScreen(
     var hasMore by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
+    var releaseLoadJob by remember { mutableStateOf<Job?>(null) }
+    var releaseLoadGeneration by remember { mutableIntStateOf(0) }
 
     fun load(date: String, reset: Boolean) {
-        if (loading) return
-        scope.launch {
+        if (!reset && loading) return
+        if (reset) {
+            releaseLoadJob?.cancel()
+            releaseLoadGeneration += 1
+            entries = emptyList()
+            cursor = ""
+            hasMore = false
+        }
+        val requestGeneration = releaseLoadGeneration
+        releaseLoadJob = scope.launch {
             loading = true
             error = ""
-            runCatching { repository.newReleasePage(date, if (reset) "" else cursor) }
-                .onSuccess { page ->
-                    entries = if (reset) page.items else (entries + page.items).distinctBy { it.card.hardKey }
-                    if (dates.isEmpty() && page.dates.isNotEmpty()) dates = page.dates
-                    if (selectedDate.isBlank()) selectedDate = page.date
-                    cursor = page.cursor
-                    hasMore = page.hasMore && page.cursor.isNotBlank()
+            try {
+                val page = repository.newReleasePage(date, if (reset) "" else cursor)
+                if (requestGeneration != releaseLoadGeneration) return@launch
+                entries = if (reset) page.items else (entries + page.items).distinctBy { it.card.hardKey }
+                if (dates.isEmpty() && page.dates.isNotEmpty()) dates = page.dates
+                if (selectedDate.isBlank()) selectedDate = page.date
+                cursor = page.cursor
+                hasMore = page.hasMore && page.cursor.isNotBlank()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Throwable) {
+                if (requestGeneration == releaseLoadGeneration) {
+                    error = failure.message ?: "新剧日历加载失败"
                 }
-                .onFailure { error = it.message ?: "新剧日历加载失败" }
-            loading = false
+            } finally {
+                if (requestGeneration == releaseLoadGeneration) loading = false
+            }
         }
     }
 
@@ -409,13 +426,16 @@ fun SearchScreen(
                 results = if (reset) page.items else (results + page.items).distinctBy { it.hardKey }
                 searchCursor = page.cursor
                 searchHasMore = page.hasMore
-
-                // Some providers return matching works without poster metadata. Hydrate only
-                // those results and merge by stable work key so query and suggestions stay aligned.
+                // Results become visible as soon as the catalog response arrives. Poster hydration
+                // runs independently so slow detail requests cannot keep the whole search spinning.
+                searching = false
                 if (page.items.any { it.coverUrl.isBlank() }) {
-                    val hydrated = repository.hydrateMissingCovers(page.items)
-                    if (requestGeneration == searchGeneration && hydrated.isNotEmpty()) {
-                        results = results.map { hydrated[it.hardKey] ?: it }
+                    scope.launch {
+                        val hydrated = runCatching { repository.hydrateMissingCovers(page.items) }
+                            .getOrDefault(emptyMap())
+                        if (requestGeneration == searchGeneration && hydrated.isNotEmpty()) {
+                            results = results.map { hydrated[it.hardKey] ?: it }
+                        }
                     }
                 }
             } catch (cancelled: CancellationException) {
