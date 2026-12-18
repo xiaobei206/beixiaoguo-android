@@ -393,14 +393,20 @@ object TvHandoffClient {
                 if (reply.optString("transferId") != transferId) {
                     throw TvHandoffException("电视返回的交接编号不匹配", true)
                 }
+                val replyType = reply.optString("type")
+                if (replyType.isNotBlank() && replyType != "play_ack") {
+                    throw TvHandoffException("接力设备返回的响应类型不匹配", true)
+                }
                 val respondingDevice = reply.optString("deviceId")
                 if (respondingDevice.isNotBlank() && respondingDevice != device.deviceId) {
                     throw TvHandoffException("响应来自另一台设备，播放结果未知", true)
                 }
+                val accepted = reply.optBoolean("accepted", false) &&
+                    (!reply.has("state") || reply.optString("state") == "playing")
                 TvHandoffResponse(
-                    accepted = reply.optBoolean("accepted", false),
+                    accepted = accepted,
                     message = reply.optString("message").ifBlank {
-                        if (reply.optBoolean("accepted")) "电视已开始播放" else "电视无法播放该内容"
+                        if (accepted) "接力设备已开始播放" else "接力设备未确认开始播放"
                     },
                 )
             } catch (e: TvHandoffException) {

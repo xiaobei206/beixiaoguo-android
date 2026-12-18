@@ -109,6 +109,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.coroutineContext
 
 class MainActivity : ComponentActivity() {
@@ -431,7 +432,7 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
             val created = PhoneHandoffReceiver(context)
             receiver = created
             created.start(
-                onPlay = { request ->
+                onPlay = { request, completion ->
                     scope.launch {
                         try {
                             val payload = request.payload
@@ -443,15 +444,30 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
                             formalPlayerDetail = detail
                             playerPresented = true
                             engine.play(detail, episodeIndex, payload.positionMs.coerceAtLeast(0L))
-                            Toast.makeText(
-                                context,
-                                "已接收接力：" + detail.card.title + " · 第 " + (episodeIndex + 1) + " 集",
-                                Toast.LENGTH_LONG,
-                            ).show()
+                            val playback = withTimeoutOrNull(32_000L) {
+                                engine.state.first { snapshot -> snapshot.status == "playing" || snapshot.status == "failed" }
+                            }
+                            if (playback == null) {
+                                completion(false, "播放启动超时，未收到真实播放确认")
+                                handoffNotice = "接力播放启动超时"
+                                return@launch
+                            }
+                            if (playback.status != "playing" || !playback.isPlaying) {
+                                val message = playback.message.ifBlank { "电视无法开始播放该剧集" }
+                                completion(false, message)
+                                handoffNotice = "接力播放失败：" + message
+                                return@launch
+                            }
+                            val successMessage = "电视已开始播放：" + detail.card.title + " · 第 " + (episodeIndex + 1) + " 集"
+                            completion(true, successMessage)
+                            Toast.makeText(context, successMessage, Toast.LENGTH_LONG).show()
                         } catch (cancelled: CancellationException) {
+                            completion(false, "接力任务已取消")
                             throw cancelled
                         } catch (error: Throwable) {
-                            handoffNotice = "接力接收失败：" + (error.message ?: error.javaClass.simpleName)
+                            val message = error.message ?: error.javaClass.simpleName
+                            completion(false, message)
+                            handoffNotice = "接力接收失败：" + message
                         }
                     }
                 },

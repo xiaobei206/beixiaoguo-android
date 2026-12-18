@@ -7,7 +7,9 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import org.json.JSONArray
 import org.json.JSONObject
+import com.beixiaoguo.mobile.BuildConfig
 import java.io.ByteArrayOutputStream
 import java.net.InetSocketAddress
 import java.net.ServerSocket
@@ -24,6 +26,11 @@ import java.util.concurrent.atomic.AtomicBoolean
 data class PhoneHandoffRequest(
     val transferId: String,
     val payload: TvHandoffPayload,
+    val seriesTitle: String = "",
+    val senderName: String = "",
+    val senderDeviceId: String = "",
+    val senderDeviceType: String = "",
+    val senderPlatform: String = "",
 )
 
 private const val PHONE_HANDOFF_PROTOCOL = 1
@@ -31,6 +38,19 @@ private const val PHONE_HANDOFF_MAX_REQUEST_BYTES = 8 * 1024
 private const val PHONE_HANDOFF_MAX_POSITION_MS = 7L * 24L * 60L * 60L * 1000L
 
 /** Strictly parses the shared, line-oriented play command before it reaches the player. */
+/** Parses the side-effect-free protocol-v1 device identity probe. */
+internal fun parsePhoneHandoffDeviceInfoRequest(raw: String): String? {
+    if (raw.toByteArray(Charsets.UTF_8).size > PHONE_HANDOFF_MAX_REQUEST_BYTES) return null
+    val json = runCatching { JSONObject(raw) }.getOrNull() ?: return null
+    val transferId = json.optString("transferId").trim()
+    if (json.optInt("protocol", -1) != PHONE_HANDOFF_PROTOCOL ||
+        json.optString("type") != "device_info" ||
+        transferId.isEmpty() || transferId.length > 80 ||
+        transferId.any { Character.isISOControl(it) }
+    ) return null
+    return transferId
+}
+
 internal fun parsePhoneHandoffRequest(raw: String, expectedDeviceId: String): PhoneHandoffRequest? {
     if (expectedDeviceId.isBlank() || raw.toByteArray(Charsets.UTF_8).size > PHONE_HANDOFF_MAX_REQUEST_BYTES) {
         return null
@@ -55,6 +75,11 @@ internal fun parsePhoneHandoffRequest(raw: String, expectedDeviceId: String): Ph
     return PhoneHandoffRequest(
         transferId = transferId,
         payload = TvHandoffPayload(seriesId, episode, positionMs),
+        seriesTitle = json.optString("seriesTitle").replace('\r', ' ').replace('\n', ' ').take(120),
+        senderName = json.optString("senderName").replace('\r', ' ').replace('\n', ' ').take(60),
+        senderDeviceId = json.optString("senderDeviceId").take(80),
+        senderDeviceType = json.optString("senderDeviceType").take(24),
+        senderPlatform = json.optString("senderPlatform").take(24),
     )
 }
 
@@ -96,11 +121,11 @@ class PhoneHandoffReceiver(context: Context) {
     private val started = AtomicBoolean(false)
     @Volatile private var server: ServerSocket? = null
     @Volatile private var registration: NsdManager.RegistrationListener? = null
-    @Volatile private var onPlay: ((PhoneHandoffRequest) -> Unit)? = null
+    @Volatile private var onPlay: ((PhoneHandoffRequest, (Boolean, String) -> Unit) -> Unit)? = null
     @Volatile private var onFailure: ((String) -> Unit)? = null
 
     fun start(
-        onPlay: (PhoneHandoffRequest) -> Unit,
+        onPlay: (PhoneHandoffRequest, (Boolean, String) -> Unit) -> Unit,
         onFailure: (String) -> Unit = {},
     ) {
         if (!started.compareAndSet(false, true)) return
@@ -203,32 +228,89 @@ class PhoneHandoffReceiver(context: Context) {
             try {
                 client.soTimeout = 8_000
                 val line = readRequestLine(client) ?: run {
-                    writeReply(client, transferId, false, "接力请求为空")
+                    writeReply(client, transferId, false, "接力请求为空", state = "rejected")
+                    return
+                }
+                val deviceInfoTransfer = parsePhoneHandoffDeviceInfoRequest(line)
+                if (deviceInfoTransfer != null) {
+                    writeDeviceInfoReply(client, deviceInfoTransfer)
                     return
                 }
                 transferId = runCatching { JSONObject(line).optString("transferId").take(80) }.getOrDefault("")
                 val request = parsePhoneHandoffRequest(line, deviceId)
                 if (request == null) {
-                    writeReply(client, transferId, false, "接力请求无效或目标设备不匹配")
+                    writeReply(client, transferId, false, "接力请求无效或目标设备不匹配", state = "rejected")
                     return
                 }
                 val handler = onPlay
                 if (!started.get() || handler == null) {
-                    writeReply(client, request.transferId, false, "接力接收已关闭")
+                    writeReply(client, request.transferId, false, "接力接收已关闭", state = "rejected", request = request)
                     return
                 }
                 if (claimTransfer(request.transferId)) {
-                    writeReply(client, request.transferId, true, "接力请求已接收（重复请求未重复启动）")
+                    writeReply(client, request.transferId, false, "重复的接力请求已忽略", state = "duplicate", request = request)
                     return
                 }
-                writeReply(client, request.transferId, true, "已接受接力请求，正在加载剧集")
-                runCatching { handler(request) }
-                    .onFailure { Log.e(TAG, "unable to dispatch handoff to player", it) }
+
+                val latch = java.util.concurrent.CountDownLatch(1)
+                val completed = AtomicBoolean(false)
+                val outcome = java.util.concurrent.atomic.AtomicReference<Pair<Boolean, String>?>(null)
+                val completion: (Boolean, String) -> Unit = { accepted, message ->
+                    if (completed.compareAndSet(false, true)) {
+                        outcome.set(accepted to message)
+                        latch.countDown()
+                    }
+                }
+                runCatching { handler(request, completion) }.onFailure { error ->
+                    Log.e(TAG, "unable to dispatch handoff to player", error)
+                    if (completed.compareAndSet(false, true)) {
+                        outcome.set(false to (error.message ?: "无法启动接力播放器"))
+                        latch.countDown()
+                    }
+                }
+
+                val signalled = latch.await(35, TimeUnit.SECONDS)
+                val result = if (signalled) {
+                    outcome.get() ?: (false to "电视没有返回播放结果")
+                } else {
+                    if (completed.compareAndSet(false, true)) false to "播放启动超时，未收到真实播放确认"
+                    else outcome.get() ?: (false to "播放结果未知")
+                }
+                writeReply(
+                    client,
+                    request.transferId,
+                    result.first,
+                    result.second,
+                    state = if (result.first) "playing" else if (result.second.contains("超时")) "timeout" else "failed",
+                    request = request,
+                )
             } catch (e: Exception) {
                 Log.w(TAG, "handoff request rejected", e)
-                runCatching { writeReply(client, transferId, false, "接力请求处理失败") }
+                runCatching { writeReply(client, transferId, false, "接力请求处理失败：" + (e.message ?: e.javaClass.simpleName), state = "failed") }
             }
         }
+    }
+
+    private fun writeDeviceInfoReply(socket: Socket, transferId: String) {
+        val model = RelayDeviceNames.currentPhoneModel().take(60)
+        val deviceType = if (app.resources.configuration.smallestScreenWidthDp >= 600) "tablet" else "phone"
+        val json = JSONObject()
+            .put("protocol", PHONE_HANDOFF_PROTOCOL)
+            .put("type", "device_info_ack")
+            .put("transferId", transferId)
+            .put("accepted", started.get())
+            .put("deviceId", deviceId)
+            .put("shortCode", deviceId.takeLast(6))
+            .put("displayName", model)
+            .put("manufacturer", Build.MANUFACTURER.take(60))
+            .put("model", model)
+            .put("deviceType", deviceType)
+            .put("platform", "android")
+            .put("appName", "贝小果")
+            .put("appVersion", BuildConfig.VERSION_NAME)
+            .put("capabilities", JSONArray(listOf("device_info", "play", "play_ack")))
+        socket.getOutputStream().write((json.toString() + "\n").toByteArray(Charsets.UTF_8))
+        socket.getOutputStream().flush()
     }
 
     /** Returns true for a recently handled transfer ID and bounds the in-memory dedupe table. */
@@ -262,14 +344,30 @@ class PhoneHandoffReceiver(context: Context) {
         throw IllegalArgumentException("handoff request too large")
     }
 
-    private fun writeReply(socket: Socket, transferId: String, accepted: Boolean, message: String) {
+    private fun writeReply(
+        socket: Socket,
+        transferId: String,
+        accepted: Boolean,
+        message: String,
+        state: String = if (accepted) "playing" else "rejected",
+        request: PhoneHandoffRequest? = null,
+    ) {
+        val payload = request?.payload
         val json = JSONObject()
             .put("protocol", PHONE_HANDOFF_PROTOCOL)
             .put("type", "play_ack")
             .put("transferId", transferId)
             .put("deviceId", deviceId)
-            .put("accepted", accepted)
+            .put("accepted", accepted && state == "playing")
+            .put("state", state)
             .put("message", message)
+            .put("displayName", RelayDeviceNames.currentPhoneModel().take(60))
+            .put("deviceType", if (app.resources.configuration.smallestScreenWidthDp >= 600) "tablet" else "phone")
+            .put("platform", "android")
+            .put("seriesId", payload?.seriesId.orEmpty())
+            .put("seriesTitle", request?.seriesTitle.orEmpty())
+            .put("episode", payload?.episode ?: 0)
+            .put("positionMs", payload?.positionMs ?: 0L)
         socket.getOutputStream().write((json.toString() + "\n").toByteArray(Charsets.UTF_8))
         socket.getOutputStream().flush()
     }

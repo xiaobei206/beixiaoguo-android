@@ -1,3 +1,11 @@
+## 2026-12-18 — v0.1.24 protocol-v1 playback acknowledgement
+
+- Align phone receiver with protocol v1 `device_info/device_info_ack` and `play/play_ack` metadata; device-info checks do not trigger playback.
+- Do not report success when a request is merely accepted. The receiver waits for the local playback engine to enter `playing`, and returns failure/timeout for unresolved playback; duplicate transfer IDs return `accepted=false`, `state=duplicate`.
+- Sender validates `play_ack`, transfer ID and device ID, and treats non-`playing` state as failure even if an old peer incorrectly sets `accepted=true`.
+
+---
+
 # HANDOFF — Beixiaoguo Android
 
 这是下一次 GPT 对话的根目录接力入口。新对话先读本文件，再读 docs/HANDOFF.md；必须从当前 main HEAD 和匹配的 CI 重新确认状态，不要依赖旧对话中的代码包或推测。
