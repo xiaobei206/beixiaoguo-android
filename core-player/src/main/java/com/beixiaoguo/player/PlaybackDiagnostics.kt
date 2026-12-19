@@ -301,6 +301,20 @@ object PlaybackDiagnostics {
             mediaRangeSuccesses = 0
             selfCheckReportText = ""
             selfCheckSummaryText = ""
+            activeSegment = 0
+            activeFile = directory?.let { segmentFile(0) }
+            // Queue disk deletion before the clear marker and before any later records.
+            runCatching {
+                writer.execute {
+                    synchronized(lock) {
+                        directory?.listFiles()
+                            ?.filter { it.isFile && it.name.startsWith("session-") && it.name.endsWith(".log") }
+                            ?.forEach { runCatching { it.delete() } }
+                        activeSegment = 0
+                        activeFile = directory?.let { segmentFile(0) }
+                    }
+                }
+            }.onFailure { Log.e("BeixiaoguoDiag", "Cannot queue diagnostic clear", it) }
         }
         record("DIAGNOSTICS_CLEARED")
     }
