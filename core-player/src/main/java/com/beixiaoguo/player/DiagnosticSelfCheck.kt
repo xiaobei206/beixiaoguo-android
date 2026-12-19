@@ -150,18 +150,37 @@ object DiagnosticSelfCheck {
                 val cencArmed = protection?.optBoolean("cenc_proxy_decryption_armed", false) ?: false
                 val keyFailure = protection?.optJSONArray("cenc_key_failures")?.optJSONObject(0)?.optString("reason").orEmpty()
 
-                val proxyStatus = runCatching { client.mediaProxyStatus() }.getOrDefault("")
-                val proxyActiveAfter = isMediaProxyActive(proxyStatus)
-                stopProxyAfterCheck = !proxyWasActiveBefore && proxyActiveAfter
-                val loopbackUrl = when {
-                    isLoopbackUrl(selectedUrl) -> selectedUrl
-                    else -> findLoopbackUrl(proxyStatus)
-                }
-                val proxyRange = if (!proxyActiveAfter || loopbackUrl.isNullOrBlank()) {
-                    "SKIP(proxy inactive or no loopback URL exposed)"
-                } else {
-                    val capability = capabilityHeader(selected, protection)
-                    probeLoopbackRange(loopbackUrl, capability)
+                var proxyActiveAfter = proxyWasActiveBefore
+                var proxyRange = "SKIP(proxy already active; refusing to interrupt current playback)"
+                if (!proxyWasActiveBefore && selectedUrl.isNotBlank() && !isLoopbackUrl(selectedUrl)) {
+                    // Start a bounded loopback proxy specifically for this read-only health
+                    // probe, then validate a single 1 KiB Range request against that URL.
+                    // The finally block stops it even if the probe or later parsing fails.
+                    val startedRaw = client.startMediaProxy(selectedUrl)
+                    val started = JSONObject(startedRaw)
+                    proxyActiveAfter = started.optBoolean("active", false)
+                    stopProxyAfterCheck = proxyActiveAfter
+                    val loopbackUrl = started.optString("url").takeIf { it.isNotBlank() }
+                    val capability = started.optJSONObject("headers")
+                        ?.let { headers ->
+                            val keys = headers.keys()
+                            var value = ""
+                            while (keys.hasNext()) {
+                                val key = keys.next()
+                                if (key.equals("X-BXG-Capability", ignoreCase = true)) value = headers.optString(key)
+                            }
+                            value
+                        }.orEmpty()
+                    proxyRange = if (!proxyActiveAfter || loopbackUrl == null) {
+                        "FAIL(proxy start returned no loopback URL)"
+                    } else {
+                        probeLoopbackRange(loopbackUrl, capability)
+                    }
+                } else if (!proxyWasActiveBefore && isLoopbackUrl(selectedUrl)) {
+                    proxyActiveAfter = true
+                    proxyRange = probeLoopbackRange(selectedUrl, capabilityHeader(selected, protection))
+                } else if (!proxyWasActiveBefore) {
+                    proxyRange = "SKIP(no selected stream URL to proxy)"
                 }
 
                 val state = when {
