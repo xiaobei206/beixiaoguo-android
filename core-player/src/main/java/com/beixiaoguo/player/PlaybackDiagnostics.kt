@@ -20,6 +20,7 @@ import java.io.OutputStream
 import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
+import java.util.LinkedHashMap
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -34,20 +35,97 @@ import com.beixiaoguo.coreadapter.DiagnosticPayloadSummary
  * files directly to avoid building a potentially very large String in memory.
  */
 object PlaybackDiagnostics {
-    private const val SEGMENT_LIMIT_BYTES = 2L * 1024L * 1024L
-    private const val MAX_SEGMENTS = 12
-    // Leave room for timestamp, sequence, thread and separator fields in each event record.
-    private const val MAX_EVENT_CHARS = 15 * 1024
+    private const val SEGMENT_LIMIT_BYTES = 512L * 1024L
+    private const val MAX_SEGMENTS = 4
+    private const val MAX_EVENT_CHARS = 8 * 1024
     private const val MEMORY_ROWS = 200
-    private const val MEMORY_ROW_MAX_CHARS = 4_096
+    private const val MEMORY_ROW_MAX_CHARS = 2_048
     private const val MEMORY_TOTAL_MAX_CHARS = 262_144
     private val lock = Any()
     private val sequence = AtomicLong(0L)
     private val writer = Executors.newSingleThreadExecutor { task ->
         Thread(task, "bxg-diagnostics-writer").apply { isDaemon = true }
     }
+    enum class DiagnosticExportMode(val id: String, val label: String, val maxBytes: Int) {
+        COMPACT("compact", "精简", 48 * 1024),
+        DETAILED("detailed", "详尽", 512 * 1024),
+    }
+
+    data class HealthOverview(
+        val imageStarted: Int,
+        val imageSucceeded: Int,
+        val imageFailed: Int,
+        val imageCancelled: Int,
+        val imageMemoryHits: Int,
+        val imageDiskHits: Int,
+        val imageNetworkHits: Int,
+        val imageCleartextFailed: Int,
+        val imageHttp403Failed: Int,
+        val imageDecodeFailed: Int,
+        val catalogEmptyCovers: Int,
+        val catalogHttpCovers: Int,
+        val catalogHttpsCovers: Int,
+        val catalogHeicCovers: Int,
+        val feedPlayAttempts: Int,
+        val feedFirstFrames: Int,
+        val playbackErrors: Int,
+        val httpErrors: Int,
+        val mediaRangeSuccesses: Int,
+        val errorCount: Int,
+        val milestoneCount: Int,
+        val selfCheckSummary: String,
+        val findings: List<String>,
+    )
+
+    private data class ImageFailureBucket(
+        val host: String,
+        val scheme: String,
+        val ext: String,
+        val errorClass: String,
+        var count: Int,
+        val sampleMessage: String,
+    )
+
+    private data class MediaRangeBucket(
+        val host: String,
+        val pathSha: String,
+        var okCount: Int = 0,
+        var totalBytes: Long = 0L,
+        var totalElapsedMs: Long = 0L,
+        var maxElapsedMs: Long = 0L,
+        var lastStatus: Int = 0,
+        var lastRange: String = "",
+        var lastCache: String = "",
+    )
+
     private val recentRows = ArrayDeque<String>()
+    private val errorRows = ArrayDeque<String>()
+    private val milestoneRows = ArrayDeque<String>()
+    private val imageFailures = LinkedHashMap<String, ImageFailureBucket>()
+    private val mediaRanges = LinkedHashMap<String, MediaRangeBucket>()
     private var recentRowsCharCount = 0
+    private var imageStarted = 0
+    private var imageSucceeded = 0
+    private var imageCancelled = 0
+    private var imageMemoryHits = 0
+    private var imageDiskHits = 0
+    private var imageNetworkHits = 0
+    private var imageFailed = 0
+    private var imageCleartextFailed = 0
+    private var imageHttp403Failed = 0
+    private var imageDecodeFailed = 0
+    private var catalogEmptyCovers = 0
+    private var catalogHttpCovers = 0
+    private var catalogHttpsCovers = 0
+    private var catalogHeicCovers = 0
+    private var catalogLastSample = ""
+    private var feedPlayAttempts = 0
+    private var feedFirstFrames = 0
+    private var playbackErrors = 0
+    private var httpErrors = 0
+    private var mediaRangeSuccesses = 0
+    private var selfCheckReportText = ""
+    private var selfCheckSummaryText = ""
     @Volatile private var appContext: Context? = null
     @Volatile private var sessionPrefix = "session-uninitialized"
     @Volatile private var activeSegment = 0
@@ -57,7 +135,8 @@ object PlaybackDiagnostics {
     data class ExportResult(
         val displayLocation: String,
         val uri: String?,
-        val publicDownloads: Boolean
+        val publicDownloads: Boolean,
+        val bytesWritten: Long = 0L
     )
 
     fun initialize(context: Context) {
@@ -85,21 +164,11 @@ object PlaybackDiagnostics {
     /** Kept for existing policy tests and TV diagnostics; persistent export remains the full source. */
     internal fun diagnosticText(message: String): String = message
 
-    /** Compact on-screen diagnostics compatibility for the TV debug dialog. */
-    fun report(): String = synchronized(lock) {
-        buildString {
-            appendLine("Beixiaoguo Android playback diagnostics")
-            appendLine("Device: " + Build.MANUFACTURER + " " + Build.MODEL)
-            appendLine("Android API: " + Build.VERSION.SDK_INT)
-            appendLine("Core: beixiaoguo-core-rust SHA=" + (appContext?.let { coreSourceSha(it) } ?: "unknown") + " / ABI 1")
-            appendLine("Decoders: " + DecoderCapabilities.summary())
-            appendLine("PersistentDirectory=" + currentDirectoryPath())
-            appendLine("Recent in-memory events (latest " + MEMORY_ROWS + " max)")
-            recentRows.forEach { appendLine(it) }
-        }
-    }
+    /** Size-bounded, actionable on-screen report used by both mobile and TV. */
+    fun report(): String = buildReport(appContext, DiagnosticExportMode.COMPACT)
 
     fun record(message: String) {
+        if (foldSuccessfulMediaRange(message)) return
         val safeMessage = DiagnosticPayloadSummary.boundText(
             DiagnosticPayloadSummary.sanitizeText(sanitizeDiagnosticMessage(message)),
             MAX_EVENT_CHARS
@@ -119,6 +188,9 @@ object PlaybackDiagnostics {
         synchronized(lock) {
             recentRows.addLast(preview)
             recentRowsCharCount += preview.length
+            ingestStructuredCountersLocked(safeMessage, preview)
+            recentRows.addLast(preview)
+            recentRowsCharCount += preview.length
             while (recentRows.isNotEmpty() &&
                 (recentRows.size > MEMORY_ROWS || recentRowsCharCount > MEMORY_TOTAL_MAX_CHARS)) {
                 recentRowsCharCount -= recentRows.removeFirst().length
@@ -126,6 +198,357 @@ object PlaybackDiagnostics {
             runCatching { writer.execute { appendRecord(row) } }
                 .onFailure { Log.e("BeixiaoguoDiag", "Cannot queue diagnostic event", it) }
         }
+    }
+
+    fun onImageStart(rawUrl: String) {
+        synchronized(lock) { imageStarted++ }
+    }
+
+    fun onImageSuccess(rawUrl: String, source: String) {
+        synchronized(lock) {
+            imageSucceeded++
+            when (source) {
+                "memory" -> imageMemoryHits++
+                "disk" -> imageDiskHits++
+                "network" -> imageNetworkHits++
+            }
+        }
+    }
+
+    fun onImageCancel() {
+        synchronized(lock) { imageCancelled++ }
+    }
+
+    fun onImageError(rawUrl: String, error: Throwable) {
+        val scheme = rawUrl.substringBefore("://", if (rawUrl.isBlank()) "empty" else "other").lowercase(Locale.ROOT)
+        val host = runCatching { java.net.URL(rawUrl).host.lowercase(Locale.ROOT) }.getOrDefault("")
+        val path = rawUrl.substringBefore('?')
+        val ext = path.substringAfterLast('.', "").lowercase(Locale.ROOT).take(8)
+        val chain = generateSequence(error) { it.cause }.take(6).toList()
+        val combined = chain.joinToString(" | ") { it.javaClass.simpleName + ": " + (it.message ?: "") }
+        val lower = combined.lowercase(Locale.ROOT)
+        val kind = when {
+            lower.contains("cleartext") || scheme == "http" -> "cleartext_http_blocked"
+            lower.contains("403") -> "http_403"
+            lower.contains("404") -> "http_404"
+            lower.contains("http 5") -> "http_5xx"
+            lower.contains("ssl") || lower.contains("cert") || lower.contains("handshake") -> "tls_error"
+            lower.contains("unknownhost") || lower.contains("gaierror") -> "dns_error"
+            lower.contains("timeout") -> "timeout"
+            lower.contains("decode") || lower.contains("imagedecoder") || lower.contains("bitmap") || ext == "heic" || ext == "heif" -> "decode_or_heic"
+            else -> error.javaClass.simpleName.take(80)
+        }
+        val safeMessage = DiagnosticPayloadSummary.boundText(
+            DiagnosticPayloadSummary.sanitizeText(sanitizeDiagnosticMessage(combined)), 220
+        )
+        var emit = false
+        synchronized(lock) {
+            imageFailed++
+            if (kind == "cleartext_http_blocked") imageCleartextFailed++
+            if (kind == "http_403") imageHttp403Failed++
+            if (kind == "decode_or_heic") imageDecodeFailed++
+            val key = scheme + "|" + host + "|" + ext + "|" + kind
+            val existing = imageFailures[key]
+            if (existing != null) {
+                existing.count++
+                emit = existing.count == 5 || existing.count == 20 || existing.count == 50
+            } else {
+                while (imageFailures.size >= 20) imageFailures.remove(imageFailures.keys.first())
+                imageFailures[key] = ImageFailureBucket(host, scheme, ext, kind, 1, safeMessage)
+                emit = true
+            }
+        }
+        if (emit) record("IMAGE_LOAD_ERROR class=" + kind + "; scheme=" + scheme + "; host=" + host + "; ext=" + ext + "; msg=" + safeMessage)
+    }
+
+    fun setSelfCheckReport(report: String, summary: String) {
+        val safe = DiagnosticPayloadSummary.boundText(
+            DiagnosticPayloadSummary.sanitizeText(sanitizeDiagnosticMessage(report)), 12 * 1024
+        )
+        synchronized(lock) {
+            selfCheckReportText = safe
+            selfCheckSummaryText = summary.take(240)
+        }
+        record("SELF_CHECK_COMPLETED summary=" + summary.take(240))
+    }
+
+    fun clear() {
+        synchronized(lock) {
+            recentRows.clear()
+            errorRows.clear()
+            milestoneRows.clear()
+            imageFailures.clear()
+            mediaRanges.clear()
+            recentRowsCharCount = 0
+            imageStarted = 0
+            imageSucceeded = 0
+            imageCancelled = 0
+            imageMemoryHits = 0
+            imageDiskHits = 0
+            imageNetworkHits = 0
+            imageFailed = 0
+            imageCleartextFailed = 0
+            imageHttp403Failed = 0
+            imageDecodeFailed = 0
+            catalogEmptyCovers = 0
+            catalogHttpCovers = 0
+            catalogHttpsCovers = 0
+            catalogHeicCovers = 0
+            catalogLastSample = ""
+            feedPlayAttempts = 0
+            feedFirstFrames = 0
+            playbackErrors = 0
+            httpErrors = 0
+            mediaRangeSuccesses = 0
+            selfCheckReportText = ""
+            selfCheckSummaryText = ""
+        }
+        record("DIAGNOSTICS_CLEARED")
+    }
+
+    fun healthOverview(): HealthOverview = synchronized(lock) {
+        HealthOverview(
+            imageStarted, imageSucceeded, imageFailed, imageCancelled,
+            imageMemoryHits, imageDiskHits, imageNetworkHits, imageCleartextFailed,
+            imageHttp403Failed, imageDecodeFailed, catalogEmptyCovers, catalogHttpCovers,
+            catalogHttpsCovers, catalogHeicCovers, feedPlayAttempts, feedFirstFrames,
+            playbackErrors, httpErrors, mediaRangeSuccesses, errorRows.size,
+            milestoneRows.size, selfCheckSummaryText, computeAutoFindingsLocked()
+        )
+    }
+
+    private fun computeAutoFindingsLocked(): List<String> = buildList {
+        if (imageCleartextFailed > 0 || catalogHttpCovers > 0) {
+            add("P0 IMAGE_CLEARTEXT_HTTP: http:// 封面=" + catalogHttpCovers + "，明文加载失败=" + imageCleartextFailed)
+        }
+        if (catalogEmptyCovers > 0 && catalogHttpsCovers == 0 && catalogHttpCovers == 0) {
+            add("P0 CATALOG_EMPTY_COVERS: 目录封面 URL 为空=" + catalogEmptyCovers + "；检查 Core JSON 字段映射")
+        }
+        if (imageHttp403Failed > 0) add("P0 IMAGE_HTTP_403: 封面 CDN 403 次数=" + imageHttp403Failed)
+        if (imageDecodeFailed > 0) add("P0 IMAGE_DECODE_OR_HEIC: 封面解码失败=" + imageDecodeFailed + "；检查 HEIC 支持与真实响应体")
+        if (imageFailed > 0 && imageSucceeded == 0 && imageStarted > 0) {
+            val top = imageFailures.values.maxByOrNull { it.count }
+            add("P0 IMAGE_ALL_FAILED: 图片成功=0，失败=" + imageFailed + "；主要类别=" + (top?.errorClass ?: "unknown"))
+        }
+        if (feedPlayAttempts > 0 && feedFirstFrames == 0) {
+            add("P0 FEED_NO_FIRST_FRAME: 起播=" + feedPlayAttempts + "，首帧=0，播放错误=" + playbackErrors)
+        }
+        if (errorRows.any { it.contains("CENC fail-closed", ignoreCase = true) }) {
+            add("P0 CENC_PROXY_UNARMED: 检测到 CENC fail-closed；检查代理密钥与 AAR provenance")
+        }
+        if (httpErrors > 0) add("P1 HTTP_ERRORS: 当前会话网络/HTTP 错误=" + httpErrors)
+        if (isEmpty()) add("OK: 暂未由自动规则发现 P0；建议运行一键全面体检")
+    }
+
+    private fun extractField(line: String, name: String): String {
+        val marker = name + "="
+        val idx = line.indexOf(marker)
+        if (idx < 0) return ""
+        val start = idx + marker.length
+        val end = line.indexOfAny(charArrayOf(';', '\n', '\r'), start).let { if (it < 0) line.length else it }
+        return line.substring(start, end).trim()
+    }
+
+    /** Fold only quick, successful 206 responses. All failures, non-206 and slow responses remain raw. */
+    private fun foldSuccessfulMediaRange(message: String): Boolean {
+        if (!message.startsWith("MEDIA_HTTP_RESPONSE ")) return false
+        val status = extractField(message, "status").toIntOrNull() ?: 0
+        val elapsed = extractField(message, "elapsedMs").toLongOrNull() ?: 0L
+        if (status != 206 || elapsed >= 2_000L) return false
+        val host = extractField(message, "host").ifBlank { "unknown" }.take(160)
+        val pathSha = extractField(message, "pathSha256").ifBlank { "unknown" }.take(80)
+        val bytes = extractField(message, "bytes").toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+        synchronized(lock) {
+            val key = host + "|" + pathSha
+            val bucket = mediaRanges[key] ?: run {
+                while (mediaRanges.size >= 24) mediaRanges.remove(mediaRanges.keys.first())
+                MediaRangeBucket(host, pathSha).also { mediaRanges[key] = it }
+            }
+            bucket.okCount++
+            bucket.totalBytes += bytes
+            bucket.totalElapsedMs += elapsed.coerceAtLeast(0L)
+            bucket.maxElapsedMs = maxOf(bucket.maxElapsedMs, elapsed)
+            bucket.lastStatus = status
+            bucket.lastRange = extractField(message, "rangeRequest").take(160)
+            bucket.lastCache = extractField(message, "cache").take(80)
+            mediaRangeSuccesses++
+        }
+        return true
+    }
+
+    private fun ingestStructuredCountersLocked(message: String, row: String) {
+        if (message.startsWith("CATALOG_COVER_STATS ")) {
+            catalogEmptyCovers += extractField(message, "emptyCovers").toIntOrNull() ?: 0
+            catalogHttpCovers += extractField(message, "httpCovers").toIntOrNull() ?: 0
+            catalogHttpsCovers += extractField(message, "httpsCovers").toIntOrNull() ?: 0
+            catalogHeicCovers += extractField(message, "heicCovers").toIntOrNull() ?: 0
+            catalogLastSample = message.take(240)
+        }
+        if (message.startsWith("Stage=play_start") || message.startsWith("FEED_PLAY_DISPATCH")) feedPlayAttempts++
+        if (message.startsWith("First frame ms=")) feedFirstFrames++
+        val playbackError = message.startsWith("Terminal failure") ||
+            message.startsWith("Playback error") || message.startsWith("Codec event error")
+        if (playbackError) playbackErrors++
+        val status = extractField(message, "status").toIntOrNull()
+        val httpError = message.startsWith("HTTP_EXCEPTION") || message.startsWith("MEDIA_HTTP_EXCEPTION") ||
+            (message.startsWith("HTTP_RESPONSE") && status != null && status >= 400) ||
+            (message.startsWith("MEDIA_HTTP_RESPONSE") && status != null && status >= 400)
+        if (httpError) httpErrors++
+        val error = playbackError || httpError || message.startsWith("IMAGE_LOAD_ERROR") ||
+            message.contains("FAILED", ignoreCase = true) || message.contains("exception=", ignoreCase = true)
+        if (error) {
+            errorRows.addLast(row.take(1_200))
+            while (errorRows.size > 80) errorRows.removeFirst()
+        }
+        val milestone = error || message.startsWith("Stage=") || message.startsWith("First frame") ||
+            message.startsWith("Player state=") || message.startsWith("Video size=") ||
+            message.startsWith("Decoder initialized") || message.startsWith("CATALOG_") ||
+            message.startsWith("FEED_") || message.startsWith("PREWARM_") ||
+            message.startsWith("ANONYMOUS_") || message.startsWith("SELF_CHECK_") ||
+            message.startsWith("=== SESSION_START ===") || message.startsWith("CORE_BUILD_PROVENANCE")
+        if (milestone) {
+            milestoneRows.addLast(row.take(700))
+            while (milestoneRows.size > 240) milestoneRows.removeFirst()
+        }
+    }
+
+    fun buildReport(
+        context: Context?,
+        mode: DiagnosticExportMode = DiagnosticExportMode.COMPACT,
+        playbackSnapshot: String = "",
+        uiSnapshot: String = "",
+    ): String {
+        val app = context?.applicationContext ?: appContext
+        val coreSha = app?.let { coreSourceSha(it) } ?: "unknown"
+        val raw = synchronized(lock) {
+            buildString {
+                appendLine("=== BEIXIAOGUO DIAGNOSTIC REPORT v1 ===")
+                appendLine("app=beixiaoguo-android; mode=" + mode.id + "; maxBytes=" + mode.maxBytes)
+                appendLine("GeneratedAt=" + SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSZ", Locale.ROOT).format(Date()))
+                if (app != null) {
+                    appendLine("Package=" + app.packageName)
+                    val info = runCatching { app.packageManager.getPackageInfo(app.packageName, 0) }.getOrNull()
+                    if (info != null) appendLine("AppVersion=" + info.versionName + " (" +
+                        (if (Build.VERSION.SDK_INT >= 28) info.longVersionCode else info.versionCode.toLong()) + ")")
+                    val display = runCatching { app.resources.displayMetrics }.getOrNull()
+                    if (display != null) appendLine("Display=" + display.widthPixels + "x" + display.heightPixels + "; dpi=" + display.densityDpi)
+                    val manager = runCatching { app.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager }.getOrNull()
+                    if (manager != null) {
+                        val memory = ActivityManager.MemoryInfo()
+                        manager.getMemoryInfo(memory)
+                        appendLine("SystemMemory availMB=" + memory.availMem / (1024 * 1024) + "; lowMemory=" + memory.lowMemory)
+                    }
+                }
+                appendLine("Device=" + Build.MANUFACTURER + " " + Build.MODEL + "; Android=" + Build.VERSION.RELEASE + "; API=" + Build.VERSION.SDK_INT)
+                appendLine("SupportedAbis=" + Build.SUPPORTED_ABIS.joinToString(",") + "; HeapMaxMB=" + Runtime.getRuntime().maxMemory() / (1024 * 1024))
+                appendLine("CoreSourceSHA=" + coreSha + "; ABI=1; Session=" + sessionPrefix)
+                appendLine("Decoders=" + runCatching { DecoderCapabilities.summary() }.getOrDefault("unavailable"))
+                appendLine()
+                appendLine("[AUTO_FINDINGS]")
+                computeAutoFindingsLocked().forEach { appendLine("- " + it) }
+                appendLine()
+                appendLine("[HEALTH_COUNTERS]")
+                appendLine("images started=" + imageStarted + " ok=" + imageSucceeded + " fail=" + imageFailed +
+                    " cancel=" + imageCancelled + " memory=" + imageMemoryHits + " disk=" + imageDiskHits +
+                    " network=" + imageNetworkHits + " cleartext=" + imageCleartextFailed +
+                    " http403=" + imageHttp403Failed + " decode=" + imageDecodeFailed)
+                appendLine("catalog covers empty=" + catalogEmptyCovers + " http=" + catalogHttpCovers +
+                    " https=" + catalogHttpsCovers + " heic=" + catalogHeicCovers)
+                if (catalogLastSample.isNotBlank()) appendLine("lastCoverSample=" + catalogLastSample)
+                appendLine("playback attempts=" + feedPlayAttempts + " firstFrames=" + feedFirstFrames +
+                    " errors=" + playbackErrors + " httpErrors=" + httpErrors + " folded206=" + mediaRangeSuccesses)
+                appendLine("ring sizes errors=" + errorRows.size + " milestones=" + milestoneRows.size)
+                appendLine()
+                appendLine("[IMAGE_FAILURE_BUCKETS]")
+                if (imageFailures.isEmpty()) appendLine("(none)")
+                imageFailures.values.sortedByDescending { it.count }.take(if (mode == DiagnosticExportMode.COMPACT) 8 else 20).forEach { b ->
+                    appendLine("- count=" + b.count + " class=" + b.errorClass + " scheme=" + b.scheme +
+                        " host=" + b.host + " ext=" + b.ext + " sample=" + b.sampleMessage)
+                }
+                appendLine()
+                if (selfCheckReportText.isNotBlank()) {
+                    appendLine("[ACTIVE_SELF_CHECK]")
+                    appendLine(selfCheckReportText)
+                    appendLine()
+                }
+                if (uiSnapshot.isNotBlank()) {
+                    appendLine("[UI_AND_FEED_STATE]")
+                    appendLine(DiagnosticPayloadSummary.boundText(DiagnosticPayloadSummary.sanitizeText(sanitizeDiagnosticMessage(uiSnapshot)), 2_048))
+                    appendLine()
+                }
+                if (playbackSnapshot.isNotBlank()) {
+                    appendLine("[PLAYER_SNAPSHOT]")
+                    appendLine(sanitizePlaybackSnapshot(playbackSnapshot))
+                    appendLine()
+                }
+                appendLine("[MEDIA_RANGE_SUMMARY]")
+                if (mediaRanges.isEmpty()) appendLine("(none)")
+                mediaRanges.values.take(if (mode == DiagnosticExportMode.COMPACT) 8 else 24).forEach { b ->
+                    appendLine("- host=" + b.host + " pathSha=" + b.pathSha + " ok=" + b.okCount +
+                        " bytes=" + b.totalBytes + " avgMs=" + (if (b.okCount > 0) b.totalElapsedMs / b.okCount else 0) +
+                        " maxMs=" + b.maxElapsedMs + " lastStatus=" + b.lastStatus +
+                        " lastRange=" + b.lastRange + " cache=" + b.lastCache)
+                }
+                appendLine()
+                appendLine("[RECENT_ERRORS]")
+                val errors = errorRows.toList()
+                (if (mode == DiagnosticExportMode.COMPACT) errors.takeLast(25) else errors).forEach { appendLine(it) }
+                if (errors.isEmpty()) appendLine("(none)")
+                appendLine()
+                appendLine("[RECENT_MILESTONES]")
+                val milestones = milestoneRows.toList()
+                (if (mode == DiagnosticExportMode.COMPACT) milestones.takeLast(60) else milestones).forEach { appendLine(it) }
+                if (milestones.isEmpty()) appendLine("(none)")
+                if (mode == DiagnosticExportMode.DETAILED) {
+                    appendLine()
+                    appendLine("[RECENT_EVENT_STREAM]")
+                    recentRows.forEach { appendLine(it) }
+                }
+            }
+        }
+        return enforceUtf8ByteLimit(raw, mode.maxBytes)
+    }
+
+    internal fun enforceUtf8ByteLimit(text: String, maxBytes: Int): String {
+        if (maxBytes <= 0) return ""
+        if (text.toByteArray(Charsets.UTF_8).size <= maxBytes) return text
+        val notice = "\n...[report capped at " + maxBytes + " UTF-8 bytes]...\n"
+        val budget = (maxBytes - notice.toByteArray(Charsets.UTF_8).size).coerceAtLeast(0)
+        val headBudget = budget * 2 / 3
+        val tailBudget = budget - headBudget
+        return utf8Prefix(text, headBudget) + notice + utf8Suffix(text, tailBudget)
+    }
+
+    private fun utf8Prefix(text: String, maxBytes: Int): String {
+        val out = StringBuilder()
+        var used = 0
+        var i = 0
+        while (i < text.length) {
+            val cp = text.codePointAt(i)
+            val chars = Character.charCount(cp)
+            val bytes = when { cp <= 0x7f -> 1; cp <= 0x7ff -> 2; cp <= 0xffff -> 3; else -> 4 }
+            if (used + bytes > maxBytes) break
+            out.appendCodePoint(cp)
+            used += bytes
+            i += chars
+        }
+        return out.toString()
+    }
+
+    private fun utf8Suffix(text: String, maxBytes: Int): String {
+        val out = StringBuilder()
+        var used = 0
+        var i = text.length
+        while (i > 0) {
+            val cp = text.codePointBefore(i)
+            val chars = Character.charCount(cp)
+            val bytes = when { cp <= 0x7f -> 1; cp <= 0x7ff -> 2; cp <= 0xffff -> 3; else -> 4 }
+            if (used + bytes > maxBytes) break
+            out.insert(0, String(Character.toChars(cp)))
+            used += bytes
+            i -= chars
+        }
+        return out.toString()
     }
 
     fun recordThrowable(stage: String, error: Throwable) {
@@ -257,72 +680,48 @@ object PlaybackDiagnostics {
         }
     }
 
-    suspend fun exportToDownloads(context: Context, playbackSnapshot: String = ""): ExportResult =
-        withContext(Dispatchers.IO) {
-            val app = context.applicationContext
-            flush()
-            val files = directory?.listFiles()
-                ?.filter { it.isFile && it.name.startsWith("session-") && it.name.endsWith(".log") }
-                ?.sortedBy { it.name }
-                ?: emptyList()
-            val name = "Beixiaoguo-Debug-" +
-                SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(Date()) + ".txt"
-            fun writeExport(output: OutputStream) {
-                output.write(buildHeader(app, playbackSnapshot, files).toByteArray(Charsets.UTF_8))
-                files.forEach { file ->
-                    output.write(("\n===== LOG_SEGMENT_BEGIN " + file.name +
-                        " bytes=" + file.length() + " =====\n").toByteArray(Charsets.UTF_8))
-                    FileInputStream(file).use { input ->
-                        val buffer = ByteArray(64 * 1024)
-                        while (true) {
-                            val count = input.read(buffer)
-                            if (count < 0) break
-                            output.write(buffer, 0, count)
-                        }
-                    }
-                    output.write(("\n===== LOG_SEGMENT_END " + file.name + " =====\n").toByteArray(Charsets.UTF_8))
-                }
-                if (files.isEmpty()) {
-                    output.write("No persistent session log files were found.\n".toByteArray(Charsets.UTF_8))
-                }
-                output.flush()
-            }
+    suspend fun exportToDownloads(
+        context: Context,
+        playbackSnapshot: String = "",
+        mode: DiagnosticExportMode = DiagnosticExportMode.COMPACT,
+        uiSnapshot: String = "",
+    ): ExportResult = withContext(Dispatchers.IO) {
+        val app = context.applicationContext
+        flush()
+        val report = buildReport(app, mode, playbackSnapshot, uiSnapshot)
+        val payload = report.toByteArray(Charsets.UTF_8)
+        val name = "Beixiaoguo-Debug-" + mode.id + "-" +
+            SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(Date()) + ".txt"
+        fun writeExport(output: OutputStream) { output.write(payload); output.flush() }
 
-            var mediaUri: android.net.Uri? = null
-            if (Build.VERSION.SDK_INT >= 29) {
-                try {
-                    val values = ContentValues().apply {
-                        put(MediaStore.MediaColumns.DISPLAY_NAME, name)
-                        put(MediaStore.MediaColumns.MIME_TYPE, "text/plain")
-                        put(MediaStore.MediaColumns.RELATIVE_PATH,
-                            Environment.DIRECTORY_DOWNLOADS + "/Beixiaoguo")
-                        put(MediaStore.MediaColumns.IS_PENDING, 1)
-                    }
-                    mediaUri = app.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                        ?: throw IllegalStateException("MediaStore Downloads insert returned null")
-                    app.contentResolver.openOutputStream(mediaUri!!, "w")?.use { writeExport(it) }
-                        ?: throw IllegalStateException("MediaStore Downloads output stream is null")
-                    val publish = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
-                    app.contentResolver.update(mediaUri!!, publish, null, null)
-                    return@withContext ExportResult(
-                        "Downloads/Beixiaoguo/" + name,
-                        mediaUri.toString(),
-                        true
-                    )
-                } catch (error: Throwable) {
-                    mediaUri?.let { runCatching { app.contentResolver.delete(it, null, null) } }
-                    recordThrowable("diagnostic_export_public_downloads_failed", error)
+        var mediaUri: android.net.Uri? = null
+        if (Build.VERSION.SDK_INT >= 29) {
+            try {
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                    put(MediaStore.MediaColumns.MIME_TYPE, "text/plain")
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/Beixiaoguo")
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
                 }
+                mediaUri = app.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                    ?: throw IllegalStateException("MediaStore Downloads insert returned null")
+                app.contentResolver.openOutputStream(mediaUri!!, "w")?.use { writeExport(it) }
+                    ?: throw IllegalStateException("MediaStore Downloads output stream is null")
+                val publish = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
+                app.contentResolver.update(mediaUri!!, publish, null, null)
+                return@withContext ExportResult("Downloads/Beixiaoguo/" + name, mediaUri.toString(), true, payload.size.toLong())
+            } catch (error: Throwable) {
+                mediaUri?.let { runCatching { app.contentResolver.delete(it, null, null) } }
+                recordThrowable("diagnostic_export_public_downloads_failed", error)
             }
-
-            val external = app.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
-                ?.let { File(it, "Beixiaoguo") }
-            val fallback = external?.takeIf { (it.exists() || it.mkdirs()) && it.isDirectory }
-                ?: File(app.filesDir, "diagnostics/exports").apply { mkdirs() }
-            val target = File(fallback, name)
-            FileOutputStream(target).use { writeExport(it) }
-            ExportResult(target.absolutePath, null, false)
         }
+        val external = app.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)?.let { File(it, "Beixiaoguo") }
+        val fallback = external?.takeIf { (it.exists() || it.mkdirs()) && it.isDirectory }
+            ?: File(app.filesDir, "diagnostics/exports").apply { mkdirs() }
+        val target = File(fallback, name)
+        FileOutputStream(target).use { writeExport(it) }
+        ExportResult(target.absolutePath, null, false, payload.size.toLong())
+    }
 
     private fun coreSourceSha(context: Context): String = runCatching {
         context.assets.open("CORE_BUILD_PROVENANCE.txt").bufferedReader().useLines { lines ->
