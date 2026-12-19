@@ -697,6 +697,7 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
     }
 
     fun refreshFreshBatch() {
+        PlaybackDiagnostics.record("FEED_REFRESH channel=" + feedChannel + "; cards=" + feed.size)
         recordFeedSeen(feed)
         feedRefreshEpoch += 1
     }
