@@ -285,6 +285,9 @@ class CorePlaybackEngine(
     private val mutableState = MutableStateFlow(PlaybackSnapshot())
     val state: StateFlow<PlaybackSnapshot> = mutableState.asStateFlow()
     private var activeDetail: WorkDetail? = null
+    // Keep ExoPlayer's surface stable across Compose progress/state recompositions.
+    private var attachedTextureView: TextureView? = null
+    private var attachedSurfaceView: SurfaceView? = null
     @Volatile var onAutoSeasonChanged: ((WorkDetail) -> Unit)? = null
     private var activeEpisodeIndex = 0
     private var variants: List<PlaybackVariant> = emptyList()
@@ -884,10 +887,42 @@ class CorePlaybackEngine(
         appendLine("Tracks_END")
     }
 
-    fun attach(view: TextureView) { player.setVideoTextureView(view) }
-    fun detach(view: TextureView) { player.clearVideoTextureView(view) }
-    fun attach(view: SurfaceView) { player.setVideoSurfaceView(view) }
-    fun detach(view: SurfaceView) { player.clearVideoSurfaceView(view) }
+    /** Called when a PlayerView outside the feed takes over the same ExoPlayer. */
+    fun onExternalSurfaceAttached() {
+        attachedTextureView = null
+        attachedSurfaceView = null
+    }
+
+    fun attach(view: TextureView) {
+        if (attachedTextureView === view) return
+        attachedSurfaceView = null
+        attachedTextureView = view
+        player.setVideoTextureView(view)
+        PlaybackDiagnostics.record(
+            "FEED_SURFACE_ATTACH kind=TextureView; available=" + view.isAvailable +
+                "; size=" + view.width + "x" + view.height
+        )
+    }
+
+    fun detach(view: TextureView) {
+        if (attachedTextureView !== view) return
+        attachedTextureView = null
+        player.clearVideoTextureView(view)
+        PlaybackDiagnostics.record("FEED_SURFACE_DETACH kind=TextureView")
+    }
+
+    fun attach(view: SurfaceView) {
+        if (attachedSurfaceView === view) return
+        attachedTextureView = null
+        attachedSurfaceView = view
+        player.setVideoSurfaceView(view)
+    }
+
+    fun detach(view: SurfaceView) {
+        if (attachedSurfaceView !== view) return
+        attachedSurfaceView = null
+        player.clearVideoSurfaceView(view)
+    }
 
     fun release() {
         generation.incrementAndGet()
