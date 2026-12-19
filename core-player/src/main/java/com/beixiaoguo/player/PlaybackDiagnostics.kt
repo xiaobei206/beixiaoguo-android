@@ -506,7 +506,64 @@ object PlaybackDiagnostics {
                 }
             }
         }
-        return enforceUtf8ByteLimit(raw, mode.maxBytes)
+        var report = enforceUtf8ByteLimit(raw, mode.maxBytes)
+        if (mode == DiagnosticExportMode.DETAILED) {
+            val currentBytes = report.toByteArray(Charsets.UTF_8).size
+            val tailBudget = (mode.maxBytes - currentBytes - 2_048).coerceAtLeast(0).coerceAtMost(256 * 1024)
+            if (tailBudget > 4_096) {
+                val files = directory?.listFiles()
+                    ?.filter { it.isFile && it.name.startsWith("session-") && it.name.endsWith(".log") }
+                    ?.sortedBy { it.lastModified() }
+                    .orEmpty()
+                val tail = readTailBounded(files, tailBudget)
+                if (tail.isNotBlank()) {
+                    report = enforceUtf8ByteLimit(report + "\n[PERSISTED_LOG_TAIL]\n" + tail, mode.maxBytes)
+                }
+            }
+        }
+        return report
+    }
+
+    private fun readTailBounded(files: List<File>, maxBytes: Int): String {
+        if (files.isEmpty() || maxBytes <= 0) return ""
+        val chunks = ArrayList<String>()
+        var remaining = maxBytes
+        for (file in files.asReversed()) {
+            if (remaining <= 0) break
+            val fileLength = file.length().coerceAtLeast(0L)
+            val requested = minOf(fileLength, remaining.toLong()).toInt()
+            if (requested <= 0) continue
+            runCatching {
+                val bytes = ByteArray(requested)
+                FileInputStream(file).use { input ->
+                    var skipped = 0L
+                    val targetSkip = fileLength - requested
+                    while (skipped < targetSkip) {
+                        val count = input.skip(targetSkip - skipped)
+                        if (count <= 0L) break
+                        skipped += count
+                    }
+                    var read = 0
+                    while (read < requested) {
+                        val count = input.read(bytes, read, requested - read)
+                        if (count < 0) break
+                        read += count
+                    }
+                    if (read > 0) {
+                        var begin = 0
+                        if (skipped > 0) {
+                            val newline = bytes.indexOf('\n'.code.toByte(), 0, read)
+                            if (newline >= 0) begin = newline + 1
+                        }
+                        if (begin < read) {
+                            chunks.add(0, String(bytes, begin, read - begin, Charsets.UTF_8))
+                            remaining -= (read - begin)
+                        }
+                    }
+                }
+            }
+        }
+        return chunks.joinToString("\n")
     }
 
     internal fun enforceUtf8ByteLimit(text: String, maxBytes: Int): String {
