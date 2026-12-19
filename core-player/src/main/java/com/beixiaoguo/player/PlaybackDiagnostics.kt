@@ -458,6 +458,9 @@ object PlaybackDiagnostics {
         val app = context?.applicationContext ?: appContext
         val coreSha = app?.let { coreSourceSha(it) } ?: "unknown"
         val packageName = runCatching { app?.packageName }.getOrNull().orEmpty().ifBlank { "unknown" }
+        val hasPersistedLogData = mode == DiagnosticExportMode.DETAILED &&
+            directory?.listFiles()?.any { it.isFile && it.name.startsWith("session-") &&
+                it.name.endsWith(".log") && it.length() > 0L } == true
         val raw = synchronized(lock) {
             buildString {
                 appendLine("=== BEIXIAOGUO DIAGNOSTIC REPORT v1 ===")
@@ -540,7 +543,9 @@ object PlaybackDiagnostics {
                 val milestones = milestoneRows.toList()
                 (if (mode == DiagnosticExportMode.COMPACT) milestones.takeLast(60) else milestones).forEach { appendLine(it) }
                 if (milestones.isEmpty()) appendLine("(none)")
-                if (mode == DiagnosticExportMode.DETAILED && includeRecentEventStream) {
+                // A persisted log tail is appended below. Don't print the in-memory
+                // stream as well when it would duplicate that same session.
+                if (mode == DiagnosticExportMode.DETAILED && includeRecentEventStream && !hasPersistedLogData) {
                     appendLine()
                     appendLine("[RECENT_EVENT_STREAM]")
                     recentRows.forEach { appendLine(it) }
