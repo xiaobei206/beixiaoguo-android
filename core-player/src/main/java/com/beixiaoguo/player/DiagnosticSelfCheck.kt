@@ -127,7 +127,8 @@ object DiagnosticSelfCheck {
             val detail = repository.detail(card)
             val episode = detail.episodes.firstOrNull { it.playable || !it.playabilityKnown }
                 ?: return@runStep "FAIL" to "workId=" + card.id + " episodes=" + detail.episodes.size + " 无可解析分集"
-            val raw = client.resolvePlayback(episode.id, JSONObject().put("quality", "1080p").toString())
+            val options = JSONObject().put("quality", "1080p").put("capabilities", DecoderCapabilities.jsonCapabilities()).toString()
+            val raw = client.resolvePlayback(episode.id, options)
             val root = JSONObject(raw)
             val okFlag = root.optBoolean("success", root.optBoolean("ok", true))
             val outer = root.optJSONObject("data") ?: root
