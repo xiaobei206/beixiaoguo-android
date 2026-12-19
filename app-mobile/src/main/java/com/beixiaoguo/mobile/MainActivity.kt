@@ -186,6 +186,7 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
     var feedLoadingMore by remember { mutableStateOf(false) }
     var feedError by remember { mutableStateOf("") }
     var feedPlaybackTrigger by remember { mutableIntStateOf(0) }
+    var lastFeedFirstFrameKey by remember { mutableStateOf("") }
     var feedChannel by rememberSaveable { mutableStateOf("推荐") }
     var feedRefreshEpoch by rememberSaveable { mutableIntStateOf(0) }
     val feedHistoryPrefs = remember(context.applicationContext) {
@@ -674,6 +675,7 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
                     (duration > 6_000L && rawPosition >= duration - 3_000L)
                 ) 0L else (rawPosition - 3_000L).coerceAtLeast(0L)
                 activeDetail = detail
+                lastFeedFirstFrameKey = ""
                 PlaybackDiagnostics.record("FEED_PLAY_DISPATCH workId=" + card.id +
                     "; episodeIndex=" + targetEpisode + "; hasCover=" + card.coverUrl.isNotBlank() +
                     "; preloaded=" + preloadedFeedDetails.containsKey(card.hardKey))
@@ -689,6 +691,17 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
         delay(5_000)
         if (engine.player.isPlaying && engine.state.value.workId == card.id) {
             library.markFeedSeen(card)
+        }
+    }
+
+    LaunchedEffect(feedVisible, playerPresented, selectedFeedCard?.hardKey, playback.workId, playback.episodeId, playback.firstFrameMs) {
+        val card = selectedFeedCard ?: return@LaunchedEffect
+        if (!feedVisible || playerPresented || playback.workId != card.id || playback.firstFrameMs <= 0L) return@LaunchedEffect
+        val key = card.hardKey + "|" + playback.episodeId
+        if (lastFeedFirstFrameKey != key) {
+            lastFeedFirstFrameKey = key
+            PlaybackDiagnostics.record("FEED_FIRST_FRAME workId=" + card.id +
+                "; episodeId=" + playback.episodeId + "; firstFrameMs=" + playback.firstFrameMs)
         }
     }
 
