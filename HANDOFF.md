@@ -1,3 +1,16 @@
+## 2026-12-19 — v0.1.27 feed deadlock, diagnostic and search protocol fixes
+
+- Mobile: `0.1.27` / `versionCode 28`; TV: `0.1.23` / `versionCode 24`.
+- **Home feed P0 fixed:** moved `scrollToPage(0)` out of the empty-list refresh effect. The page reset is now hosted by `FeedScreen` only while the non-empty `VerticalPager` is composed. First non-empty catalog page is published immediately; only an empty first page may trigger one retry. `HomeFeedRefreshPolicyTest` covers both cases.
+- **Core search protocol P0 fixed:** `catalog.search.video_detail` no longer aborts an otherwise usable search page for a single malformed ad/topic/novel card. Parser accepts `video_detail` as an object or JSON-encoded object, supports both object and array `video_data`, and skips malformed individual cards while preserving valid neighbours. Two Rust regression tests cover mixed and nested cards.
+- **Diagnostics P1 fixed:** per-stage self-check budgets are network 3s, Core activation 8s, catalog 12s, image 10s, detail/playback/proxy 15s and search 10s. The playback probe temporarily starts a loopback proxy only when none is active, performs a `Range: bytes=0-1023` check, then stops only a proxy created by the check.
+- Playback starts/first frames, feed-specific milestones, catalog protocol errors, HTTP errors and media 206 counts are tracked separately. Range fields require an actual field boundary so `rangeRequest=bytes=...` cannot shadow the real response `bytes=` field. Detailed TXT exports append a bounded persisted log tail without duplicating the in-memory event stream.
+- Core HTTP logs omit noisy CDN trace headers only from diagnostics; the HTTP header payload passed back to Rust remains unchanged. Mobile and TV Coil loaders register Android `ImageDecoder` support for HEIC/HEIF/AVIF on API 28+.
+- **Debug Core source SHA:** `222f39df1595aef4f28ae9f74851c110fac6d97e`. Rust Fast CI (format, Clippy, build, tests, Go parity, M8 provenance and license gates) and Rust 1.85 MSRV build/tests passed on this SHA. Android Build 20 is rebuilding this exact SHA for the debug candidate.
+- Formal Android Release remains pinned to Core `v1.0.0`; no formal release tag was moved by this diagnostic/debug repair. Real-device acceptance still depends on installing the final Build 20 APKs and running the self-check on device.
+
+---
+
 ## 2026-12-19 — v0.1.26 diagnostic center / Build 19 candidate
 
 - Mobile: `0.1.26` / `versionCode 27`; TV: `0.1.22` / `versionCode 23`.
