@@ -1017,7 +1017,8 @@ class CoreCatalogRepository(
                 }
                 // Short prefixes can have rich autocomplete suggestions but no direct catalog hits.
                 // Expand only an empty first page; pagination remains pinned to its original query.
-                if (bestPage != null && CatalogSearchExpansion.shouldExpand(q, cursor, bestPage.items)) {
+                if (bestPage != null && bestStrategy != "suggestion-expansion" &&
+                    CatalogSearchExpansion.shouldExpand(q, cursor, bestPage.items)) {
                     val terms = CatalogSearchExpansion.matchingTerms(
                         q, runCatching { suggestions(q) }.getOrDefault(emptyList())
                     )
@@ -1039,10 +1040,42 @@ class CoreCatalogRepository(
                     }
                 }
                 if (bestPage == null) {
-                    diagnostic("CATALOG_SEARCH_NO_RESULTS queryChars=" + q.length +
-                        "; tried=" + orderedStrategies.joinToString(","))
-                    lastStrategyError?.let { throw it }
-                    return@withContext CatalogPage(emptyList(), "", false)
+                    val primaryError = lastStrategyError
+                    val isVideoDetailProtocolError = cursor.isBlank() &&
+                        primaryError?.toString()?.contains("catalog.search.video_detail: protocol", ignoreCase = true) == true
+                    if (isVideoDetailProtocolError) {
+                        // A single non-short-drama card can poison the Rust page. Try only
+                        // two exact autocomplete terms as a bounded UI-side recovery, without
+                        // changing Rust protocol semantics or retrying the same broken query.
+                        val rescueTerms = runCatching { suggestions(q) }.getOrDefault(emptyList())
+                            .map { it.trim() }
+                            .filter { it.isNotBlank() && !it.equals(q, ignoreCase = true) }
+                            .distinctBy { it.lowercase(Locale.ROOT) }
+                            .take(2)
+                        diagnostic("CATALOG_SEARCH_PROTOCOL_SUGGESTION_FALLBACK queryChars=" + q.length +
+                            "; terms=" + rescueTerms.size +
+                            "; errorClass=" + (primaryError?.javaClass?.simpleName ?: "unknown") +
+                            "; responseSummary=see preceding HTTP_RESPONSE summary")
+                        for (term in rescueTerms) {
+                            currentCoroutineContext().ensureActive()
+                            val optionsPage = callStrategy("options", term, "")
+                            val candidate = if (optionsPage?.items?.isNotEmpty() == true) optionsPage
+                                else callStrategy("unfiltered", term, "")
+                            if (candidate?.items?.isNotEmpty() == true) {
+                                bestPage = candidate.copy(cursor = "", hasMore = false)
+                                bestStrategy = "suggestion-expansion"
+                                diagnostic("CATALOG_SEARCH_PROTOCOL_FALLBACK_DONE queryChars=" + q.length +
+                                    "; termChars=" + term.length + "; items=" + candidate.items.size)
+                                break
+                            }
+                        }
+                    }
+                    if (bestPage == null) {
+                        diagnostic("CATALOG_SEARCH_NO_RESULTS queryChars=" + q.length +
+                            "; tried=" + orderedStrategies.joinToString(","))
+                        primaryError?.let { throw it }
+                        return@withContext CatalogPage(emptyList(), "", false)
+                    }
                 }
                 if (cursor.isBlank() && bestStrategy != "suggestion-expansion") searchStrategies[queryKey] = bestStrategy
                 val ordered = bestPage.copy(items = CatalogSearchRelevance.orderSeasons(bestPage.items))
