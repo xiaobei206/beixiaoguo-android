@@ -131,7 +131,12 @@ fun FeedScreen(
                 } else {
                     Text("贝小果", color = Color.White, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
                     Text(error.ifBlank { "暂时没有可展示的短剧" }, color = Color.White.copy(alpha = 0.78f))
-                    Button(onClick = onRetryRefresh) { Text("重新加载") }
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Button(onClick = onRetryRefresh) { Text("重新加载") }
+                        androidx.compose.material3.OutlinedButton(onClick = onOpenDiagnostics) {
+                            Text("诊断体检", color = Color.White)
+                        }
+                    }
                 }
             }
             return@Box
