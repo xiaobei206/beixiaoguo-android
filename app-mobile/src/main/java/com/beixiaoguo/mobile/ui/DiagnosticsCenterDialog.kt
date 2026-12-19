@@ -147,8 +147,10 @@ internal fun DiagnosticsCenterDialog(
                             style = MaterialTheme.typography.bodySmall,
                         )
                         Text(
-                            "播放起播:" + overview.feedPlayAttempts + " / 首帧:" + overview.feedFirstFrames +
-                                " / 播放错误:" + overview.playbackErrors + " · HTTP错误:" + overview.httpErrors +
+                            "播放起播:" + overview.playbackAttempts + " / 首帧:" + overview.playbackFirstFrames +
+                                " / 错误:" + overview.errorEvents + "（播放:" + overview.playbackErrors +
+                                " 目录:" + overview.catalogErrors + "） · HTTP错误:" + overview.httpErrors +
+                                " · 首页派发:" + overview.feedPlayAttempts + " 首帧:" + overview.feedFirstFrames +
                                 " · 折叠206:" + overview.mediaRangeSuccesses,
                             style = MaterialTheme.typography.bodySmall,
                         )
