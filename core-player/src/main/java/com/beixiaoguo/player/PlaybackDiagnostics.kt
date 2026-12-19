@@ -34,6 +34,11 @@ import com.beixiaoguo.coreadapter.DiagnosticPayloadSummary
  * Each event is sanitized and bounded before persistence. Export streams segment
  * files directly to avoid building a potentially very large String in memory.
  */
+enum class DiagnosticExportMode(val id: String, val label: String, val maxBytes: Int) {
+    COMPACT("compact", "精简", 48 * 1024),
+    DETAILED("detailed", "详尽", 512 * 1024),
+}
+
 object PlaybackDiagnostics {
     private const val SEGMENT_LIMIT_BYTES = 512L * 1024L
     private const val MAX_SEGMENTS = 4
@@ -46,11 +51,6 @@ object PlaybackDiagnostics {
     private val writer = Executors.newSingleThreadExecutor { task ->
         Thread(task, "bxg-diagnostics-writer").apply { isDaemon = true }
     }
-    enum class DiagnosticExportMode(val id: String, val label: String, val maxBytes: Int) {
-        COMPACT("compact", "精简", 48 * 1024),
-        DETAILED("detailed", "详尽", 512 * 1024),
-    }
-
     data class HealthOverview(
         val imageStarted: Int,
         val imageSucceeded: Int,
@@ -174,8 +174,9 @@ object PlaybackDiagnostics {
             MAX_EVENT_CHARS
         )
         val now = SimpleDateFormat("HH:mm:ss.SSS", Locale.ROOT).format(Date())
+        val elapsedMs = runCatching { android.os.SystemClock.elapsedRealtime() }.getOrDefault(0L)
         val row = now +
-            " | elapsedRealtimeMs=" + android.os.SystemClock.elapsedRealtime() +
+            " | elapsedRealtimeMs=" + elapsedMs +
             " | seq=" + sequence.incrementAndGet() +
             " | thread=" + Thread.currentThread().name +
             " | " + safeMessage
@@ -186,8 +187,6 @@ object PlaybackDiagnostics {
             row.take(MEMORY_ROW_MAX_CHARS) + " … [preview only; complete record is in the TXT journal]"
         } else row
         synchronized(lock) {
-            recentRows.addLast(preview)
-            recentRowsCharCount += preview.length
             ingestStructuredCountersLocked(safeMessage, preview)
             recentRows.addLast(preview)
             recentRowsCharCount += preview.length
@@ -395,7 +394,8 @@ object PlaybackDiagnostics {
             (message.startsWith("MEDIA_HTTP_RESPONSE") && status != null && status >= 400)
         if (httpError) httpErrors++
         val error = playbackError || httpError || message.startsWith("IMAGE_LOAD_ERROR") ||
-            message.contains("FAILED", ignoreCase = true) || message.contains("exception=", ignoreCase = true)
+            message.contains("FAILED", ignoreCase = true) || message.contains("fail-closed", ignoreCase = true) ||
+            message.contains("exception=", ignoreCase = true)
         if (error) {
             errorRows.addLast(row.take(1_200))
             while (errorRows.size > 80) errorRows.removeFirst()
