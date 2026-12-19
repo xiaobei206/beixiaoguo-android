@@ -897,6 +897,23 @@ class CoreCatalogRepository(
         diagnostic(stage + "; exception=" + error.javaClass.name + "; message=" + error.message +
             "\n" + android.util.Log.getStackTraceString(error))
     }
+    private fun diagnosticCoverStats(kind: String, cards: List<WorkCard>) {
+        val empty = cards.count { it.coverUrl.isBlank() }
+        val http = cards.count { it.coverUrl.startsWith("http://", ignoreCase = true) }
+        val https = cards.count { it.coverUrl.startsWith("https://", ignoreCase = true) }
+        val heic = cards.count {
+            val path = it.coverUrl.substringBefore('?').lowercase(Locale.ROOT)
+            path.endsWith(".heic") || path.endsWith(".heif")
+        }
+        val sample = cards.firstOrNull { it.coverUrl.isNotBlank() }?.coverUrl.orEmpty()
+        val scheme = sample.substringBefore("://", missingDelimiterValue = if (sample.isBlank()) "empty" else "other")
+        val host = runCatching { java.net.URL(sample).host }.getOrDefault("")
+        val ext = sample.substringBefore('?').substringAfterLast('.', "").take(8)
+        diagnostic("CATALOG_COVER_STATS kind=" + kind + "; items=" + cards.size +
+            "; emptyCovers=" + empty + "; httpCovers=" + http + "; httpsCovers=" + https +
+            "; heicCovers=" + heic + "; sampleScheme=" + scheme +
+            "; sampleHost=" + host + "; sampleExt=" + ext)
+    }
     private val deviceReady = AtomicBoolean(false)
     private val readinessLock = Any()
     private val followUpScanMutex = Mutex()
@@ -928,6 +945,7 @@ class CoreCatalogRepository(
             cursor = next,
             hasMore = hasMore && next.isNotBlank() && next != cursor
         ).also { result ->
+            diagnosticCoverStats("discover", result.items)
             diagnostic("CATALOG_DISCOVER_DONE elapsedMs=" +
                 (android.os.SystemClock.elapsedRealtime() - started) +
                 "; items=" + result.items.size + "; hasMore=" + result.hasMore +
@@ -1017,6 +1035,7 @@ class CoreCatalogRepository(
                 }
                 if (cursor.isBlank() && bestStrategy != "suggestion-expansion") searchStrategies[queryKey] = bestStrategy
                 val ordered = bestPage.copy(items = CatalogSearchRelevance.orderSeasons(bestPage.items))
+                diagnosticCoverStats("search", ordered.items)
                 diagnostic("CATALOG_SEARCH_DONE elapsedMs=" +
                     (android.os.SystemClock.elapsedRealtime() - started) +
                     "; strategy=" + bestStrategy + "; items=${ordered.items.size}" +
@@ -1216,6 +1235,7 @@ class CoreCatalogRepository(
         val datesArray = data.optJSONArray("dates") ?: JSONArray()
         val nextCursor = data.optNonNullString("cursor")
         val effectiveHasMore = data.optBoolean("has_more") && nextCursor.isNotBlank() && nextCursor != cursor
+        diagnosticCoverStats("new_releases", entries.map { it.card })
         ReleasePage(
             date = data.optNonNullString("date"),
             dates = (0 until datesArray.length()).mapNotNull { datesArray.optString(it).takeIf(String::isNotBlank) },
