@@ -332,6 +332,7 @@ object PlaybackDiagnostics {
 
     private fun buildHeader(context: Context, playbackSnapshot: String, files: List<File>): String =
         buildString {
+            appendLine("=== BEIXIAOGUO DIAGNOSTIC REPORT v1 ===")
             appendLine("BEIXIAOGUO ANDROID — FULL DEBUG DIAGNOSTIC EXPORT")
             appendLine("GeneratedAt=" + SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSZ", Locale.ROOT).format(Date()))
             appendLine("Package=" + context.packageName)

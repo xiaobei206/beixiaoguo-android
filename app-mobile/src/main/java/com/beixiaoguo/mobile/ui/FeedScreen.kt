@@ -1,6 +1,10 @@
+@file:OptIn(androidx.media3.common.util.UnstableApi::class)
+
 package com.beixiaoguo.mobile.ui
 
-import android.view.SurfaceView
+import android.view.TextureView
+import android.view.ViewGroup
+import android.widget.FrameLayout
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -65,7 +69,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.ui.AspectRatioFrameLayout
-import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import com.beixiaoguo.domain.DanmakuComment
 import com.beixiaoguo.domain.LocalLibraryStore
@@ -90,6 +93,7 @@ fun FeedScreen(
     library: LocalLibraryStore,
     libraryRevision: Int,
     onRetryRefresh: () -> Unit,
+    onRetryPlayback: (WorkCard) -> Unit,
     onOpenSeries: (WorkCard) -> Unit,
     onOpenFullscreenPlayer: (WorkCard) -> Unit,
     onToggleFavorite: (WorkCard) -> Unit,
@@ -139,40 +143,56 @@ fun FeedScreen(
         ) { page ->
             val card = cards.getOrNull(page) ?: return@VerticalPager
             val isCurrent = page == pagerState.settledPage
+            val currentPlayingThisCard = isCurrent && playback.workId == card.id
+            val currentFailed = isCurrent && (playback.status == "failed" || error.isNotBlank())
             Box(
                 Modifier
                     .fillMaxSize()
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
-                    ) { if (isCurrent) engine.pauseOrResume() },
+                    ) {
+                        if (!isCurrent) return@clickable
+                        if (currentFailed || !currentPlayingThisCard || playback.status == "idle") onRetryPlayback(card)
+                        else engine.pauseOrResume()
+                    },
             ) {
-                // Keep the player attached to the outgoing page until the pager settles;
-                // the native video surface then moves with the page's vertical animation.
+                // TextureView moves/clips with VerticalPager without SurfaceView z-order holes.
                 if (playerAttachedToFeed && isCurrent) {
                     AndroidView(
                         factory = { ctx ->
-                            PlayerView(ctx).apply {
-                                useController = false
+                            AspectRatioFrameLayout(ctx).apply {
                                 resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
-                                setShutterBackgroundColor(android.graphics.Color.BLACK)
                                 setBackgroundColor(android.graphics.Color.BLACK)
-                                player = engine.player
-                                seekPreview.surfaceView = videoSurfaceView as? SurfaceView
+                                val texture = TextureView(ctx).apply {
+                                    layoutParams = FrameLayout.LayoutParams(
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                    )
+                                }
+                                addView(texture)
+                                tag = texture
+                                engine.attach(texture)
+                                seekPreview.textureView = texture
                             }
                         },
-                        update = { view ->
-                            if (view.player !== engine.player) view.player = engine.player
-                            seekPreview.surfaceView = view.videoSurfaceView as? SurfaceView
+                        update = { frame ->
+                            val texture = frame.tag as? TextureView ?: return@AndroidView
+                            val vw = playback.videoWidth.takeIf { it > 0 } ?: engine.player.videoSize.width
+                            val vh = playback.videoHeight.takeIf { it > 0 } ?: engine.player.videoSize.height
+                            if (vw > 0 && vh > 0) frame.setAspectRatio(vw.toFloat() / vh.toFloat())
+                            engine.attach(texture)
+                            seekPreview.textureView = texture
                         },
-                        onRelease = { view ->
-                            if (seekPreview.surfaceView === view.videoSurfaceView) seekPreview.surfaceView = null
-                            if (view.player === engine.player) view.player = null
+                        onRelease = { frame ->
+                            val texture = frame.tag as? TextureView ?: return@AndroidView
+                            if (seekPreview.textureView === texture) seekPreview.textureView = null
+                            engine.detach(texture)
                         },
                         modifier = Modifier.fillMaxSize(),
                     )
                 }
-                if (isCurrent && playback.workId != card.id) {
+                if (!currentPlayingThisCard) {
                     AsyncImage(
                         model = card.coverUrl,
                         contentDescription = null,
@@ -210,12 +230,12 @@ fun FeedScreen(
 
                 if (isCurrent && !seekPreview.seeking) {
                     when {
-                        playback.status == "loading" || playback.status == "buffering" ->
+                        currentPlayingThisCard && (playback.status == "loading" || playback.status == "buffering") ->
                             CircularProgressIndicator(
                                 color = Color.White.copy(alpha = 0.85f),
                                 modifier = Modifier.align(Alignment.Center).size(36.dp),
                             )
-                        !playback.isPlaying && playback.status == "paused" ->
+                        currentPlayingThisCard && !playback.isPlaying && (playback.status == "paused" || playback.status == "ready") ->
                             Icon(
                                 Icons.Filled.PlayArrow,
                                 contentDescription = "已暂停",
@@ -290,20 +310,27 @@ fun FeedScreen(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    if (isCurrent && (playback.status == "failed" || error.isNotBlank())) {
-                        Text(
-                            playback.message.ifBlank { error },
-                            color = Color(0xFFFFB4AB),
-                            style = MaterialTheme.typography.labelSmall,
-                        )
+                    if (currentFailed) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                playback.message.ifBlank { error },
+                                color = Color(0xFFFFB4AB),
+                                style = MaterialTheme.typography.labelSmall,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                            Button(onClick = { onRetryPlayback(card) }) { Text("重试播放") }
+                        }
                     }
                 }
 
         // Centered Kaixinguo-style seek preview card when dragging the bottom progress line.
-        SeekPreviewOverlay(state = seekPreview, wide = isWideVideo)
+        if (isCurrent && currentPlayingThisCard) SeekPreviewOverlay(state = seekPreview, wide = isWideVideo)
 
         // Seekable progress line with live frame preview and generous touch target.
-        if (playback.durationMs > 0L) {
+        if (isCurrent && currentPlayingThisCard && playback.durationMs > 0L) {
             val total = playback.durationMs
             val liveFraction = (playback.positionMs.toFloat() / total.toFloat()).coerceIn(0f, 1f)
             val shownFraction = (feedSeekFraction ?: liveFraction).coerceIn(0f, 1f)

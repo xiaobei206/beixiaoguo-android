@@ -45,6 +45,7 @@ import java.util.ArrayDeque
 import java.util.LinkedHashMap
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 data class DecoderRecord(val name: String, val hardware: Boolean, val mimeTypes: List<String>, val details: List<String>)
@@ -205,17 +206,17 @@ data class PlaybackVariant(
 }
 
 internal object PlaybackVariantSelector {
+    private fun policyPenalty(variant: PlaybackVariant): Int =
+        if (variant.protected || PlaybackRecoveryPolicy.isAllowedMediaUrl(variant.url)) 0 else 1
+
     fun orderVariants(parsed: List<PlaybackVariant>, selectedUrl: String): List<PlaybackVariant> {
         val deduplicated = parsed.distinctBy { it.url }
-        return if (selectedUrl.isNotBlank()) {
-            deduplicated.sortedWith(
-                compareBy<PlaybackVariant> { if (it.url == selectedUrl) 0 else 1 }
-                    .thenByDescending { it.shortSide }
-                    .thenBy { it.title }
-            )
-        } else {
-            deduplicated.sortedWith(compareByDescending<PlaybackVariant> { it.shortSide }.thenBy { it.title })
-        }
+        return deduplicated.sortedWith(
+            compareBy<PlaybackVariant> { policyPenalty(it) }
+                .thenBy { if (selectedUrl.isNotBlank() && it.url == selectedUrl) 0 else 1 }
+                .thenByDescending { it.shortSide }
+                .thenBy { it.title }
+        )
     }
 }
 
@@ -269,6 +270,8 @@ class CorePlaybackEngine(
     // Serialize requests so feed lookahead cannot race an episode transition.
     private val resolvePlaybackMutex = Mutex()
     private val generation = AtomicLong(0L)
+    private val foregroundResolveWaiters = AtomicInteger(0)
+    private val resolvePlaybackInFlight = AtomicInteger(0)
     private var activeJob: Job? = null
     private var cancellationJob: Job? = null
     private var sleepJob: Job? = null
@@ -304,7 +307,7 @@ class CorePlaybackEngine(
             override fun onPlaybackStateChanged(playbackState: Int) {
                 val next = when (playbackState) {
                     Player.STATE_BUFFERING -> "buffering"
-                    Player.STATE_READY -> if (player.isPlaying) "playing" else "ready"
+                    Player.STATE_READY -> if (player.isPlaying) "playing" else if (player.playWhenReady) "buffering" else "paused"
                     Player.STATE_ENDED -> "ended"
                     Player.STATE_IDLE -> if (mutableState.value.status == "loading") "loading" else "idle"
                     else -> mutableState.value.status
@@ -323,12 +326,13 @@ class CorePlaybackEngine(
                     if (!autoPlayNextEnabled) return
                     val detail = activeDetail ?: return
                     val endedIndex = activeEpisodeIndex
-                    val nextIndex = endedIndex + 1
+                    val nextIndex = ((endedIndex + 1) until detail.episodes.size)
+                        .firstOrNull { index -> detail.episodes[index].let { it.playable || !it.playabilityKnown } }
                     scope.launch {
                         delay(250)
                         if (token != generation.get() || activeEpisodeIndex != endedIndex ||
                             !autoPlayNextEnabled || player.playbackState != Player.STATE_ENDED) return@launch
-                        if (nextIndex < detail.episodes.size) {
+                        if (nextIndex != null) {
                             play(detail, nextIndex)
                             return@launch
                         }
@@ -414,12 +418,12 @@ class CorePlaybackEngine(
     fun play(detail: WorkDetail, episodeIndex: Int = 0, startPositionMs: Long = 0L) {
         pausePrewarm()
         val previousJob = activeJob
-        val needsCoreCancellation = previousJob?.isActive == true
+        val needsCoreCancellation = previousJob?.isActive == true && resolvePlaybackInFlight.get() > 0
         val token = generation.incrementAndGet()
         activeJobGeneration.incrementAndGet()
         previousJob?.cancel()
         activeJob = null
-        val cancellation = if (needsCoreCancellation) scheduleCoreCancellation() else cancellationJob
+        val cancellation = if (needsCoreCancellation) scheduleCoreCancellation(cancelCoreHttp = true) else cancellationJob
 
         activeDetail = detail
         activeEpisodeIndex = episodeIndex.coerceIn(0, (detail.episodes.size - 1).coerceAtLeast(0))
@@ -484,7 +488,7 @@ class CorePlaybackEngine(
                 } else {
                     activeVariantsFromPrewarm = false
                     PlaybackDiagnostics.record("Stage=resolve_playback_start")
-                    val raw = resolvePlaybackJson(episode.id, options.toString())
+                    val raw = resolvePlaybackJson(episode.id, options.toString(), foreground = true)
                     if (token != generation.get()) return@launch
                     PlaybackDiagnostics.record("Stage=resolve_playback_done; " + summarizeCoreJson(raw))
                     stage = "parse_variants"
@@ -531,11 +535,15 @@ class CorePlaybackEngine(
 
     fun nextEpisode() {
         val detail = activeDetail ?: return
-        if (activeEpisodeIndex + 1 < detail.episodes.size) play(detail, activeEpisodeIndex + 1)
+        val next = ((activeEpisodeIndex + 1) until detail.episodes.size)
+            .firstOrNull { index -> detail.episodes[index].let { it.playable || !it.playabilityKnown } }
+        if (next != null) play(detail, next)
     }
     fun previousEpisode() {
         val detail = activeDetail ?: return
-        if (activeEpisodeIndex > 0) play(detail, activeEpisodeIndex - 1)
+        val previous = (activeEpisodeIndex - 1 downTo 0)
+            .firstOrNull { index -> detail.episodes[index].let { it.playable || !it.playabilityKnown } }
+        if (previous != null) play(detail, previous)
     }
     fun chooseEpisode(index: Int) {
         val detail = activeDetail ?: return
@@ -543,23 +551,62 @@ class CorePlaybackEngine(
     }
     fun pauseOrResume() { if (player.isPlaying) player.pause() else player.play() }
     fun pause() { player.pause() }
+    fun resume() { if (player.currentMediaItem != null) player.play() }
 
-    /** Cancel the resolver/native HTTP callbacks without waiting behind their playback lock. */
-    fun cancelCurrent() {
+    /** Pause playback and invalidate a resolver job when leaving the feed. */
+    fun pauseAndCancelLoading() {
+        pausePrewarm()
+        player.pause()
+        if (activeJob?.isActive == true) {
+            generation.incrementAndGet()
+            activeJobGeneration.incrementAndGet()
+            activeJob?.cancel()
+            activeJob = null
+            update {
+                if (it.status == "loading" || it.status == "buffering") it.copy(status = "idle", isPlaying = false) else it
+            }
+        }
+    }
+
+    /** Stop the current feed card without cancelling unrelated catalog HTTP requests. */
+    fun stopForFeedSwitch() {
+        pausePrewarm()
+        val shouldCancelCore = activeJob?.isActive == true && resolvePlaybackInFlight.get() > 0
         generation.incrementAndGet()
         activeJobGeneration.incrementAndGet()
         activeJob?.cancel()
         activeJob = null
         player.playWhenReady = false
         runCatching { player.stop() }
+        runCatching { player.clearMediaItems() }
         variants = emptyList()
         pendingStartPositionMs = 0L
         activeDetail = null
         update {
-            it.copy(status = "idle", message = "", isPlaying = false, positionMs = 0L,
+            it.copy(status = "idle", message = "", workId = "", episodeId = "", isPlaying = false,
+                positionMs = 0L, durationMs = 0L, firstFrameMs = 0L, availableVariants = emptyList(), failureLayer = null)
+        }
+        scheduleCoreCancellation(cancelCoreHttp = shouldCancelCore)
+    }
+
+    /** Cancel the active resolver, but only abort shared Core HTTP while resolvePlayback is in flight. */
+    fun cancelCurrent() {
+        val shouldCancelCore = activeJob?.isActive == true && resolvePlaybackInFlight.get() > 0
+        generation.incrementAndGet()
+        activeJobGeneration.incrementAndGet()
+        activeJob?.cancel()
+        activeJob = null
+        player.playWhenReady = false
+        runCatching { player.stop() }
+        runCatching { player.clearMediaItems() }
+        variants = emptyList()
+        pendingStartPositionMs = 0L
+        activeDetail = null
+        update {
+            it.copy(status = "idle", message = "", workId = "", episodeId = "", isPlaying = false, positionMs = 0L,
                 availableVariants = emptyList(), failureLayer = null)
         }
-        scheduleCoreCancellation()
+        scheduleCoreCancellation(cancelCoreHttp = shouldCancelCore)
     }
 
     suspend fun cancelCurrentAndAwait() {
@@ -567,13 +614,11 @@ class CorePlaybackEngine(
         cancellationJob?.join()
     }
 
-    private fun scheduleCoreCancellation(): Job {
+    private fun scheduleCoreCancellation(cancelCoreHttp: Boolean): Job {
         val previous = cancellationJob
         return coreControlScope.launch {
             if (previous?.isActive == true) runCatching { previous.join() }
-            // Cancel only playback resolution. Catalog detail requests share this Core
-            // client's HTTP host and must not be disconnected by a navigation transition.
-            runCatching { core.cancel() }
+            if (cancelCoreHttp) runCatching { core.cancel() }
             runCatching {
                 proxyMutex.withLock {
                     runCatching { core.stopMediaProxy() }
@@ -681,6 +726,7 @@ class CorePlaybackEngine(
             val prepared = mutableListOf<Int>()
             for (index in (baseEpisodeIndex + 1)..lastIndex) {
                 if (token != generation.get() || !player.isPlaying || activeDetail?.card?.id != detail.card.id) break
+                if (foregroundResolveWaiters.get() > 0) break
                 val episode = detail.episodes.getOrNull(index) ?: continue
                 val key = detail.card.id + "|" + episode.id
                 val cached = synchronized(prewarmedVariants) {
@@ -694,7 +740,7 @@ class CorePlaybackEngine(
                 try {
                     val options = JSONObject().put("quality", "1080p")
                         .put("capabilities", DecoderCapabilities.jsonCapabilities())
-                    val raw = resolvePlaybackJson(episode.id, options.toString())
+                    val raw = resolvePlaybackJson(episode.id, options.toString(), foreground = false)
                     if (token != generation.get()) break
                     val parsed = parseVariants(raw)
                     if (parsed.isEmpty()) {
@@ -728,7 +774,8 @@ class CorePlaybackEngine(
      */
     suspend fun prewarmFeedEpisode(detail: WorkDetail, episodeIndex: Int): Boolean {
         val episode = detail.episodes.getOrNull(episodeIndex) ?: return false
-        if (detail.card.id.isBlank() || episode.id.isBlank()) return false
+        if (detail.card.id.isBlank() || episode.id.isBlank() || detail.episodes.isEmpty()) return false
+        if (foregroundResolveWaiters.get() > 0) return false
         val key = detail.card.id + "|" + episode.id
         val cached = synchronized(prewarmedVariants) {
             prewarmedVariants[key]
@@ -739,7 +786,7 @@ class CorePlaybackEngine(
         return try {
             val options = JSONObject().put("quality", "1080p")
                 .put("capabilities", DecoderCapabilities.jsonCapabilities())
-            val raw = resolvePlaybackJson(episode.id, options.toString())
+            val raw = resolvePlaybackJson(episode.id, options.toString(), foreground = false)
             val parsed = parseVariants(raw)
             if (parsed.isEmpty()) {
                 PlaybackDiagnostics.record("FEED_PREWARM_EMPTY; workId=" + detail.card.id + "; episodeId=" + episode.id)
@@ -771,9 +818,9 @@ class CorePlaybackEngine(
         networkRetries = 0
         val token = generation.incrementAndGet()
         val previous = activeJob
-        val needsCoreCancellation = previous?.isActive == true
+        val needsCoreCancellation = previous?.isActive == true && resolvePlaybackInFlight.get() > 0
         previous?.cancel()
-        val cancellation = if (needsCoreCancellation) scheduleCoreCancellation() else cancellationJob
+        val cancellation = if (needsCoreCancellation) scheduleCoreCancellation(cancelCoreHttp = true) else cancellationJob
         val taskEpoch = activeJobGeneration.incrementAndGet()
         activeJob = scope.launch {
             try {
@@ -859,16 +906,37 @@ class CorePlaybackEngine(
         }
     }
 
-    private suspend fun resolvePlaybackJson(episodeId: String, optionsJson: String): String =
-        resolvePlaybackMutex.withLock {
-            withContext(Dispatchers.IO) { core.resolvePlayback(episodeId, optionsJson) }
+    private suspend fun resolvePlaybackJson(
+        episodeId: String,
+        optionsJson: String,
+        foreground: Boolean = true,
+    ): String {
+        if (foreground) foregroundResolveWaiters.incrementAndGet()
+        try {
+            if (!foreground && foregroundResolveWaiters.get() > 0) {
+                throw CancellationException("background resolution yielded to foreground playback")
+            }
+            return resolvePlaybackMutex.withLock {
+                if (!foreground && foregroundResolveWaiters.get() > 0) {
+                    throw CancellationException("background resolution yielded to foreground playback")
+                }
+                resolvePlaybackInFlight.incrementAndGet()
+                try {
+                    withContext(Dispatchers.IO) { core.resolvePlayback(episodeId, optionsJson) }
+                } finally {
+                    resolvePlaybackInFlight.decrementAndGet()
+                }
+            }
+        } finally {
+            if (foreground) foregroundResolveWaiters.decrementAndGet()
         }
+    }
 
     private suspend fun resolveAndActivateFresh(token: Long, episodeId: String) {
         if (token != generation.get()) return
         val options = JSONObject().put("quality", "1080p")
             .put("capabilities", DecoderCapabilities.jsonCapabilities())
-        val raw = resolvePlaybackJson(episodeId, options.toString())
+        val raw = resolvePlaybackJson(episodeId, options.toString(), foreground = true)
         if (token != generation.get()) return
         val fresh = parseVariants(raw)
         if (fresh.isEmpty()) throw IllegalStateException("Core returned no playable variants after prewarm retry")
@@ -1016,13 +1084,14 @@ class CorePlaybackEngine(
                 val keys = headerObject.keys()
                 while (keys.hasNext()) {
                     val key = keys.next()
-                    headerObject.optString(key).takeIf { it.isNotBlank() }?.let { headers[key] = it }
+                    if (!headerObject.isNull(key)) headerObject.optString(key).takeIf { it.isNotBlank() && it != "null" }?.let { headers[key] = it }
                 }
             }
             // protection.selected_stream_protected only describes the selected stream.
             // Do not mark every alternate rendition encrypted merely because the selected
             // one uses the Core proxy.
-            val rootProtected = payload.optBoolean("protected", payload.optBoolean("is_protected", false))
+            val playbackProtected = playback?.let { it.optBoolean("protected", it.optBoolean("is_protected", false)) } ?: false
+            val rootProtected = payload.optBoolean("protected", payload.optBoolean("is_protected", playbackProtected))
             val protectedFallback = rootProtected || (item === selected && payloadProtected)
             val protected = item.optBoolean("protected", item.optBoolean("is_protected", protectedFallback))
             val width = item.optInt("width", item.optInt("video_width", 0))
@@ -1030,7 +1099,7 @@ class CorePlaybackEngine(
             val title = firstString(item, "definition", "quality", "name", "gear")
                 .ifBlank { if (height > 0) height.toString() + "p" else "默认档位" }
             val backup = firstString(item, "backup_url", "backupUrl", "backup_play_url")
-                .takeIf { it.startsWith("https://", true) || it.startsWith("http://", true) }
+                .takeIf { (protected && (it.startsWith("https://", true) || it.startsWith("http://", true))) || PlaybackRecoveryPolicy.isAllowedMediaUrl(it) }
                 ?.takeIf { it != url }
                 ?.let(::listOf)
                 .orEmpty()
