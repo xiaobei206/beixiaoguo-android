@@ -408,6 +408,8 @@ object PlaybackDiagnostics {
     }
 
     private fun ingestStructuredCountersLocked(message: String, row: String) {
+        if (message.startsWith("Stage=play_start")) playbackAttempts++
+        if (message.startsWith("First frame ms=")) playbackFirstFrames++
         if (message.startsWith("CATALOG_COVER_STATS ")) {
             catalogEmptyCovers += extractField(message, "emptyCovers").toIntOrNull() ?: 0
             catalogHttpCovers += extractField(message, "httpCovers").toIntOrNull() ?: 0
