@@ -59,7 +59,7 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Build Core PR #20 candidate AAR from the pinned source SHA
+      - name: Build and verify Core main candidate AAR from a pinned source SHA
         run: bash scripts/fetch-core-spade-pr20-aar.sh
 
       - name: Unit tests
@@ -71,7 +71,7 @@ jobs:
       - name: Upload debug APKs
         uses: actions/upload-artifact@v4
         with:
-          name: beixiaoguo-android-build17-kaixinguo-ui-rust-core
+          name: beixiaoguo-android-build18-kaixinguo-ui-rust-core-main
           if-no-files-found: error
           retention-days: 14
           path: |
