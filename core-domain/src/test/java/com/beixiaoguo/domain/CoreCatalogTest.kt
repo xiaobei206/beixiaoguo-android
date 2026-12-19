@@ -151,6 +151,16 @@ class CoreCatalogTest {
         assertTrue(error is IllegalStateException)
     }
 
+    @Test fun searchPageParserKeepsValidItemsWhenHasMoreLacksCursor() {
+        val page = CatalogSearchPayloadParser.parsePage(
+            """{"items":[{"id":"99","title":"有结果无游标"}],"has_more":true,"cursor":""}"""
+        )
+        assertEquals(1, page.items.size)
+        assertEquals("99", page.items.single().id)
+        assertFalse(page.hasMore)
+        assertEquals("", page.cursor)
+    }
+
     @Test fun searchPageParserSkipsEmptyOuterArraysForNestedUsableShortPlayResults() {
         val page = CatalogSearchPayloadParser.parsePage(
             """{"items":[],"data":{"items":[],"result":{"series_list":[{"series_id_str":"723","video_title":"嵌套可用结果","cover_url":"https://img.invalid/723.jpg"},{"series_id":"724","series_title":"第二部结果"}],"cursor":"12","has_more":true}}}"""
