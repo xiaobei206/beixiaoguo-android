@@ -689,6 +689,7 @@ fun MineScreen(
     onOpenPlaybackLab: () -> Unit = {},
     onCheckUpdates: () -> Unit = {},
     onRequestResetAnonymousDevice: () -> Unit = {},
+    onOpenDiagnosticsCenter: () -> Unit = {},
     onOpenAbout: () -> Unit = {},
     receivingHandoff: Boolean = false,
     onToggleReceivingHandoff: (Boolean) -> Unit = {},
@@ -754,6 +755,10 @@ fun MineScreen(
                     Icon(Icons.Filled.MoreVert, contentDescription = "更多")
                 }
                 DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
+                    DropdownMenuItem(
+                        text = { Text("诊断中心（一键体检 / 精简导出）") },
+                        onClick = { menuExpanded = false; onOpenDiagnosticsCenter() },
+                    )
                     DropdownMenuItem(
                         text = { Text("播放实验室") },
                         onClick = { menuExpanded = false; onOpenPlaybackLab() },
