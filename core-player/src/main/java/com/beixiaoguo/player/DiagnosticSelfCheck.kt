@@ -181,7 +181,8 @@ object DiagnosticSelfCheck {
             } finally {
                 // Do not tear down a proxy that was already active before the check (it may
                 // belong to current playback). Stop only a proxy this health probe activated.
-                if (stopProxyAfterCheck) {
+                if (!proxyWasActiveBefore &&
+                    (stopProxyAfterCheck || isMediaProxyActive(runCatching { client.mediaProxyStatus() }.getOrDefault("")))) {
                     runCatching { client.stopMediaProxy() }
                         .onFailure { PlaybackDiagnostics.record("SELF_CHECK_PROXY_CLEANUP_FAILED type=" + it.javaClass.simpleName) }
                     PlaybackDiagnostics.record("SELF_CHECK_PROXY_CLEANUP stopped=true")
@@ -245,7 +246,7 @@ object DiagnosticSelfCheck {
     }
 
     private fun findLoopbackUrl(rawStatus: String): String? {
-        val pattern = Regex("""https?://(?:127\\.0\\.0\\.1|localhost|\\[::1\\]):[0-9]{1,5}(?:/[^\\s\"']*)?""")
+        val pattern = Regex("""https?://(?:127\.0\.0\.1|localhost|\[::1\]):[0-9]{1,5}(?:/[^\s"']*)?""")
         return pattern.find(rawStatus)?.value?.trimEnd(',', ';', ')', ']')
     }
 
