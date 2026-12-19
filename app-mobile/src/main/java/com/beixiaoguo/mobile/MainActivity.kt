@@ -311,7 +311,7 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
                 feedCursor = cursor
                 feedHasMore = hasMore
                 attempts++
-            } while (collected.isEmpty() && hasMore && attempts < 2)
+            } while (HomeFeedRefreshPolicy.shouldFetchAnotherPage(collected.size, hasMore, attempts))
 
             if (feed.isEmpty()) feedError = "推荐接口暂未返回可展示作品"
             PlaybackDiagnostics.record("FEED_REFRESH_DONE channel=" + channel + "; attempts=" + attempts +
