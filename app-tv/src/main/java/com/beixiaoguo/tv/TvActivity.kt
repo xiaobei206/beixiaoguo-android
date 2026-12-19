@@ -91,6 +91,11 @@ import com.beixiaoguo.domain.WorkDetail
 import com.beixiaoguo.player.CorePlaybackEngine
 import com.beixiaoguo.player.DanmakuOverlayView
 import com.beixiaoguo.player.DecoderCapabilities
+import com.beixiaoguo.player.DiagnosticExportMode
+import com.beixiaoguo.player.DiagnosticLanDiscovery
+import com.beixiaoguo.player.DiagnosticLanSender
+import com.beixiaoguo.player.DiagnosticPeer
+import com.beixiaoguo.player.DiagnosticSelfCheck
 import com.beixiaoguo.player.PlaybackDiagnostics
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -114,7 +119,7 @@ private fun TvRoot(lifecycleOwner: LifecycleOwner) {
     val context = LocalContext.current
     val core = remember { CoreClientProvider.get(context) }
     val library = remember { LocalLibraryStore(context) }
-    val repository = remember { CoreCatalogRepository(core, library) }
+    val repository = remember { CoreCatalogRepository(core, library, PlaybackDiagnostics::record) }
     val engine = remember { CorePlaybackEngine(context, core) }
     val playback by engine.state.collectAsState()
     val scope = rememberCoroutineScope()
@@ -132,6 +137,10 @@ private fun TvRoot(lifecycleOwner: LifecycleOwner) {
     var lastControlsInteractionMs by remember { mutableLongStateOf(0L) }
     var showDecoderDialog by rememberSaveable { mutableStateOf(false) }
     var decoderReportText by remember { mutableStateOf("") }
+    var tvDiagBusy by remember { mutableStateOf(false) }
+    var tvDiagStatus by remember { mutableStateOf("") }
+    var tvDiagPeers by remember { mutableStateOf<List<DiagnosticPeer>>(emptyList()) }
+    val tvDiagDiscovery = remember(context) { DiagnosticLanDiscovery(context) }
     var showSearch by rememberSaveable { mutableStateOf(false) }
     var showSaved by rememberSaveable { mutableStateOf(false) }
     var showEpisodes by rememberSaveable { mutableStateOf(false) }
@@ -737,25 +746,81 @@ private fun TvRoot(lifecycleOwner: LifecycleOwner) {
                 OutlinedButton(
                     onClick = {
                         PlaybackDiagnostics.record("TV user opened decoder report")
-                        decoderReportText = DecoderCapabilities.report() + "\n\n" + PlaybackDiagnostics.report()
+                        decoderReportText = PlaybackDiagnostics.buildReport(context, DiagnosticExportMode.COMPACT, engine.diagnosticsSnapshot())
                         showDecoderDialog = true
                     },
                     modifier = Modifier.padding(top = 8.dp)
-                ) { Text("解码器与播放诊断") }
+                ) { Text("TV 诊断中心（体检 / 发送到手机）") }
             }
         }
+    }
+
+    DisposableEffect(showDecoderDialog) {
+        if (showDecoderDialog) tvDiagDiscovery.start { tvDiagPeers = it } else tvDiagDiscovery.stop()
+        onDispose { tvDiagDiscovery.stop() }
     }
 
     if (showDecoderDialog) {
         AlertDialog(
             onDismissRequest = { showDecoderDialog = false },
-            title = { Text("TV 解码器与脱敏诊断") },
+            title = { Text("TV 诊断中心（精简模式）") },
             text = {
-                Text(
-                    decoderReportText,
-                    Modifier.heightIn(max = 460.dp).verticalScroll(rememberScrollState()),
-                    style = MaterialTheme.typography.bodySmall
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(enabled = !tvDiagBusy, onClick = {
+                            tvDiagBusy = true
+                            tvDiagStatus = "正在执行 6 项只读体检…"
+                            scope.launch {
+                                val result = runCatching {
+                                    DiagnosticSelfCheck.run(context, core, repository) { tvDiagStatus = it }
+                                }
+                                tvDiagBusy = false
+                                tvDiagStatus = result.fold(
+                                    { "体检完成：" + it.summary },
+                                    { "体检异常：" + it.javaClass.simpleName + ": " + it.message.orEmpty().take(100) },
+                                )
+                                decoderReportText = PlaybackDiagnostics.buildReport(
+                                    context, DiagnosticExportMode.COMPACT, engine.diagnosticsSnapshot()
+                                )
+                            }
+                        }) { Text(if (tvDiagBusy) "体检中…" else "一键全面体检") }
+                    }
+                    tvDiagPeers.forEach { peer ->
+                        Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text(peer.label, style = MaterialTheme.typography.bodySmall)
+                                Text(peer.host + ":" + peer.port, style = MaterialTheme.typography.labelSmall)
+                            }
+                            TextButton(enabled = !tvDiagBusy, onClick = {
+                                tvDiagBusy = true
+                                val report = PlaybackDiagnostics.buildReport(
+                                    context, DiagnosticExportMode.COMPACT, engine.diagnosticsSnapshot()
+                                )
+                                scope.launch {
+                                    val result = runCatching {
+                                        DiagnosticLanSender.send(peer, "贝小果 TV", "0.1.22", report)
+                                    }
+                                    tvDiagBusy = false
+                                    tvDiagStatus = result.fold(
+                                        { if (it.first) "已发送到 " + peer.label + "：" + it.second else "接收端拒绝：" + it.second },
+                                        { "发送失败：" + it.javaClass.simpleName + ": " + it.message.orEmpty().take(100) },
+                                    )
+                                }
+                            }) { Text("发送到手机") }
+                        }
+                    }
+                    if (tvDiagPeers.isEmpty()) {
+                        Text("打开手机「我的 → 接收诊断」，同一局域网设备会出现在这里。", style = MaterialTheme.typography.bodySmall)
+                    }
+                    if (tvDiagStatus.isNotBlank()) {
+                        Text(tvDiagStatus, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                    }
+                    Text(
+                        decoderReportText,
+                        Modifier.heightIn(max = 380.dp).verticalScroll(rememberScrollState()),
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
             },
             confirmButton = { TextButton(onClick = { showDecoderDialog = false }) { Text("关闭") } }
         )
