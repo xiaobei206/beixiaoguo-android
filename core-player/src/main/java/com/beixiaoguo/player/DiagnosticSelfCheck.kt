@@ -113,8 +113,8 @@ object DiagnosticSelfCheck {
                 val state = if (comparison.startsWith("OK")) "WARN" else "FAIL"
                 state to "scheme=http host=" + host + " ext=" + ext + "; HTTP probe=" + primary + "; HTTPS comparison=" + comparison
             } else {
-                (if (primary.startsWith("OK")) "PASS" else "FAIL") + "" to
-                    ("scheme=" + scheme + " host=" + host + " ext=" + ext + "; " + primary)
+                val state = if (primary.startsWith("OK")) "PASS" else "FAIL"
+                state to ("scheme=" + scheme + " host=" + host + " ext=" + ext + "; " + primary)
             }
         }
 
