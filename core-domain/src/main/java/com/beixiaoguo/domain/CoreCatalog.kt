@@ -1357,6 +1357,7 @@ class CoreCatalogRepository(
                 shortRankCursors["$groupId|${requestedOffset + items.size}"] = nextCursor
             }
             RankPage(items, effectiveHasMore, requestedOffset + items.size).also { page ->
+                diagnosticCoverStats("rank", page.items.map { it.card })
                 diagnostic("CATALOG_RANK_ROWS_DONE elapsedMs=" +
                     (android.os.SystemClock.elapsedRealtime() - started) + "; rows=" +
                     page.items.size + "; firstTitle=" + (page.items.firstOrNull()?.card?.title ?: "") +
