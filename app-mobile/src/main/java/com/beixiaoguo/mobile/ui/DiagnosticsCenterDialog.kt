@@ -54,6 +54,7 @@ import com.beixiaoguo.player.DiagnosticLanSender
 import com.beixiaoguo.player.DiagnosticPeer
 import com.beixiaoguo.player.DiagnosticSelfCheck
 import com.beixiaoguo.player.PlaybackDiagnostics
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Locale
 
@@ -89,6 +90,12 @@ internal fun DiagnosticsCenterDialog(
     }
 
     LaunchedEffect(mode) { refreshPreview() }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(1_000)
+            overview = PlaybackDiagnostics.healthOverview()
+        }
+    }
     DisposableEffect(showLanPeers) {
         if (showLanPeers) discovery.start { lanPeers = it } else discovery.stop()
         onDispose { discovery.stop() }
