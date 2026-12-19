@@ -348,6 +348,12 @@ object DiagnosticSelfCheck {
             }
             val status = connection.responseCode
             val contentType = connection.contentType.orEmpty().substringBefore(';').trim()
+            val finalUrl = connection.url
+            val finalScheme = finalUrl.protocol.orEmpty().lowercase(Locale.ROOT)
+            val finalHost = finalUrl.host.orEmpty().lowercase(Locale.ROOT)
+            val original = URL(rawUrl)
+            val redirected = finalUrl.toExternalForm() != original.toExternalForm()
+            val redirectInfo = " finalScheme=" + finalScheme + " finalHost=" + finalHost + " redirected=" + redirected
             val stream = if (status >= 400) connection.errorStream else runCatching { connection.inputStream }.getOrNull()
             val bytes = stream?.use { input ->
                 val output = ByteArrayOutputStream()
@@ -363,12 +369,14 @@ object DiagnosticSelfCheck {
             } ?: ByteArray(0)
             val magic = bytes.take(12).joinToString("") { "%02x".format(it.toInt() and 0xff) }
             if (status !in 200..299 || bytes.isEmpty()) {
-                return "HTTP_" + status + " type=" + contentType + " bytes=" + bytes.size + " magic=" + magic
+                return "HTTP_" + status + " type=" + contentType + redirectInfo +
+                    " bytes=" + bytes.size + " magic=" + magic
             }
             val decoded = decodeImage(bytes)
-            if (decoded.startsWith("DECODED")) "OK http=" + status + " type=" + contentType +
+            if (decoded.startsWith("DECODED")) "OK http=" + status + " type=" + contentType + redirectInfo +
                 " bytes=" + bytes.size + " magic=" + magic + " " + decoded
-            else "DECODE_FAIL http=" + status + " type=" + contentType + " bytes=" + bytes.size + " magic=" + magic + " " + decoded
+            else "DECODE_FAIL http=" + status + " type=" + contentType + redirectInfo +
+                " bytes=" + bytes.size + " magic=" + magic + " " + decoded
         } catch (error: Throwable) {
             "ERR " + error.javaClass.simpleName + ":" + (error.message ?: "").take(160)
         } finally {
