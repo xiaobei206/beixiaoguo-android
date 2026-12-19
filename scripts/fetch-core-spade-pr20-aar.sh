@@ -46,7 +46,7 @@ export ANDROID_HOME="$SDK_ROOT"
 export ANDROID_SDK_ROOT="$SDK_ROOT"
 export ANDROID_NDK_VERSION="$NDK_VERSION"
 
-echo "Building the Android AAR for Debug Build 18 from Core main candidate source $CORE_SHA..."
+echo "Building the Android AAR for Debug Build 20 from Core main candidate source $CORE_SHA..."
 bash "$CORE_SOURCE_DIR/bindings/android/build-aar.sh"
 
 AAR_SOURCE="$CORE_SOURCE_DIR/bindings/android/beixiaoguo-core/build/outputs/aar/beixiaoguo-core-release.aar"
