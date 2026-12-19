@@ -440,7 +440,7 @@ object PlaybackDiagnostics {
                     }
                 }
                 appendLine("Device=" + Build.MANUFACTURER + " " + Build.MODEL + "; Android=" + Build.VERSION.RELEASE + "; API=" + Build.VERSION.SDK_INT)
-                appendLine("SupportedAbis=" + Build.SUPPORTED_ABIS.joinToString(",") + "; HeapMaxMB=" + Runtime.getRuntime().maxMemory() / (1024 * 1024))
+                appendLine("SupportedAbis=" + (Build.SUPPORTED_ABIS?.joinToString(",") ?: "unknown") + "; HeapMaxMB=" + Runtime.getRuntime().maxMemory() / (1024 * 1024))
                 appendLine("CoreSourceSHA=" + coreSha + "; ABI=1; Session=" + sessionPrefix)
                 appendLine("Decoders=" + runCatching { DecoderCapabilities.summary() }.getOrDefault("unavailable"))
                 appendLine()
