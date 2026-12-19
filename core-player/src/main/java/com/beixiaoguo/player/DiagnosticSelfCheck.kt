@@ -157,20 +157,26 @@ object DiagnosticSelfCheck {
                     // probe, then validate a single 1 KiB Range request against that URL.
                     // The finally block stops it even if the probe or later parsing fails.
                     val startedRaw = client.startMediaProxy(selectedUrl)
-                    val started = JSONObject(startedRaw)
-                    proxyActiveAfter = started.optBoolean("active", false)
+                    val startedRoot = JSONObject(startedRaw)
+                    val started = startedRoot.optJSONObject("data") ?: startedRoot
+                    proxyActiveAfter = started.optBoolean("active", startedRoot.optBoolean("active", false))
                     stopProxyAfterCheck = proxyActiveAfter
-                    val loopbackUrl = started.optString("url").takeIf { it.isNotBlank() }
-                    val capability = started.optJSONObject("headers")
-                        ?.let { headers ->
-                            val keys = headers.keys()
-                            var value = ""
-                            while (keys.hasNext()) {
-                                val key = keys.next()
-                                if (key.equals("X-BXG-Capability", ignoreCase = true)) value = headers.optString(key)
-                            }
-                            value
-                        }.orEmpty()
+                    val loopbackUrl = listOf("url", "proxy_url", "proxyUrl", "local_url", "localUrl", "stream_url", "streamUrl")
+                        .asSequence()
+                        .map { key -> started.optString(key).ifBlank { startedRoot.optString(key) } }
+                        .firstOrNull { it.isNotBlank() }
+                    val headersObject = started.optJSONObject("headers")
+                        ?: startedRoot.optJSONObject("headers")
+                        ?: JSONObject()
+                    val capability = headersObject.let { headers ->
+                        val keys = headers.keys()
+                        var value = ""
+                        while (keys.hasNext()) {
+                            val key = keys.next()
+                            if (key.equals("X-BXG-Capability", ignoreCase = true)) value = headers.optString(key)
+                        }
+                        value
+                    }
                     proxyRange = if (!proxyActiveAfter || loopbackUrl == null) {
                         "FAIL(proxy start returned no loopback URL)"
                     } else {
@@ -256,8 +262,10 @@ object DiagnosticSelfCheck {
         }
     }
 
-    private fun isMediaProxyActive(rawStatus: String): Boolean =
-        runCatching { JSONObject(rawStatus).optBoolean("active", false) }.getOrDefault(false)
+    private fun isMediaProxyActive(rawStatus: String): Boolean = runCatching {
+        val root = JSONObject(rawStatus)
+        (root.optJSONObject("data") ?: root).optBoolean("active", root.optBoolean("active", false))
+    }.getOrDefault(false)
 
     private fun isLoopbackUrl(rawUrl: String): Boolean {
         val host = runCatching { URL(rawUrl).host.lowercase(Locale.ROOT) }.getOrDefault("")
