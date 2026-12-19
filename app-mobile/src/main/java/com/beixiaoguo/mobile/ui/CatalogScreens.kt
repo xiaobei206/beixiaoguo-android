@@ -116,6 +116,7 @@ fun RankScreen(
     var hasMore by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(false) }
     var loadingMore by remember { mutableStateOf(false) }
+    var loadMoreFailed by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
 
     fun loadTabs() {
@@ -150,6 +151,7 @@ fun RankScreen(
         rows = emptyList()
         nextOffset = 0
         hasMore = false
+        loadMoreFailed = false
         runCatching { repository.rankRows(selectedGroupId, 0) }
             .onSuccess { page ->
                 rows = page.items
@@ -161,20 +163,25 @@ fun RankScreen(
     }
 
     val gridState = rememberLazyGridState()
-    LaunchedEffect(gridState, selectedGroupId, hasMore, nextOffset) {
+    LaunchedEffect(gridState, selectedGroupId, hasMore, nextOffset, loadMoreFailed) {
         snapshotFlow {
             val info = gridState.layoutInfo
             (info.visibleItemsInfo.lastOrNull()?.index ?: -1) to info.totalItemsCount
         }.collect { (last, total) ->
-            if (!loading && !loadingMore && hasMore && rows.isNotEmpty() && last >= total - 8) {
+            if (!loading && !loadingMore && !loadMoreFailed && hasMore && rows.isNotEmpty() && last >= total - 8) {
                 loadingMore = true
                 runCatching { repository.rankRows(selectedGroupId, nextOffset) }
                     .onSuccess { page ->
                         rows = (rows + page.items).distinctBy { it.card.hardKey }
                         nextOffset = page.nextOffset
                         hasMore = page.hasMore
+                        error = ""
+                        loadMoreFailed = false
                     }
-                    .onFailure { error = it.message ?: "榜单续页失败，请稍后重试" }
+                    .onFailure {
+                        error = it.message ?: "榜单续页失败，请稍后重试"
+                        loadMoreFailed = true
+                    }
                 loadingMore = false
             }
         }
@@ -238,6 +245,14 @@ fun RankScreen(
                             onToggleFavorite = { onToggleFavorite(item.card) },
                         )
                     }
+                    if (loadMoreFailed) {
+                        fullLine("more-error") {
+                            Row(Modifier.fillMaxWidth().padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Text(error.ifBlank { "榜单续页失败" }, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                                TextButton(onClick = { error = ""; loadMoreFailed = false }) { Text("重试续页") }
+                            }
+                        }
+                    }
                     if (loadingMore) {
                         fullLine("more") {
                             Box(Modifier.fillMaxWidth().padding(vertical = 18.dp), contentAlignment = Alignment.Center) {
@@ -267,6 +282,7 @@ fun NewReleasesScreen(
     var cursor by remember { mutableStateOf("") }
     var hasMore by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(false) }
+    var loadMoreFailed by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
 
     fun load(date: String, reset: Boolean) {
@@ -274,6 +290,7 @@ fun NewReleasesScreen(
         scope.launch {
             loading = true
             error = ""
+            if (reset) loadMoreFailed = false
             runCatching { repository.newReleasePage(date, if (reset) "" else cursor) }
                 .onSuccess { page ->
                     entries = if (reset) page.items else (entries + page.items).distinctBy { it.card.hardKey }
@@ -281,8 +298,12 @@ fun NewReleasesScreen(
                     if (selectedDate.isBlank()) selectedDate = page.date
                     cursor = page.cursor
                     hasMore = page.hasMore && page.cursor.isNotBlank()
+                    loadMoreFailed = false
                 }
-                .onFailure { error = it.message ?: "新剧日历加载失败" }
+                .onFailure {
+                    error = it.message ?: "新剧日历加载失败"
+                    if (!reset) loadMoreFailed = true
+                }
             loading = false
         }
     }
@@ -290,12 +311,12 @@ fun NewReleasesScreen(
     LaunchedEffect(Unit) { if (entries.isEmpty()) load(selectedDate, true) }
 
     val gridState = rememberLazyGridState()
-    LaunchedEffect(gridState, hasMore, selectedDate, cursor) {
+    LaunchedEffect(gridState, hasMore, selectedDate, cursor, loadMoreFailed) {
         snapshotFlow {
             val info = gridState.layoutInfo
             (info.visibleItemsInfo.lastOrNull()?.index ?: -1) to info.totalItemsCount
         }.collect { (last, total) ->
-            if (!loading && hasMore && entries.isNotEmpty() && last >= total - 8) {
+            if (!loading && !loadMoreFailed && hasMore && entries.isNotEmpty() && last >= total - 8) {
                 load(selectedDate, false)
             }
         }
@@ -315,6 +336,7 @@ fun NewReleasesScreen(
                                 selectedDate = d
                                 cursor = ""
                                 entries = emptyList()
+                                loadMoreFailed = false
                                 load(d, true)
                             }
                         }
@@ -345,6 +367,14 @@ fun NewReleasesScreen(
                             onClick = { onOpenSeries(entry.card) },
                             onToggleFavorite = { onToggleFavorite(entry.card) },
                         )
+                    }
+                    if (loadMoreFailed) {
+                        fullLine("more-error") {
+                            Row(Modifier.fillMaxWidth().padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Text(error.ifBlank { "新剧续页失败" }, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                                TextButton(onClick = { error = ""; loadMoreFailed = false }) { Text("重试续页") }
+                            }
+                        }
                     }
                     if (loading && entries.isNotEmpty()) {
                         fullLine("more") {
