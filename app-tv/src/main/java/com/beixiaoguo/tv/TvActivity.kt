@@ -101,6 +101,8 @@ import kotlin.math.roundToInt
 class TvActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        PlaybackDiagnostics.initialize(applicationContext)
+        CoreClientProvider.setDiagnosticSink(PlaybackDiagnostics::record)
         window.statusBarColor = android.graphics.Color.BLACK
         window.navigationBarColor = android.graphics.Color.BLACK
         setContent { MaterialTheme(colorScheme = darkColorScheme()) { TvRoot(lifecycleOwner = this@TvActivity) } }
@@ -279,7 +281,20 @@ private fun TvRoot(lifecycleOwner: LifecycleOwner) {
                     showSearch = false
                     showSaved = false
                     val progress = library.progress(card)
-                    engine.play(detail, progress?.episodeIndex ?: 0, progress?.positionMs ?: 0L)
+                    val firstPlayable = detail.episodes.indexOfFirst { it.playable || !it.playabilityKnown }
+                    val targetEpisode = progress?.episodeIndex?.takeIf { index ->
+                        detail.episodes.getOrNull(index)?.let { it.playable || !it.playabilityKnown } == true
+                    } ?: firstPlayable
+                    if (targetEpisode < 0) {
+                        error = "该作品没有可播放分集"
+                        return@onSuccess
+                    }
+                    val duration = detail.episodes.getOrNull(targetEpisode)?.durationMs ?: 0L
+                    val rawPosition = progress?.takeIf { it.episodeIndex == targetEpisode }?.positionMs ?: 0L
+                    val safePosition = if (rawPosition <= 3_000L ||
+                        (duration > 6_000L && rawPosition >= duration - 3_000L)
+                    ) 0L else (rawPosition - 3_000L).coerceAtLeast(0L)
+                    engine.play(detail, targetEpisode, safePosition)
                 }
                 .onFailure { error = it.message ?: "作品详情加载失败" }
         }
