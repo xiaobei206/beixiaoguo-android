@@ -94,6 +94,7 @@ fun FeedScreen(
     libraryRevision: Int,
     onRetryRefresh: () -> Unit,
     onRetryPlayback: (WorkCard) -> Unit,
+    onOpenDiagnostics: () -> Unit,
     onOpenSeries: (WorkCard) -> Unit,
     onOpenFullscreenPlayer: (WorkCard) -> Unit,
     onToggleFavorite: (WorkCard) -> Unit,
@@ -419,6 +420,7 @@ fun FeedScreen(
                 )
             }
             TextButton(onClick = onRefreshFeed) { Text("换一批") }
+            TextButton(onClick = onOpenDiagnostics) { Text("诊断") }
         }
     }
 }
