@@ -373,7 +373,7 @@ object PlaybackDiagnostics {
     private fun extractField(line: String, name: String): String {
         // Match an actual semicolon-delimited field, not a substring inside another
         // value (e.g. the "bytes=" inside rangeRequest=bytes=0-65535).
-        val pattern = Regex("(?:^|;\\s*)" + Regex.escape(name) + "=([^;\\r\\n]*)")
+        val pattern = Regex("(?:^|[;\\s])" + Regex.escape(name) + "=([^;\\r\\n]*)")
         return pattern.find(line)?.groupValues?.getOrNull(1)?.trim().orEmpty()
     }
 
