@@ -434,10 +434,11 @@ object PlaybackDiagnostics {
     ): String {
         val app = context?.applicationContext ?: appContext
         val coreSha = app?.let { coreSourceSha(it) } ?: "unknown"
+        val packageName = runCatching { app?.packageName }.getOrNull().orEmpty().ifBlank { "unknown" }
         val raw = synchronized(lock) {
             buildString {
                 appendLine("=== BEIXIAOGUO DIAGNOSTIC REPORT v1 ===")
-                appendLine("app=beixiaoguo-android; mode=" + mode.id + "; maxBytes=" + mode.maxBytes)
+                appendLine("app=" + packageName + "; mode=" + mode.id + "; maxBytes=" + mode.maxBytes)
                 appendLine("GeneratedAt=" + SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSZ", Locale.ROOT).format(Date()))
                 if (app != null) {
                     appendLine("Package=" + app.packageName)
