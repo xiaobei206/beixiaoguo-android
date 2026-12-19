@@ -27,6 +27,7 @@ class DiagnosticEngineTest {
         val report = PlaybackDiagnostics.buildReport(null, DiagnosticExportMode.COMPACT)
         assertTrue(report.contains("=== BEIXIAOGUO DIAGNOSTIC REPORT v1 ==="))
         assertTrue(report.contains("ok=200"))
+        assertTrue(report.contains("bytes=13107200"))
         assertTrue(report.toByteArray(Charsets.UTF_8).size <= DiagnosticExportMode.COMPACT.maxBytes)
     }
 
