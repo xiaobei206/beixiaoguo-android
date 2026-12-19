@@ -42,6 +42,11 @@ data class TvHandoffPayload(
     val seriesId: String,
     val episode: Int,
     val positionMs: Long,
+    val seriesTitle: String = "",
+    val senderName: String = "",
+    val senderDeviceId: String = "",
+    val senderDeviceType: String = "phone",
+    val senderPlatform: String = "android",
 ) {
     fun toJson(transferId: String, targetDeviceId: String) = JSONObject()
         .put("protocol", PROTOCOL_VERSION)
@@ -49,6 +54,11 @@ data class TvHandoffPayload(
         .put("transferId", transferId)
         .put("targetDeviceId", targetDeviceId)
         .put("seriesId", seriesId)
+        .put("seriesTitle", seriesTitle.replace('\r', ' ').replace('\n', ' ').take(120))
+        .put("senderName", senderName.replace('\r', ' ').replace('\n', ' ').take(60))
+        .put("senderDeviceId", senderDeviceId.take(80))
+        .put("senderDeviceType", senderDeviceType.take(24))
+        .put("senderPlatform", senderPlatform.take(24))
         .put("episode", episode)
         .put("positionMs", positionMs.coerceAtLeast(0L))
 
@@ -167,8 +177,11 @@ class TvDiscovery(context: Context) {
             value.trimEnd('.').lowercase()
     }
 
-    private val manager = context.applicationContext.getSystemService(Context.NSD_SERVICE) as NsdManager
+    private val appContext = context.applicationContext
+    private val manager = appContext.getSystemService(Context.NSD_SERVICE) as NsdManager
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val selfDeviceId = appContext.getSharedPreferences("phone_handoff_receiver", Context.MODE_PRIVATE)
+        .getString("device_id", "").orEmpty().trim()
     private val devices = ConcurrentHashMap<String, TvDevice>()
     private val discoveryListeners = ConcurrentHashMap<String, NsdManager.DiscoveryListener>()
     private val failedServiceTypes = ConcurrentHashMap.newKeySet<String>()
@@ -296,22 +309,25 @@ class TvDiscovery(context: Context) {
                     if (host != null && shouldPublish) {
                         val phone = isPhoneService(info.serviceType)
                         val deviceId = attribute(info, "deviceid").ifBlank { info.serviceName }
-                        val device = TvDevice(
-                            deviceId = deviceId,
-                            displayName = RelayDeviceNames.discoveredDisplayName(
-                                attribute(info, "label"), attribute(info, "manufacturer"),
-                                attribute(info, "model"), phone, info.serviceName,
-                            ),
-                            manufacturer = attribute(info, "manufacturer"),
-                            model = attribute(info, "model"),
-                            shortCode = attribute(info, "code"),
-                            serviceName = info.serviceName,
-                            host = host,
-                            port = info.port,
-                            isPhone = phone,
-                        )
-                        devices[device.key] = device
-                        publish(runGen)
+                        val isSelfPhone = phone && selfDeviceId.isNotBlank() && deviceId == selfDeviceId
+                        if (!isSelfPhone) {
+                            val device = TvDevice(
+                                deviceId = deviceId,
+                                displayName = RelayDeviceNames.discoveredDisplayName(
+                                    attribute(info, "label"), attribute(info, "manufacturer"),
+                                    attribute(info, "model"), phone, info.serviceName,
+                                ),
+                                manufacturer = attribute(info, "manufacturer"),
+                                model = attribute(info, "model"),
+                                shortCode = attribute(info, "code"),
+                                serviceName = info.serviceName,
+                                host = host,
+                                port = info.port,
+                                isPhone = phone,
+                            )
+                            devices[device.key] = device
+                            publish(runGen)
+                        }
                     }
                     finishAndPump(sourceKey, runGen)
                 }
