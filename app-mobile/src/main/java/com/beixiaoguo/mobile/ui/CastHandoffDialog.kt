@@ -35,6 +35,7 @@ import com.beixiaoguo.mobile.cast.TvHandoffClient
 import com.beixiaoguo.mobile.cast.TvHandoffException
 import com.beixiaoguo.mobile.cast.TvHandoffPayload
 import com.beixiaoguo.mobile.cast.TvHandoffResultRecord
+import com.beixiaoguo.mobile.cast.RelayDeviceNames
 import com.beixiaoguo.player.PlaybackSnapshot
 import kotlinx.coroutines.launch
 
@@ -43,6 +44,8 @@ internal fun CastHandoffDialog(
     context: Context,
     detail: WorkDetail,
     playback: PlaybackSnapshot,
+    onPauseLocal: () -> Unit = {},
+    onResumeLocal: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val appContext = context.applicationContext
@@ -90,10 +93,25 @@ internal fun CastHandoffDialog(
                                 val target = device
                                 sendingKey = target.key
                                 resultMessage = ""
+                                val duration = playback.durationMs.coerceAtLeast(0L)
+                                val rawPosition = playback.positionMs.coerceAtLeast(0L)
+                                val handoffPosition = if (duration > 2_000L && rawPosition >= duration - 1_500L) {
+                                    duration - 2_000L
+                                } else {
+                                    rawPosition
+                                }
+                                val wasPlaying = playback.isPlaying
+                                if (wasPlaying) onPauseLocal()
+                                val identityPrefs = appContext.getSharedPreferences("phone_handoff_receiver", Context.MODE_PRIVATE)
                                 val payload = TvHandoffPayload(
                                     seriesId = detail.card.id,
                                     episode = (playback.episodeIndex + 1).coerceAtLeast(1),
-                                    positionMs = playback.positionMs.coerceAtLeast(0L)
+                                    positionMs = handoffPosition.coerceAtLeast(0L),
+                                    seriesTitle = detail.card.title,
+                                    senderName = RelayDeviceNames.currentPhoneModel(),
+                                    senderDeviceId = identityPrefs.getString("device_id", "").orEmpty(),
+                                    senderDeviceType = if (appContext.resources.configuration.smallestScreenWidthDp >= 600) "tablet" else "phone",
+                                    senderPlatform = "android",
                                 )
                                 payload.save(appContext)
                                 scope.launch {
@@ -109,13 +127,16 @@ internal fun CastHandoffDialog(
                                             val message = reply.message.ifBlank { "目标设备拒绝接力" }
                                             resultMessage = target.displayName + " 拒绝接力：" + message
                                             TvHandoffResultRecord.save(appContext, target.displayName, payload, false, false, message)
+                                            if (wasPlaying) onResumeLocal()
                                         }
                                     } catch (error: TvHandoffException) {
                                         resultMessage = error.message ?: "接力请求失败"
-                                        TvHandoffResultRecord.save(appContext, target.displayName, payload, false, false, resultMessage)
+                                        TvHandoffResultRecord.save(appContext, target.displayName, payload, false, error.outcomeUnknown, resultMessage)
+                                        if (wasPlaying && !error.outcomeUnknown) onResumeLocal()
                                     } catch (error: Exception) {
                                         resultMessage = error.message ?: "接力请求失败"
                                         TvHandoffResultRecord.save(appContext, target.displayName, payload, false, false, resultMessage)
+                                        if (wasPlaying) onResumeLocal()
                                     } finally {
                                         sendingKey = null
                                     }
