@@ -2,6 +2,8 @@
 
 package com.beixiaoguo.mobile.ui
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -78,6 +80,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.beixiaoguo.domain.CoreCatalogRepository
 import com.beixiaoguo.domain.HotBoard
+import com.beixiaoguo.domain.LocalLibraryBackupIO
 import com.beixiaoguo.domain.LocalLibraryStore
 import com.beixiaoguo.domain.RankContentTab
 import com.beixiaoguo.domain.RankedWork
@@ -171,7 +174,7 @@ fun RankScreen(
                         nextOffset = page.nextOffset
                         hasMore = page.hasMore
                     }
-                    .onFailure { hasMore = false }
+                    .onFailure { error = it.message ?: "榜单续页失败，请稍后重试" }
                 loadingMore = false
             }
         }
@@ -380,6 +383,8 @@ fun SearchScreen(
     var searchError by remember { mutableStateOf("") }
     var searchJob by remember { mutableStateOf<Job?>(null) }
     var searchGeneration by remember { mutableIntStateOf(0) }
+    var searchHistoryRevision by remember { mutableIntStateOf(0) }
+    val searchHistoryWords = remember(libraryRevision, searchHistoryRevision) { library.searchHistory() }
 
     fun executeSearch(term: String, reset: Boolean = true) {
         val q = term.trim()
@@ -405,15 +410,30 @@ fun SearchScreen(
             try {
                 val page = repository.searchPage(q, cursor, 20)
                 if (requestGeneration != searchGeneration) return@launch
+                var pageItems = page.items
+                var pageCursor = page.cursor
+                var pageHasMore = page.hasMore
+                if (reset && pageItems.isEmpty()) {
+                    val collected = pageItems.toMutableList()
+                    var attempts = 0
+                    while (collected.isEmpty() && pageHasMore && pageCursor.isNotBlank() && attempts < 2) {
+                        if (requestGeneration != searchGeneration) return@launch
+                        val previousCursor = pageCursor
+                        val next = repository.searchPage(q, previousCursor, 20)
+                        collected.addAll(next.items)
+                        pageCursor = next.cursor
+                        pageHasMore = next.hasMore && pageCursor.isNotBlank() && pageCursor != previousCursor
+                        attempts++
+                    }
+                    pageItems = collected.distinctBy { it.hardKey }
+                }
 
-                results = if (reset) page.items else (results + page.items).distinctBy { it.hardKey }
-                searchCursor = page.cursor
-                searchHasMore = page.hasMore
+                results = if (reset) pageItems else (results + pageItems).distinctBy { it.hardKey }
+                searchCursor = pageCursor
+                searchHasMore = pageHasMore
 
-                // Some providers return matching works without poster metadata. Hydrate only
-                // those results and merge by stable work key so query and suggestions stay aligned.
-                if (page.items.any { it.coverUrl.isBlank() }) {
-                    val hydrated = repository.hydrateMissingCovers(page.items)
+                if (pageItems.any { it.coverUrl.isBlank() }) {
+                    val hydrated = repository.hydrateMissingCovers(pageItems)
                     if (requestGeneration == searchGeneration && hydrated.isNotEmpty()) {
                         results = results.map { hydrated[it.hardKey] ?: it }
                     }
@@ -493,7 +513,7 @@ fun SearchScreen(
     ) { padding ->
         Box(Modifier.padding(padding).fillMaxSize()) {
             when {
-                suggestions.isNotEmpty() && router.searchText != router.searchQuery && focused -> {
+                suggestions.isNotEmpty() && router.searchText.isNotBlank() && router.searchText != router.searchQuery -> {
                     LazyColumn(Modifier.fillMaxSize()) {
                         items(suggestions, key = { it }) { item ->
                             Row(
@@ -515,6 +535,21 @@ fun SearchScreen(
                     when {
                         hotLoading && hotBoards.isEmpty() && hotKeywords.isEmpty() -> CenterSpinner()
                         hotBoards.isNotEmpty() -> PosterGrid {
+                            if (searchHistoryWords.isNotEmpty()) {
+                                fullLine("search-history-header") {
+                                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                        Text("搜索历史", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                                        TextButton(onClick = { library.clearSearchHistory(); searchHistoryRevision++ }) { Text("清空") }
+                                    }
+                                }
+                                fullLine("search-history-chips") {
+                                    FilterChipRow(selectedIndex = 0, horizontalPadding = 0.dp) {
+                                        items(searchHistoryWords.take(12), key = { it }) { word ->
+                                            FilterChipPill(word, selected = false) { executeSearch(word, reset = true) }
+                                        }
+                                    }
+                                }
+                            }
                             hotBoards.forEachIndexed { bIdx, board ->
                                 fullLine("hb-$bIdx") {
                                     Text(
@@ -537,13 +572,16 @@ fun SearchScreen(
                             }
                         }
                         else -> {
-                            val historyWords = remember(libraryRevision) { library.searchHistory() }
+                            val historyWords = searchHistoryWords
                             Column(
                                 Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
                                 verticalArrangement = Arrangement.spacedBy(14.dp),
                             ) {
                                 if (historyWords.isNotEmpty()) {
-                                    Text("搜索历史", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                        Text("搜索历史", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                                        TextButton(onClick = { library.clearSearchHistory(); searchHistoryRevision++ }) { Text("清空") }
+                                    }
                                     FilterChipRow(selectedIndex = 0, horizontalPadding = 0.dp) {
                                         items(historyWords.take(12), key = { it }) { word ->
                                             FilterChipPill(word, selected = false) { executeSearch(word, reset = true) }
@@ -641,6 +679,42 @@ fun MineScreen(
     var decoderReport by remember { mutableStateOf("") }
     var exportStatus by remember { mutableStateOf("") }
     var exportBusy by remember { mutableStateOf(false) }
+    var backupStatus by remember { mutableStateOf("") }
+    var backupBusy by remember { mutableStateOf(false) }
+
+    val backupExportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) {
+            backupBusy = true
+            backupStatus = "正在导出本地片单与进度…"
+            scope.launch {
+                val result = runCatching { LocalLibraryBackupIO.exportToUri(context, uri, library) }
+                backupBusy = false
+                backupStatus = result.fold({ "备份已保存。" }, { "备份导出失败：" + (it.message ?: it.javaClass.simpleName) })
+            }
+        }
+    }
+    val backupImportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            backupBusy = true
+            backupStatus = "正在验证并合并备份…"
+            scope.launch {
+                val result = runCatching { LocalLibraryBackupIO.importFromUri(context, uri, library) }
+                backupBusy = false
+                result.onSuccess { summary ->
+                    backupStatus = "备份合并完成：收藏 +" + summary.favoritesAdded + "、追更 +" + summary.followUpsAdded +
+                        "、历史 +" + summary.historyAdded + "、搜索词 +" + summary.searchTermsAdded +
+                        "、进度更新 " + summary.progressUpdated + " 条。"
+                    onRefreshLibrary()
+                }.onFailure {
+                    backupStatus = "备份导入失败：" + (it.message ?: it.javaClass.simpleName)
+                }
+            }
+        }
+    }
 
     PageScaffold(
         title = "我的",
@@ -688,6 +762,16 @@ fun MineScreen(
                         text = { Text("关于贝小果") },
                         onClick = { menuExpanded = false; onOpenAbout() },
                     )
+                    DropdownMenuItem(
+                        text = { Text(if (backupBusy) "正在备份…" else "导出本地片单与进度") },
+                        enabled = !backupBusy,
+                        onClick = { menuExpanded = false; backupExportLauncher.launch("beixiaoguo-library-backup.json") },
+                    )
+                    DropdownMenuItem(
+                        text = { Text(if (backupBusy) "正在备份…" else "导入本地片单与进度") },
+                        enabled = !backupBusy,
+                        onClick = { menuExpanded = false; backupImportLauncher.launch(arrayOf("application/json", "text/plain", "application/octet-stream")) },
+                    )
                     HorizontalDivider()
                     DropdownMenuItem(
                         text = { Text("检测本机视频解码器") },
@@ -726,6 +810,11 @@ fun MineScreen(
         },
     ) {
         PosterGrid {
+            if (backupStatus.isNotBlank()) {
+                fullLine("library-backup-status") {
+                    Text(backupStatus, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(bottom = 4.dp))
+                }
+            }
             if (exportStatus.isNotBlank()) {
                 fullLine("export-status") {
                     Text(
