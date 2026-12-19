@@ -287,40 +287,23 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
         feedError = ""
         feedCursor = ""
         feedHasMore = false
+        PlaybackDiagnostics.record("FEED_REFRESH_START channel=" + channel)
         try {
             val collected = linkedMapOf<String, WorkCard>()
             var cursor = ""
             var hasMore = false
             var attempts = 0
-            var freshCount = 0
-            var publishedFirstPage = false
-            val targetFreshCount = maxOf(12, playbackLabState.activeConfig.homeFeedBufferCount * 2 + 4)
+            // Do not block first paint while filling the prewarm target. Publish the first
+            // non-empty page immediately; only retry once when the first page has no cards.
             do {
                 val previousCursor = cursor
                 val page = repository.discoverPage(channel, cursor)
-                val newItems = page.items.filter { card ->
-                    if (collected.containsKey(card.hardKey)) {
-                        false
-                    } else {
-                        collected[card.hardKey] = card
-                        true
-                    }
-                }
+                page.items.forEach { card -> collected.putIfAbsent(card.hardKey, card) }
 
-                // Show the first successful page immediately. If a later page request
-                // fails, already-loaded cards remain visible rather than becoming a blank feed.
-                if (!publishedFirstPage && collected.isNotEmpty()) {
+                if (collected.isNotEmpty()) {
                     feed = HomeFeedOrdering.shuffle(collected.values.toList(), recentFeedKeys.toSet())
-                    publishedFirstPage = true
-                } else if (publishedFirstPage && newItems.isNotEmpty()) {
-                    val displayedKeys = feed.map { it.hardKey }.toSet()
-                    val append = newItems.filterNot { it.hardKey in displayedKeys }
-                    if (append.isNotEmpty()) {
-                        feed = feed + HomeFeedOrdering.shuffle(
-                            append,
-                            recentFeedKeys.toSet() + displayedKeys,
-                        )
-                    }
+                    PlaybackDiagnostics.record("FEED_REFRESH_PAGE_PUBLISHED channel=" + channel +
+                        "; attempt=" + (attempts + 1) + "; cards=" + feed.size)
                 }
 
                 cursor = page.cursor
@@ -328,10 +311,11 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
                 feedCursor = cursor
                 feedHasMore = hasMore
                 attempts++
-                freshCount = collected.keys.count { it !in recentFeedKeys }
-            } while (hasMore && attempts < 4 && freshCount < targetFreshCount)
+            } while (collected.isEmpty() && hasMore && attempts < 2)
 
             if (feed.isEmpty()) feedError = "推荐接口暂未返回可展示作品"
+            PlaybackDiagnostics.record("FEED_REFRESH_DONE channel=" + channel + "; attempts=" + attempts +
+                "; cards=" + feed.size + "; hasMore=" + feedHasMore)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Throwable) {
@@ -577,9 +561,9 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
     val homeFeedBufferCount = playbackLabState.activeConfig.homeFeedBufferCount
 
     LaunchedEffect(feedChannel, feedRefreshEpoch) {
+        // Never wait for an unmounted VerticalPager while the feed is empty.
         engine.stopForFeedSwitch()
         feed = emptyList()
-        runCatching { pagerState.scrollToPage(0) }
         refreshFeed(feedChannel)
     }
 
@@ -590,9 +574,10 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
     }
 
     // Load before the end of the visible batch, leaving time for the next page and player warmup.
-    LaunchedEffect(feedVisible, pagerState.settledPage, feed.size, feedHasMore, homeFeedBufferCount) {
+    LaunchedEffect(feedVisible, pagerState.settledPage, feed.size, feedHasMore, feedLoading, homeFeedBufferCount) {
         val threshold = (feed.size - maxOf(3, homeFeedBufferCount + 2)).coerceAtLeast(0)
-        if (feedVisible && feed.isNotEmpty() && pagerState.settledPage >= threshold && feedHasMore && !feedLoadingMore) {
+        if (feedVisible && !feedLoading && feed.isNotEmpty() &&
+            pagerState.settledPage >= threshold && feedHasMore && !feedLoadingMore) {
             loadMoreFeed()
         }
     }
@@ -812,6 +797,7 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
                             danmakuEnabled = danmakuEnabled,
                             playerAttachedToFeed = feedVisible,
                             feedChannel = feedChannel,
+                            feedRefreshEpoch = feedRefreshEpoch,
                             onSelectFeedChannel = ::selectFeedChannel,
                             onRefreshFeed = ::refreshFreshBatch,
                             library = library,
