@@ -111,7 +111,7 @@ object DiagnosticSelfCheck {
             val ext = sampleCoverUrl.substringBefore('?').substringAfterLast('.', "").lowercase(Locale.ROOT).take(8)
             val primary = probeImageUrl(sampleCoverUrl)
             if (scheme == "http") {
-                val httpsUrl = "https://" + sampleCoverUrl.removePrefix("http://")
+                val httpsUrl = "https://" + sampleCoverUrl.substringAfter("://")
                 val comparison = probeImageUrl(httpsUrl)
                 val state = if (comparison.startsWith("OK")) "WARN" else "FAIL"
                 state to "scheme=http host=" + host + " ext=" + ext + "; HTTP probe=" + primary + "; HTTPS comparison=" + comparison
