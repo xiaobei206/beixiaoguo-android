@@ -88,6 +88,7 @@ fun FeedScreen(
     danmakuEnabled: Boolean,
     playerAttachedToFeed: Boolean,
     feedChannel: String,
+    feedRefreshEpoch: Int,
     onSelectFeedChannel: (String) -> Unit,
     onRefreshFeed: () -> Unit,
     library: LocalLibraryStore,
@@ -140,6 +141,14 @@ fun FeedScreen(
                 }
             }
             return@Box
+        }
+
+        // This effect is only composed once cards exist, so scrollToPage never waits
+        // for a VerticalPager hidden by the empty-feed return above.
+        LaunchedEffect(feedChannel, feedRefreshEpoch) {
+            if (pagerState.currentPage != 0) {
+                runCatching { pagerState.scrollToPage(0) }
+            }
         }
 
         VerticalPager(
