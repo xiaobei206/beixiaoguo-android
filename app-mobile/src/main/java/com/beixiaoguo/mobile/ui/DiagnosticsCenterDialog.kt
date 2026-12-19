@@ -242,7 +242,18 @@ internal fun DiagnosticsCenterDialog(
                     ) { Text(if (showLanPeers) "收起局域网" else "局域网发送") }
 
                     TextButton(
-                        onClick = { PlaybackDiagnostics.clear(); refreshPreview(); statusText = "已清空本次内存统计与事件环" },
+                        enabled = !busy,
+                        onClick = {
+                            busy = true
+                            PlaybackDiagnostics.clear()
+                            statusText = "正在清空诊断统计与本地日志…"
+                            scope.launch {
+                                PlaybackDiagnostics.flush()
+                                refreshPreview()
+                                busy = false
+                                statusText = "已清空本次统计与本地日志"
+                            }
+                        },
                     ) { Text("清空本次统计") }
                 }
 
