@@ -552,7 +552,13 @@ object PlaybackDiagnostics {
                     if (read > 0) {
                         var begin = 0
                         if (skipped > 0) {
-                            val newline = bytes.indexOf('\n'.code.toByte(), 0, read)
+                            var newline = -1
+                            for (index in 0 until read) {
+                                if (bytes[index] == '\n'.code.toByte()) {
+                                    newline = index
+                                    break
+                                }
+                            }
                             if (newline >= 0) begin = newline + 1
                         }
                         if (begin < read) {
