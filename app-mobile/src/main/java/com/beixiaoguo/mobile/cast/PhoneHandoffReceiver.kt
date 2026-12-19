@@ -271,7 +271,7 @@ class PhoneHandoffReceiver(context: Context) {
 
                 val signalled = latch.await(35, TimeUnit.SECONDS)
                 val result = if (signalled) {
-                    outcome.get() ?: (false to "电视没有返回播放结果")
+                    outcome.get() ?: (false to "接力设备没有返回播放结果")
                 } else {
                     if (completed.compareAndSet(false, true)) false to "播放启动超时，未收到真实播放确认"
                     else outcome.get() ?: (false to "播放结果未知")
