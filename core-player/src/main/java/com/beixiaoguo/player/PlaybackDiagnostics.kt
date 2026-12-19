@@ -329,8 +329,8 @@ object PlaybackDiagnostics {
             val top = imageFailures.values.maxByOrNull { it.count }
             add("P0 IMAGE_ALL_FAILED: 图片成功=0，失败=" + imageFailed + "；主要类别=" + (top?.errorClass ?: "unknown"))
         }
-        if (feedPlayAttempts > 0 && feedFirstFrames == 0) {
-            add("P0 FEED_NO_FIRST_FRAME: 起播=" + feedPlayAttempts + "，首帧=0，播放错误=" + playbackErrors)
+        if (feedPlayAttempts > feedFirstFrames) {
+            add("P0 FEED_NO_FIRST_FRAME: 首页起播=" + feedPlayAttempts + "，首帧=" + feedFirstFrames + "，播放错误=" + playbackErrors)
         }
         if (errorRows.any { it.contains("CENC fail-closed", ignoreCase = true) }) {
             add("P0 CENC_PROXY_UNARMED: 检测到 CENC fail-closed；检查代理密钥与 AAR provenance")
