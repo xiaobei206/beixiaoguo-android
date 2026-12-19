@@ -82,6 +82,7 @@ import com.beixiaoguo.mobile.ui.BeixiaoguoTheme
 import com.beixiaoguo.mobile.ui.FeedScreen
 import com.beixiaoguo.mobile.ui.CastHandoffDialog
 import com.beixiaoguo.mobile.ui.DiagnosticsInboxDialog
+import com.beixiaoguo.mobile.ui.DiagnosticsCenterDialog
 import com.beixiaoguo.mobile.ui.PlaybackLabDialog
 import com.beixiaoguo.mobile.ui.PlayerToolAction
 import com.beixiaoguo.mobile.ui.SearchInPlayerDialog
@@ -228,6 +229,7 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
     var showResetResult by rememberSaveable { mutableStateOf(false) }
     var resetMessage by remember { mutableStateOf("") }
     var showDiagnosticsInbox by rememberSaveable { mutableStateOf(false) }
+    var showDiagnosticsCenter by rememberSaveable { mutableStateOf(false) }
     var showAbout by rememberSaveable { mutableStateOf(false) }
     var showStats by rememberSaveable { mutableStateOf(false) }
     var showSleepTimer by rememberSaveable { mutableStateOf(false) }
@@ -647,6 +649,8 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
             engine.pauseAndCancelLoading()
             return@LaunchedEffect
         }
+        PlaybackDiagnostics.record("FEED_PAGE_SETTLED page=" + pagerState.settledPage +
+            "; workId=" + card.id + "; hasCover=" + card.coverUrl.isNotBlank())
         recordFeedSeen(listOf(card))
         val live = engine.state.value
         if (live.workId != card.id || live.status == "idle" || live.status == "failed") {
@@ -670,6 +674,9 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
                     (duration > 6_000L && rawPosition >= duration - 3_000L)
                 ) 0L else (rawPosition - 3_000L).coerceAtLeast(0L)
                 activeDetail = detail
+                PlaybackDiagnostics.record("FEED_PLAY_DISPATCH workId=" + card.id +
+                    "; episodeIndex=" + targetEpisode + "; hasCover=" + card.coverUrl.isNotBlank() +
+                    "; preloaded=" + preloadedFeedDetails.containsKey(card.hardKey))
                 engine.play(detail, targetEpisode, safePosition)
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -801,6 +808,7 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
                                  feedError = ""
                                  feedPlaybackTrigger++
                              },
+                            onOpenDiagnostics = { showDiagnosticsCenter = true },
                             onOpenSeries = { router.openSeries(it) },
                             onOpenFullscreenPlayer = ::launchFormalPlayerForCard,
                             onToggleFavorite = { library.toggleFavorite(it); libraryRevision++ },
@@ -843,6 +851,7 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
                             onOpenPlaybackLab = { showPlaybackLab = true },
                             onCheckUpdates = ::checkForUpdates,
                             onRequestResetAnonymousDevice = ::resetAnonymousDevice,
+                            onOpenDiagnosticsCenter = { showDiagnosticsCenter = true },
                             onOpenAbout = { showAbout = true },
                             receivingHandoff = receivingHandoff,
                             onToggleReceivingHandoff = { enabled ->
@@ -896,6 +905,7 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
                                 else handoffNotice = "当前没有可接力的播放内容。"
                             }
                             PlayerToolAction.IN_PLAYER_SEARCH -> showPlayerSearch = true
+                            PlayerToolAction.DIAGNOSTICS_CENTER -> showDiagnosticsCenter = true
                             PlayerToolAction.UPDATE -> checkForUpdates()
                             PlayerToolAction.RESET_ANONYMOUS_DEVICE -> resetAnonymousDevice()
                             PlayerToolAction.DIAGNOSTIC_INBOX -> showDiagnosticsInbox = true
@@ -1042,6 +1052,35 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
 
     if (showDiagnosticsInbox) {
         DiagnosticsInboxDialog(onDismiss = { showDiagnosticsInbox = false })
+    }
+
+    if (showDiagnosticsCenter) {
+        DiagnosticsCenterDialog(
+            client = client,
+            repository = repository,
+            engine = engine,
+            captureUiSnapshot = {
+                buildString {
+                    appendLine("Tab=" + router.tab.name + "; TopRoute=" + (router.top?.javaClass?.simpleName ?: "none"))
+                    appendLine("PlayerPresented=" + playerPresented + "; FeedVisible=" + feedVisible)
+                    appendLine("FeedChannel=" + feedChannel + "; Cards=" + feed.size + "; Loading=" + feedLoading +
+                        "; SettledPage=" + pagerState.settledPage)
+                    appendLine("FeedError=" + feedError.take(200))
+                    val card = feed.getOrNull(pagerState.settledPage)
+                    if (card != null) {
+                        val scheme = card.coverUrl.substringBefore("://", if (card.coverUrl.isBlank()) "empty" else "other")
+                        val host = runCatching { java.net.URL(card.coverUrl).host }.getOrDefault("")
+                        val ext = card.coverUrl.substringBefore('?').substringAfterLast('.', "").take(8)
+                        appendLine("SelectedCard id=" + card.id + "; title=" + card.title.take(40) +
+                            "; eps=" + card.episodeCount + "; coverScheme=" + scheme +
+                            "; coverHost=" + host + "; coverExt=" + ext)
+                    } else appendLine("SelectedCard=none")
+                    appendLine("PreloadedFeedDetails=" + preloadedFeedDetails.size +
+                        "; ActivePrefetchJobs=" + feedPrefetchJobs.size)
+                }
+            },
+            onDismiss = { showDiagnosticsCenter = false },
+        )
     }
 
     if (handoffNotice.isNotBlank()) {
