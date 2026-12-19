@@ -383,7 +383,7 @@ object PlaybackDiagnostics {
             catalogHeicCovers += extractField(message, "heicCovers").toIntOrNull() ?: 0
             catalogLastSample = message.take(240)
         }
-        if (message.startsWith("Stage=play_start") || message.startsWith("FEED_PLAY_DISPATCH")) feedPlayAttempts++
+        if (message.startsWith("FEED_PLAY_DISPATCH")) feedPlayAttempts++
         if (message.startsWith("First frame ms=")) feedFirstFrames++
         val playbackError = message.startsWith("Terminal failure") ||
             message.startsWith("Playback error") || message.startsWith("Codec event error")
