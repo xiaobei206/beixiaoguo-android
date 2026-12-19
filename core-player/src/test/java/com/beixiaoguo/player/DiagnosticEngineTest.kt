@@ -32,6 +32,33 @@ class DiagnosticEngineTest {
     }
 
     @Test
+    fun countsPlayerLifecycleAndCatalogProtocolErrors() {
+        PlaybackDiagnostics.record("Stage=play_start; workId=1001; episodeId=2001")
+        PlaybackDiagnostics.record("First frame ms=407")
+        PlaybackDiagnostics.record("CATALOG_SEARCH_FAILED queryChars=2; exception=CoreException: catalog.search.video_detail: protocol")
+
+        val overview = PlaybackDiagnostics.healthOverview()
+        assertTrue(overview.playbackAttempts == 1)
+        assertTrue(overview.playbackFirstFrames == 1)
+        assertTrue(overview.errorEvents == 1)
+        assertTrue(overview.catalogErrors == 1)
+        val report = PlaybackDiagnostics.buildReport(null, DiagnosticExportMode.COMPACT)
+        assertTrue(report.contains("playback attempts=1 firstFrames=1 errors=1"))
+        assertTrue(report.contains("catalogErrors=1"))
+    }
+
+    @Test
+    fun detailedExportBaseDoesNotDuplicatePersistedTailWithRecentEventStream() {
+        PlaybackDiagnostics.record("Stage=play_start; workId=1001")
+        val report = PlaybackDiagnostics.buildReport(
+            null,
+            DiagnosticExportMode.DETAILED,
+            includeRecentEventStream = false,
+        )
+        assertTrue(!report.contains("[RECENT_EVENT_STREAM]"))
+    }
+
+    @Test
     fun detectsCleartextImageFailureAndDeduplicatesSamples() {
         repeat(15) {
             PlaybackDiagnostics.onImageStart("http://img.example.invalid/a.heic?x-signature=secret")
