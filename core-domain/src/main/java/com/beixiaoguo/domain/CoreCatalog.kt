@@ -899,10 +899,14 @@ class CoreCatalogRepository(
     }
     suspend fun diagnosticActivateDevice(): String {
         val started = android.os.SystemClock.elapsedRealtime()
-        ensureReady()
+        synchronized(readinessLock) {
+            // Force the real Core operation rather than reporting the repository's cached ready bit.
+            core.ensureActiveDevice()
+            deviceReady.set(true)
+        }
         val elapsed = (android.os.SystemClock.elapsedRealtime() - started).coerceAtLeast(0L)
         diagnostic("SELF_CHECK_CORE_DEVICE_READY elapsedMs=" + elapsed)
-        return "匿名设备激活/就绪通过；elapsedMs=" + elapsed
+        return "Rust Core 匿名设备激活实测通过；elapsedMs=" + elapsed
     }
     private fun diagnosticCoverStats(kind: String, cards: List<WorkCard>) {
         val empty = cards.count { it.coverUrl.isBlank() }
