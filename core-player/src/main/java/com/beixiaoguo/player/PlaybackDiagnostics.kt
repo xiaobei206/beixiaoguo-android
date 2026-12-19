@@ -66,9 +66,13 @@ object PlaybackDiagnostics {
         val catalogHttpCovers: Int,
         val catalogHttpsCovers: Int,
         val catalogHeicCovers: Int,
+        val playbackAttempts: Int,
+        val playbackFirstFrames: Int,
         val feedPlayAttempts: Int,
         val feedFirstFrames: Int,
         val playbackErrors: Int,
+        val errorEvents: Int,
+        val catalogErrors: Int,
         val httpErrors: Int,
         val mediaRangeSuccesses: Int,
         val errorCount: Int,
@@ -119,9 +123,13 @@ object PlaybackDiagnostics {
     private var catalogHttpsCovers = 0
     private var catalogHeicCovers = 0
     private var catalogLastSample = ""
+    private var playbackAttempts = 0
+    private var playbackFirstFrames = 0
     private var feedPlayAttempts = 0
     private var feedFirstFrames = 0
     private var playbackErrors = 0
+    private var errorEvents = 0
+    private var catalogErrors = 0
     private var httpErrors = 0
     private var mediaRangeSuccesses = 0
     private var selfCheckReportText = ""
@@ -294,9 +302,13 @@ object PlaybackDiagnostics {
             catalogHttpsCovers = 0
             catalogHeicCovers = 0
             catalogLastSample = ""
+            playbackAttempts = 0
+            playbackFirstFrames = 0
             feedPlayAttempts = 0
             feedFirstFrames = 0
             playbackErrors = 0
+            errorEvents = 0
+            catalogErrors = 0
             httpErrors = 0
             mediaRangeSuccesses = 0
             selfCheckReportText = ""
@@ -324,9 +336,10 @@ object PlaybackDiagnostics {
             imageStarted, imageSucceeded, imageFailed, imageCancelled,
             imageMemoryHits, imageDiskHits, imageNetworkHits, imageCleartextFailed,
             imageHttp403Failed, imageDecodeFailed, catalogEmptyCovers, catalogHttpCovers,
-            catalogHttpsCovers, catalogHeicCovers, feedPlayAttempts, feedFirstFrames,
-            playbackErrors, httpErrors, mediaRangeSuccesses, errorRows.size,
-            milestoneRows.size, selfCheckSummaryText, computeAutoFindingsLocked()
+            catalogHttpsCovers, catalogHeicCovers, playbackAttempts, playbackFirstFrames,
+            feedPlayAttempts, feedFirstFrames, playbackErrors, errorEvents, catalogErrors,
+            httpErrors, mediaRangeSuccesses, errorRows.size, milestoneRows.size,
+            selfCheckSummaryText, computeAutoFindingsLocked()
         )
     }
 
@@ -344,7 +357,11 @@ object PlaybackDiagnostics {
             add("P0 IMAGE_ALL_FAILED: 图片成功=0，失败=" + imageFailed + "；主要类别=" + (top?.errorClass ?: "unknown"))
         }
         if (feedPlayAttempts > feedFirstFrames) {
-            add("P0 FEED_NO_FIRST_FRAME: 首页起播=" + feedPlayAttempts + "，首帧=" + feedFirstFrames + "，播放错误=" + playbackErrors)
+            add("P0 FEED_NO_FIRST_FRAME: 首页派发=" + feedPlayAttempts + "，首页首帧=" + feedFirstFrames + "，播放错误=" + playbackErrors)
+        }
+        if (playbackAttempts > playbackFirstFrames) {
+            add("P0 PLAYBACK_NO_FIRST_FRAME: 播放起播=" + playbackAttempts +
+                "，播放器首帧=" + playbackFirstFrames + "，播放错误=" + playbackErrors)
         }
         if (errorRows.any { it.contains("CENC fail-closed", ignoreCase = true) }) {
             add("P0 CENC_PROXY_UNARMED: 检测到 CENC fail-closed；检查代理密钥与 AAR provenance")
@@ -354,16 +371,17 @@ object PlaybackDiagnostics {
     }
 
     private fun extractField(line: String, name: String): String {
-        val marker = name + "="
-        val idx = line.indexOf(marker)
-        if (idx < 0) return ""
-        val start = idx + marker.length
-        val end = line.indexOfAny(charArrayOf(';', '\n', '\r'), start).let { if (it < 0) line.length else it }
-        return line.substring(start, end).trim()
+        // Match an actual semicolon-delimited field, not a substring inside another
+        // value (e.g. the "bytes=" inside rangeRequest=bytes=0-65535).
+        val pattern = Regex("(?:^|;\\s*)" + Regex.escape(name) + "=([^;\\r\\n]*)")
+        return pattern.find(line)?.groupValues?.getOrNull(1)?.trim().orEmpty()
     }
 
     /** Fold only quick, successful 206 responses. All failures, non-206 and slow responses remain raw. */
     private fun foldSuccessfulMediaRange(message: String): Boolean {
+        // The response or exception preserves request metadata; the separate pre-request
+        // event is redundant for high-volume byte-range playback.
+        if (message.startsWith("MEDIA_HTTP_REQUEST ")) return true
         if (!message.startsWith("MEDIA_HTTP_RESPONSE ")) return false
         val status = extractField(message, "status").toIntOrNull() ?: 0
         val elapsed = extractField(message, "elapsedMs").toLongOrNull() ?: 0L
@@ -399,6 +417,7 @@ object PlaybackDiagnostics {
         }
         if (message.startsWith("FEED_PLAY_DISPATCH")) feedPlayAttempts++
         if (message.startsWith("FEED_FIRST_FRAME")) feedFirstFrames++
+        if (message.startsWith("CATALOG_") && message.contains("FAILED", ignoreCase = true)) catalogErrors++
         val playbackError = message.startsWith("Terminal failure") ||
             message.startsWith("Playback error") || message.startsWith("Codec event error")
         if (playbackError) playbackErrors++
@@ -411,6 +430,7 @@ object PlaybackDiagnostics {
             message.contains("FAILED", ignoreCase = true) || message.contains("fail-closed", ignoreCase = true) ||
             message.contains("exception=", ignoreCase = true)
         if (error) {
+            errorEvents++
             errorRows.addLast(row.take(1_200))
             while (errorRows.size > 80) errorRows.removeFirst()
         }
@@ -431,6 +451,7 @@ object PlaybackDiagnostics {
         mode: DiagnosticExportMode = DiagnosticExportMode.COMPACT,
         playbackSnapshot: String = "",
         uiSnapshot: String = "",
+        includeRecentEventStream: Boolean = true,
     ): String {
         val app = context?.applicationContext ?: appContext
         val coreSha = app?.let { coreSourceSha(it) } ?: "unknown"
@@ -470,8 +491,11 @@ object PlaybackDiagnostics {
                 appendLine("catalog covers empty=" + catalogEmptyCovers + " http=" + catalogHttpCovers +
                     " https=" + catalogHttpsCovers + " heic=" + catalogHeicCovers)
                 if (catalogLastSample.isNotBlank()) appendLine("lastCoverSample=" + catalogLastSample)
-                appendLine("playback attempts=" + feedPlayAttempts + " firstFrames=" + feedFirstFrames +
-                    " errors=" + playbackErrors + " httpErrors=" + httpErrors + " folded206=" + mediaRangeSuccesses)
+                appendLine("playback attempts=" + playbackAttempts + " firstFrames=" + playbackFirstFrames +
+                    " errors=" + errorEvents + " playbackErrors=" + playbackErrors +
+                    " catalogErrors=" + catalogErrors + " httpErrors=" + httpErrors +
+                    " folded206=" + mediaRangeSuccesses)
+                appendLine("homeFeed dispatches=" + feedPlayAttempts + " firstFrames=" + feedFirstFrames)
                 appendLine("ring sizes errors=" + errorRows.size + " milestones=" + milestoneRows.size)
                 appendLine()
                 appendLine("[IMAGE_FAILURE_BUCKETS]")
@@ -514,7 +538,7 @@ object PlaybackDiagnostics {
                 val milestones = milestoneRows.toList()
                 (if (mode == DiagnosticExportMode.COMPACT) milestones.takeLast(60) else milestones).forEach { appendLine(it) }
                 if (milestones.isEmpty()) appendLine("(none)")
-                if (mode == DiagnosticExportMode.DETAILED) {
+                if (mode == DiagnosticExportMode.DETAILED && includeRecentEventStream) {
                     appendLine()
                     appendLine("[RECENT_EVENT_STREAM]")
                     recentRows.forEach { appendLine(it) }
@@ -766,7 +790,7 @@ object PlaybackDiagnostics {
     ): ExportResult = withContext(Dispatchers.IO) {
         val app = context.applicationContext
         flush()
-        val report = buildReport(app, mode, playbackSnapshot, uiSnapshot)
+        val report = buildReport(app, mode, playbackSnapshot, uiSnapshot, includeRecentEventStream = false)
         val payload = report.toByteArray(Charsets.UTF_8)
         val name = "Beixiaoguo-Debug-" + mode.id + "-" +
             SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(Date()) + ".txt"
