@@ -275,6 +275,18 @@ internal fun decodeRequestBody(method: String, encodedBody: String?, bodyIsJsonN
 /** Core builds and validates service requests; this adapter only performs raw HTTP exchange. */
 class AndroidHttpHostCallbacks(private val diagnosticSink: ((String) -> Unit)? = null) : BeixiaoguoHostCallbacks {
     private val active = ConcurrentHashMap.newKeySet<HttpURLConnection>()
+
+    private fun isDiagnosticNoiseResponseHeader(name: String): Boolean {
+        val lower = name.lowercase(Locale.ROOT)
+        return lower == "via" ||
+            lower == "x-agw-info" ||
+            lower == "s-trace-info" ||
+            lower == "x-dsa-trace-id" ||
+            lower == "x-tt-trace-host" ||
+            lower.startsWith("x-tt-trace-") ||
+            lower.startsWith("x-dsa-trace-") ||
+            (lower.startsWith("x-android-") && lower.endsWith("-millis"))
+    }
     private val closed = AtomicBoolean(false)
 
     override fun exchange(requestJSON: String): String {
@@ -383,7 +395,9 @@ class AndroidHttpHostCallbacks(private val diagnosticSink: ((String) -> Unit)? =
             } else {
                 val safeResponseHeaders = JSONArray()
                 connection.headerFields.forEach { (name, values) ->
-                    if (name != null && values != null) values.filterNotNull().forEach { value ->
+                    // Keep the response headers returned to Rust unchanged; omit only noisy
+                    // vendor trace/transport headers from the diagnostic log payload.
+                    if (name != null && values != null && !isDiagnosticNoiseResponseHeader(name)) values.filterNotNull().forEach { value ->
                         safeResponseHeaders.put(JSONArray().put(name).put(redactHeaderValue(name, value)))
                     }
                 }
