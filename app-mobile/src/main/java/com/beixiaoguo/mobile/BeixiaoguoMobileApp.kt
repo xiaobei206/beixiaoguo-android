@@ -13,14 +13,14 @@ import com.beixiaoguo.player.PlaybackDiagnostics
 class BeixiaoguoMobileApp : Application(), ImageLoaderFactory {
     override fun newImageLoader(): ImageLoader =
         ImageLoader.Builder(this)
-            .eventListener(object : EventListener() {
+            .eventListener(object : EventListener {
                 override fun onStart(request: ImageRequest) {
                     PlaybackDiagnostics.onImageStart(request.data?.toString().orEmpty())
                 }
 
                 override fun onSuccess(request: ImageRequest, result: SuccessResult) {
                     val source = when (result.dataSource) {
-                        DataSource.MEMORY_CACHE -> "memory"
+                        DataSource.MEMORY_CACHE, DataSource.MEMORY -> "memory"
                         DataSource.DISK -> "disk"
                         DataSource.NETWORK -> "network"
                     }
