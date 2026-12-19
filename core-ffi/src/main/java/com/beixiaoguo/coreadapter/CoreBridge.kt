@@ -347,7 +347,12 @@ class AndroidHttpHostCallbacks(private val diagnosticSink: ((String) -> Unit)? =
                     .coerceIn(0, 3 * 1024 * 1024)
                 if (requestBodyForLog.size > maxRequest) throw IOException("Request body exceeds Core limit")
                 connection.doOutput = true
+                connection.setFixedLengthStreamingMode(requestBodyForLog.size)
                 connection.outputStream.use { it.write(requestBodyForLog) }
+            } else if (connection.requestMethod == "POST" || connection.requestMethod == "PUT") {
+                connection.doOutput = true
+                connection.setFixedLengthStreamingMode(0)
+                connection.outputStream.use { }
             }
             val status = connection.responseCode
             val input = if (status >= 400) connection.errorStream
@@ -405,12 +410,12 @@ class AndroidHttpHostCallbacks(private val diagnosticSink: ((String) -> Unit)? =
                     "; rangeRequest=" + mediaInfo.range.orEmpty().ifBlank { "none" } +
                     "; elapsedMs=" + elapsedMs + "; type=" + error.javaClass.name +
                     "; message=" + DiagnosticPayloadSummary.sanitizeText(error.message.orEmpty()).take(512) +
-                    "\\n" + DiagnosticPayloadSummary.boundText(DiagnosticPayloadSummary.sanitizeText(android.util.Log.getStackTraceString(error)), 3_000))
+                    "\n" + DiagnosticPayloadSummary.boundText(DiagnosticPayloadSummary.sanitizeText(android.util.Log.getStackTraceString(error)), 3_000))
             } else {
                 diagnosticSink?.invoke("HTTP_EXCEPTION url=" + DiagnosticPayloadSummary.safeUrl(rawUrl) +
                     "; elapsedMs=" + elapsedMs +
                     "; type=" + error.javaClass.name + "; message=" + error.message +
-                    "\\n" + android.util.Log.getStackTraceString(error))
+                    "\n" + android.util.Log.getStackTraceString(error))
             }
             throw error
         } finally {
