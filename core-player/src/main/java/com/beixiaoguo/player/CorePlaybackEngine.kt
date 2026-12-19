@@ -896,8 +896,8 @@ class CorePlaybackEngine(
     fun attach(view: TextureView) {
         if (attachedTextureView === view) return
         attachedSurfaceView = null
-        attachedTextureView = view
         player.setVideoTextureView(view)
+        attachedTextureView = view
         PlaybackDiagnostics.record(
             "FEED_SURFACE_ATTACH kind=TextureView; available=" + view.isAvailable +
                 "; size=" + view.width + "x" + view.height
