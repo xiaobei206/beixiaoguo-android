@@ -6,6 +6,14 @@
 
 ---
 
+## 2026-12-19 — v0.1.25 audit remediation and Core candidate
+
+- Mobile: `0.1.25` / `versionCode 26`; TV: `0.1.21` / `versionCode 22`.
+- Debug CI rebuilds the Rust Core AAR from exact SHA `5fc3cd6f21a714df792ed417899502f2b732c705`. Rust Fast CI passed after the legacy clear-metadata regression test.
+- Formal Android release remains pinned to Core `v1.0.0` and its immutable AAR/NOTICE hashes until an authorized Core release artifact is produced; a Debug candidate is not a formal Core release.
+- Changes: feed resolve cancellation avoids aborting unrelated catalogue requests; foreground playback outranks prewarm; feed uses TextureView with retry; null/cursor parsing and search continuation are bounded; search history can be cleared; phone offers local-library backup; speed/autoplay settings persist; handoff includes sender metadata, pauses local playback, filters self-discovery and avoids resuming on an unknown outcome; TV diagnostics and resume bounds.
+- CI does not prove playback on physical devices; no physical-device pass is claimed.
+
 # HANDOFF — Beixiaoguo Android
 
 这是下一次 GPT 对话的根目录接力入口。新对话先读本文件，再读 docs/HANDOFF.md；必须从当前 main HEAD 和匹配的 CI 重新确认状态，不要依赖旧对话中的代码包或推测。
