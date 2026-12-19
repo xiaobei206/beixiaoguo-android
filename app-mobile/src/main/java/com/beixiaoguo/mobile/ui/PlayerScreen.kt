@@ -392,12 +392,16 @@ private fun PlayerVideoStage(
                     resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
                     setShutterBackgroundColor(android.graphics.Color.BLACK)
                     setBackgroundColor(android.graphics.Color.BLACK)
+                    engine.onExternalSurfaceAttached()
                     player = engine.player
                     hud.seekPreview.surfaceView = videoSurfaceView as? SurfaceView
                 }
             },
             update = { view ->
-                if (view.player !== engine.player) view.player = engine.player
+                if (view.player !== engine.player) {
+                    engine.onExternalSurfaceAttached()
+                    view.player = engine.player
+                }
                 hud.seekPreview.surfaceView = view.videoSurfaceView as? SurfaceView
             },
             onRelease = { view ->
