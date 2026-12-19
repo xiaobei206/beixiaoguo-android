@@ -50,11 +50,14 @@ object DiagnosticSelfCheck {
         repository: CoreCatalogRepository,
         onProgress: (String) -> Unit = {},
     ): SelfCheckOutcome = withContext(Dispatchers.IO) {
+        suspend fun reportProgress(message: String) {
+            withContext(Dispatchers.Main.immediate) { onProgress(message) }
+        }
         val steps = mutableListOf<SelfCheckStep>()
         var sampleCard: WorkCard? = null
         var sampleCoverUrl = ""
 
-        onProgress("1/6 检查网络与 DNS…")
+        reportProgress("1/6 检查网络与 DNS…")
         steps += runStep("network_dns") {
             val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
             val network = cm?.activeNetwork
@@ -72,13 +75,13 @@ object DiagnosticSelfCheck {
                 " internet=" + internet + " validated=" + validated + " (DNS 将由封面直连探针验证)"
         }
 
-        onProgress("2/6 检查 Rust Core 匿名设备激活…")
+        reportProgress("2/6 检查 Rust Core 匿名设备激活…")
         steps += runStep("core_device_activation") {
             val detail = repository.diagnosticActivateDevice()
             "PASS" to detail
         }
 
-        onProgress("3/6 探测推荐目录与封面字段…")
+        reportProgress("3/6 探测推荐目录与封面字段…")
         steps += runStep("catalog_discover") {
             val page = repository.discoverPage("推荐", "")
             val cards = page.items
@@ -100,7 +103,7 @@ object DiagnosticSelfCheck {
                 " http=" + http + " https=" + https + " heic=" + heic + ") sampleWorkId=" + (sampleCard?.id ?: "none")
         }
 
-        onProgress("4/6 实测封面 HTTP、魔数和解码…")
+        reportProgress("4/6 实测封面 HTTP、魔数和解码…")
         steps += runStep("image_http_magic_decode") {
             if (sampleCoverUrl.isBlank()) return@runStep "FAIL" to "推荐目录没有非空 coverUrl；请检查 Core 字段映射"
             val scheme = sampleCoverUrl.substringBefore("://", if (sampleCoverUrl.isBlank()) "empty" else "other").lowercase(Locale.ROOT)
@@ -118,7 +121,7 @@ object DiagnosticSelfCheck {
             }
         }
 
-        onProgress("5/6 实测详情、播放解析与 CENC 代理状态…")
+        reportProgress("5/6 实测详情、播放解析与 CENC 代理状态…")
         steps += runStep("detail_playback_proxy") {
             val card = sampleCard ?: return@runStep "SKIP" to "推荐目录无卡片"
             val detail = repository.detail(card)
@@ -153,7 +156,7 @@ object DiagnosticSelfCheck {
                 " cenc_key_failures=" + keyFailure.ifBlank { "none" }
         }
 
-        onProgress("6/6 实测热搜与关键词搜索…")
+        reportProgress("6/6 实测热搜与关键词搜索…")
         steps += runStep("search_hot_search") {
             val hot = repository.hotSearch()
             val page = repository.searchPage("总裁", "", 10)
