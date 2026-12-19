@@ -24,10 +24,10 @@ class DiagnosticEngineTest {
         }
         val overview = PlaybackDiagnostics.healthOverview()
         assertTrue(overview.mediaRangeSuccesses == 200)
-        val report = PlaybackDiagnostics.buildReport(null, PlaybackDiagnostics.DiagnosticExportMode.COMPACT)
+        val report = PlaybackDiagnostics.buildReport(null, DiagnosticExportMode.COMPACT)
         assertTrue(report.contains("=== BEIXIAOGUO DIAGNOSTIC REPORT v1 ==="))
         assertTrue(report.contains("ok=200"))
-        assertTrue(report.toByteArray(Charsets.UTF_8).size <= PlaybackDiagnostics.DiagnosticExportMode.COMPACT.maxBytes)
+        assertTrue(report.toByteArray(Charsets.UTF_8).size <= DiagnosticExportMode.COMPACT.maxBytes)
     }
 
     @Test
@@ -44,7 +44,7 @@ class DiagnosticEngineTest {
         assertTrue(overview.imageCleartextFailed == 15)
         assertTrue(overview.findings.any { it.contains("IMAGE_CLEARTEXT_HTTP") })
         assertTrue(overview.findings.any { it.contains("FEED_NO_FIRST_FRAME") })
-        val report = PlaybackDiagnostics.buildReport(null, PlaybackDiagnostics.DiagnosticExportMode.COMPACT)
+        val report = PlaybackDiagnostics.buildReport(null, DiagnosticExportMode.COMPACT)
         assertTrue(report.contains("count=15"))
         assertTrue(!report.contains("secret"))
     }
