@@ -897,6 +897,13 @@ class CoreCatalogRepository(
         diagnostic(stage + "; exception=" + error.javaClass.name + "; message=" + error.message +
             "\n" + android.util.Log.getStackTraceString(error))
     }
+    suspend fun diagnosticActivateDevice(): String {
+        val started = android.os.SystemClock.elapsedRealtime()
+        ensureReady()
+        val elapsed = (android.os.SystemClock.elapsedRealtime() - started).coerceAtLeast(0L)
+        diagnostic("SELF_CHECK_CORE_DEVICE_READY elapsedMs=" + elapsed)
+        return "匿名设备激活/就绪通过；elapsedMs=" + elapsed
+    }
     private fun diagnosticCoverStats(kind: String, cards: List<WorkCard>) {
         val empty = cards.count { it.coverUrl.isBlank() }
         val http = cards.count { it.coverUrl.startsWith("http://", ignoreCase = true) }
