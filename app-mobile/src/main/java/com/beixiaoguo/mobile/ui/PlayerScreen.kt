@@ -924,7 +924,7 @@ private fun SpeedPickerBody(currentSpeed: Float, onSpeedChange: (Float) -> Unit,
     }
 }
 
-enum class PlayerToolAction { SLEEP_TIMER, PLAYBACK_LAB, CAST_HANDOFF, IN_PLAYER_SEARCH, DIAGNOSTIC_INBOX, UPDATE, RESET_ANONYMOUS_DEVICE, ABOUT, STATS }
+enum class PlayerToolAction { SLEEP_TIMER, PLAYBACK_LAB, CAST_HANDOFF, IN_PLAYER_SEARCH, DIAGNOSTICS_CENTER, DIAGNOSTIC_INBOX, UPDATE, RESET_ANONYMOUS_DEVICE, ABOUT, STATS }
 
 private enum class MorePage { MAIN, SPEED, QUALITY }
 
@@ -1013,6 +1013,10 @@ private fun PlayerMoreMenu(
                         text = { Text("接收诊断") },
                         trailingIcon = { Switch(checked = receivingDiagnostics, onCheckedChange = null) },
                         onClick = { onToggleReceivingDiagnostics(!receivingDiagnostics) },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("诊断中心（一键体检 / 精简导出）") },
+                        onClick = { close(); onOpenTool(PlayerToolAction.DIAGNOSTICS_CENTER) },
                     )
                     DropdownMenuItem(
                         text = { Text("诊断收件箱") },
