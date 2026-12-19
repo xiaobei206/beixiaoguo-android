@@ -586,7 +586,7 @@ private fun PlayerVideoStage(
                     }
                 }
             }
-            !playback.isPlaying && playback.status == "paused" -> {
+            !playback.isPlaying && (playback.status == "paused" || playback.status == "ready") -> {
                 Icon(
                     Icons.Filled.PlayArrow,
                     contentDescription = "已暂停",
@@ -995,6 +995,14 @@ private fun PlayerMoreMenu(
                         leadingIcon = { Icon(Icons.Filled.MoreHoriz, contentDescription = null) },
                         trailingIcon = { Text(sleepTimerLabel(playback.sleepTimer), style = MaterialTheme.typography.bodySmall) },
                         onClick = { close(); onOpenTool(PlayerToolAction.SLEEP_TIMER) },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("播放实验室") },
+                        onClick = { close(); onOpenTool(PlayerToolAction.PLAYBACK_LAB) },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("更换匿名设备") },
+                        onClick = { close(); onOpenTool(PlayerToolAction.RESET_ANONYMOUS_DEVICE) },
                     )
                     DropdownMenuItem(
                         text = { Text("播放诊断信息") },
