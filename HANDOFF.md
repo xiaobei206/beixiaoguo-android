@@ -1,3 +1,15 @@
+## 2026-12-19 — v0.1.26 diagnostic center / Build 19 candidate
+
+- Mobile: `0.1.26` / `versionCode 27`; TV: `0.1.22` / `versionCode 23`.
+- Fixed feed surface churn: repeated Compose updates now no-op for the same `TextureView`; external PlayerView takeover invalidates the cached surface reference.
+- Diagnostics now tracks Coil cover load source/errors, catalog cover URL scheme/HEIC distribution, home feed play/surface milestones, bounded auto-findings, and a six-step active health probe.
+- Compact reports are capped at 48 KiB; detailed reports at 512 KiB; session rotation is capped at 512 KiB × 4. Fast successful 206 responses fold into host/path-hash counters; failures, non-206 and slow responses stay in event logs.
+- Mobile UI entry points include the feed, empty feed state, Mine menu and player tools. TV has a compact self-check panel and LAN sender to the phone diagnostic inbox service.
+- LAN protocol uses existing `_kaixinguo-diagnostic._tcp.` receiver protocol v1. No extra runtime dependency was added.
+- This is a Debug candidate. Formal Android Release remains pinned to Core `v1.0.0`; physical-device playback/image acceptance remains pending until reports are collected from real devices.
+
+---
+
 ## 2026-12-18 — v0.1.24 protocol-v1 playback acknowledgement
 
 - Align phone receiver with protocol v1 `device_info/device_info_ack` and `play/play_ack` metadata; device-info checks do not trigger playback.
