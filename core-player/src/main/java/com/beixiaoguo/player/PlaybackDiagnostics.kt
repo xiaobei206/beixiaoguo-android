@@ -384,7 +384,7 @@ object PlaybackDiagnostics {
             catalogLastSample = message.take(240)
         }
         if (message.startsWith("FEED_PLAY_DISPATCH")) feedPlayAttempts++
-        if (message.startsWith("First frame ms=")) feedFirstFrames++
+        if (message.startsWith("FEED_FIRST_FRAME")) feedFirstFrames++
         val playbackError = message.startsWith("Terminal failure") ||
             message.startsWith("Playback error") || message.startsWith("Codec event error")
         if (playbackError) playbackErrors++
