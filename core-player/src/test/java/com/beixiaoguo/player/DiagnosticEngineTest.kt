@@ -39,7 +39,7 @@ class DiagnosticEngineTest {
                 java.io.IOException("Cleartext HTTP traffic to img.example.invalid not permitted")
             )
         }
-        PlaybackDiagnostics.record("Stage=play_start; workId=123")
+        PlaybackDiagnostics.record("FEED_PLAY_DISPATCH workId=123")
         val overview = PlaybackDiagnostics.healthOverview()
         assertTrue(overview.imageCleartextFailed == 15)
         assertTrue(overview.findings.any { it.contains("IMAGE_CLEARTEXT_HTTP") })
