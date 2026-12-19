@@ -36,13 +36,13 @@ data class SelfCheckOutcome(
 )
 
 /**
- * Runs six bounded, read-only probes. Each stage has a 1.6 s coroutine budget,
- * so the whole sequence normally finishes within about ten seconds. Remote calls
- * may still be cancelled by the budget; a timeout is reported as WARN, not PASS.
+ * Runs six read-only probes with stage-specific budgets so normal 2–5 second
+ * Core catalogue operations are not misreported as failures. Each step reports
+ * a timeout as WARN; blocking native calls may finish before coroutine cancellation is observed.
  */
 object DiagnosticSelfCheck {
-    private const val STEP_BUDGET_MS = 1_600L
     private const val MAX_IMAGE_PROBE_BYTES = 512 * 1024
+    private const val MAX_PROXY_RANGE_BYTES = 1024
 
     suspend fun run(
         context: Context,
@@ -58,7 +58,7 @@ object DiagnosticSelfCheck {
         var sampleCoverUrl = ""
 
         reportProgress("1/6 检查网络与 DNS…")
-        steps += runStep("network_dns") {
+        steps += runStep("network_dns", 3_000L) {
             val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
             val network = cm?.activeNetwork
             val caps = network?.let { cm.getNetworkCapabilities(it) }
@@ -76,13 +76,13 @@ object DiagnosticSelfCheck {
         }
 
         reportProgress("2/6 检查 Rust Core 匿名设备激活…")
-        steps += runStep("core_device_activation") {
+        steps += runStep("core_device_activation", 8_000L) {
             val detail = repository.diagnosticActivateDevice()
             "PASS" to detail
         }
 
         reportProgress("3/6 探测推荐目录与封面字段…")
-        steps += runStep("catalog_discover") {
+        steps += runStep("catalog_discover", 12_000L) {
             val page = repository.discoverPage("推荐", "")
             val cards = page.items
             sampleCard = cards.firstOrNull()
@@ -104,7 +104,7 @@ object DiagnosticSelfCheck {
         }
 
         reportProgress("4/6 实测封面 HTTP、魔数和解码…")
-        steps += runStep("image_http_magic_decode") {
+        steps += runStep("image_http_magic_decode", 10_000L) {
             if (sampleCoverUrl.isBlank()) return@runStep "FAIL" to "推荐目录没有非空 coverUrl；请检查 Core 字段映射"
             val scheme = sampleCoverUrl.substringBefore("://", if (sampleCoverUrl.isBlank()) "empty" else "other").lowercase(Locale.ROOT)
             val host = runCatching { URL(sampleCoverUrl).host }.getOrDefault("")
@@ -122,43 +122,75 @@ object DiagnosticSelfCheck {
         }
 
         reportProgress("5/6 实测详情、播放解析与 CENC 代理状态…")
-        steps += runStep("detail_playback_proxy") {
+        steps += runStep("detail_playback_proxy", 15_000L) {
             val card = sampleCard ?: return@runStep "SKIP" to "推荐目录无卡片"
             val detail = repository.detail(card)
             val episode = detail.episodes.firstOrNull { it.playable || !it.playabilityKnown }
                 ?: return@runStep "FAIL" to "workId=" + card.id + " episodes=" + detail.episodes.size + " 无可解析分集"
-            val options = JSONObject().put("quality", "1080p").put("capabilities", DecoderCapabilities.jsonCapabilities()).toString()
-            val raw = client.resolvePlayback(episode.id, options)
-            val root = JSONObject(raw)
-            val okFlag = root.optBoolean("success", root.optBoolean("ok", true))
-            val outer = root.optJSONObject("data") ?: root
-            val payload = outer.optJSONObject("data") ?: outer
-            val playback = payload.optJSONObject("playback") ?: root.optJSONObject("playback")
-            val selected = payload.optJSONObject("selected_stream") ?: root.optJSONObject("selected_stream")
-            val protection = payload.optJSONObject("protection") ?: root.optJSONObject("protection")
-            val streams = (playback?.optJSONArray("streams") ?: payload.optJSONArray("streams"))?.length() ?: 0
-            val selectedUrl = selected?.optString("url").orEmpty()
-            val selectedScheme = selectedUrl.substringBefore("://", if (selectedUrl.isBlank()) "empty" else "other")
-            val selectedHost = runCatching { URL(selectedUrl).host }.getOrDefault("")
-            val codec = selected?.optString("codec").orEmpty()
-            val protected = protection?.optBoolean("selected_stream_protected", false)
-                ?: selected?.optBoolean("protected", false) ?: false
-            val cencArmed = protection?.optBoolean("cenc_proxy_decryption_armed", false) ?: false
-            val keyFailure = protection?.optJSONArray("cenc_key_failures")?.optJSONObject(0)?.optString("reason").orEmpty()
-            val state = when {
-                !okFlag || streams == 0 -> "FAIL"
-                protected && !cencArmed -> "FAIL"
-                selectedScheme.equals("http", true) -> "WARN"
-                else -> "PASS"
+            val proxyWasActiveBefore = isMediaProxyActive(runCatching { client.mediaProxyStatus() }.getOrDefault(""))
+            var stopProxyAfterCheck = false
+            try {
+                val options = JSONObject().put("quality", "1080p")
+                    .put("capabilities", DecoderCapabilities.jsonCapabilities()).toString()
+                val raw = client.resolvePlayback(episode.id, options)
+                val root = JSONObject(raw)
+                val okFlag = root.optBoolean("success", root.optBoolean("ok", true))
+                val outer = root.optJSONObject("data") ?: root
+                val payload = outer.optJSONObject("data") ?: outer
+                val playback = payload.optJSONObject("playback") ?: root.optJSONObject("playback")
+                val selected = payload.optJSONObject("selected_stream") ?: root.optJSONObject("selected_stream")
+                val protection = payload.optJSONObject("protection") ?: root.optJSONObject("protection")
+                val streams = (playback?.optJSONArray("streams") ?: payload.optJSONArray("streams"))?.length() ?: 0
+                val selectedUrl = selected?.optString("url").orEmpty()
+                val selectedScheme = selectedUrl.substringBefore("://", if (selectedUrl.isBlank()) "empty" else "other")
+                val selectedHost = runCatching { URL(selectedUrl).host }.getOrDefault("")
+                val codec = selected?.optString("codec").orEmpty()
+                val protected = protection?.optBoolean("selected_stream_protected", false)
+                    ?: selected?.optBoolean("protected", false) ?: false
+                val cencArmed = protection?.optBoolean("cenc_proxy_decryption_armed", false) ?: false
+                val keyFailure = protection?.optJSONArray("cenc_key_failures")?.optJSONObject(0)?.optString("reason").orEmpty()
+
+                val proxyStatus = runCatching { client.mediaProxyStatus() }.getOrDefault("")
+                val proxyActiveAfter = isMediaProxyActive(proxyStatus)
+                stopProxyAfterCheck = !proxyWasActiveBefore && proxyActiveAfter
+                val loopbackUrl = when {
+                    isLoopbackUrl(selectedUrl) -> selectedUrl
+                    else -> findLoopbackUrl(proxyStatus)
+                }
+                val proxyRange = if (!proxyActiveAfter || loopbackUrl.isNullOrBlank()) {
+                    "SKIP(proxy inactive or no loopback URL exposed)"
+                } else {
+                    val capability = capabilityHeader(selected, protection)
+                    probeLoopbackRange(loopbackUrl, capability)
+                }
+
+                val state = when {
+                    !okFlag || streams == 0 -> "FAIL"
+                    protected && !cencArmed -> "FAIL"
+                    protected && proxyActiveAfter && proxyRange.startsWith("FAIL") -> "FAIL"
+                    selectedScheme.equals("http", true) && !isLoopbackUrl(selectedUrl) -> "WARN"
+                    proxyRange.startsWith("WARN") -> "WARN"
+                    proxyRange.startsWith("SKIP") -> "WARN"
+                    else -> "PASS"
+                }
+                state to "workId=" + card.id + " episodes=" + detail.episodes.size + " episodeId=" + episode.id +
+                    " ok=" + okFlag + " streams=" + streams + " scheme=" + selectedScheme + " host=" + selectedHost +
+                    " codec=" + codec + " protected=" + protected + " cenc_proxy_decryption_armed=" + cencArmed +
+                    " cenc_key_failures=" + keyFailure.ifBlank { "none" } +
+                    " mediaProxyActive=" + proxyActiveAfter + " proxyRange=" + proxyRange
+            } finally {
+                // Do not tear down a proxy that was already active before the check (it may
+                // belong to current playback). Stop only a proxy this health probe activated.
+                if (stopProxyAfterCheck) {
+                    runCatching { client.stopMediaProxy() }
+                        .onFailure { PlaybackDiagnostics.record("SELF_CHECK_PROXY_CLEANUP_FAILED type=" + it.javaClass.simpleName) }
+                    PlaybackDiagnostics.record("SELF_CHECK_PROXY_CLEANUP stopped=true")
+                }
             }
-            state to "workId=" + card.id + " episodes=" + detail.episodes.size + " episodeId=" + episode.id +
-                " ok=" + okFlag + " streams=" + streams + " scheme=" + selectedScheme + " host=" + selectedHost +
-                " codec=" + codec + " protected=" + protected + " cenc_proxy_decryption_armed=" + cencArmed +
-                " cenc_key_failures=" + keyFailure.ifBlank { "none" }
         }
 
         reportProgress("6/6 实测热搜与关键词搜索…")
-        steps += runStep("search_hot_search") {
+        steps += runStep("search_hot_search", 10_000L) {
             val hot = repository.hotSearch()
             val page = repository.searchPage("总裁", "", 10)
             val empty = page.items.count { it.coverUrl.isBlank() }
@@ -182,12 +214,17 @@ object DiagnosticSelfCheck {
         SelfCheckOutcome(steps, summary, report)
     }
 
-    private suspend fun runStep(name: String, block: suspend () -> Pair<String, String>): SelfCheckStep {
+    private suspend fun runStep(
+        name: String,
+        timeoutMs: Long,
+        block: suspend () -> Pair<String, String>,
+    ): SelfCheckStep {
         val start = SystemClock.elapsedRealtime()
         return try {
-            val result = withTimeoutOrNull(STEP_BUDGET_MS) { block() }
+            val result = withTimeoutOrNull(timeoutMs) { block() }
             if (result == null) {
-                SelfCheckStep(name, "WARN", SystemClock.elapsedRealtime() - start, "步骤超过 " + STEP_BUDGET_MS + "ms 预算，已取消等待")
+                SelfCheckStep(name, "WARN", SystemClock.elapsedRealtime() - start,
+                    "步骤超过 " + timeoutMs + "ms 预算，已取消等待")
             } else {
                 SelfCheckStep(name, result.first, SystemClock.elapsedRealtime() - start, result.second.take(900))
             }
@@ -196,6 +233,76 @@ object DiagnosticSelfCheck {
         } catch (error: Throwable) {
             SelfCheckStep(name, "FAIL", SystemClock.elapsedRealtime() - start,
                 (error.javaClass.simpleName + ": " + (error.message ?: "")).take(260))
+        }
+    }
+
+    private fun isMediaProxyActive(rawStatus: String): Boolean =
+        runCatching { JSONObject(rawStatus).optBoolean("active", false) }.getOrDefault(false)
+
+    private fun isLoopbackUrl(rawUrl: String): Boolean {
+        val host = runCatching { URL(rawUrl).host.lowercase(Locale.ROOT) }.getOrDefault("")
+        return host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]"
+    }
+
+    private fun findLoopbackUrl(rawStatus: String): String? {
+        val pattern = Regex("""https?://(?:127\\.0\\.0\\.1|localhost|\\[::1\\]):[0-9]{1,5}(?:/[^\\s\"']*)?""")
+        return pattern.find(rawStatus)?.value?.trimEnd(',', ';', ')', ']')
+    }
+
+    private fun capabilityHeader(selected: JSONObject?, protection: JSONObject?): String {
+        val direct = protection?.optString("proxy_capability").orEmpty()
+        if (direct.isNotBlank()) return direct
+        val headers = selected?.opt("headers")
+        if (headers is JSONObject) {
+            val keys = headers.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                if (key.equals("X-BXG-Capability", ignoreCase = true)) return headers.optString(key)
+            }
+        }
+        if (headers is org.json.JSONArray) {
+            for (index in 0 until headers.length()) {
+                val pair = headers.optJSONArray(index) ?: continue
+                if (pair.optString(0).equals("X-BXG-Capability", ignoreCase = true)) return pair.optString(1)
+            }
+        }
+        return ""
+    }
+
+    private fun probeLoopbackRange(rawUrl: String, capability: String): String {
+        var connection: HttpURLConnection? = null
+        return try {
+            connection = (URL(rawUrl).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 2_000
+                readTimeout = 2_000
+                instanceFollowRedirects = false
+                useCaches = false
+                requestMethod = "GET"
+                setRequestProperty("Range", "bytes=0-" + (MAX_PROXY_RANGE_BYTES - 1))
+                setRequestProperty("User-Agent", "Beixiaoguo-Diagnostic/1")
+                if (capability.isNotBlank()) setRequestProperty("X-BXG-Capability", capability)
+            }
+            val status = connection.responseCode
+            val input = if (status >= 400) connection.errorStream else runCatching { connection.inputStream }.getOrNull()
+            val readBytes = input?.use { stream ->
+                val buffer = ByteArray(256)
+                var total = 0
+                while (total < MAX_PROXY_RANGE_BYTES) {
+                    val count = stream.read(buffer, 0, minOf(buffer.size, MAX_PROXY_RANGE_BYTES - total))
+                    if (count <= 0) break
+                    total += count
+                }
+                total
+            } ?: 0
+            when {
+                status == 206 && readBytes > 0 -> "PASS(HTTP=206;bytes=" + readBytes + ")"
+                status in 200..299 && readBytes > 0 -> "WARN(HTTP=" + status + ";bytes=" + readBytes + ";range ignored)"
+                else -> "FAIL(HTTP=" + status + ";bytes=" + readBytes + ")"
+            }
+        } catch (error: Throwable) {
+            "FAIL(" + error.javaClass.simpleName + ":" + (error.message ?: "").take(100) + ")"
+        } finally {
+            connection?.disconnect()
         }
     }
 
