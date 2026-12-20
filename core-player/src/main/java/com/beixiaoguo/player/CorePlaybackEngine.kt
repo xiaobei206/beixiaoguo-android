@@ -315,8 +315,9 @@ class CorePlaybackEngine(
     private var prewarmJob: Job? = null
     @Volatile private var labConfig = PlaybackLabConfig()
     private val mediaDiskCache = PlaybackMediaCache(appContext)
-    private val prewarmedVariants = object : LinkedHashMap<String, Pair<Long, List<PlaybackVariant>>>(8, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<Long, List<PlaybackVariant>>>?): Boolean = size > 12
+    private val prewarmedVariants = object : LinkedHashMap<String, Pair<Long, List<PlaybackVariant>>>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<Long, List<PlaybackVariant>>>?): Boolean =
+            size > maxOf(32, labConfig.resourceDepth + labConfig.homeFeedMetaDepth + 12)
     }
     private val activeJobGeneration = AtomicLong(0L)
     private val mutableState = MutableStateFlow(PlaybackSnapshot())
