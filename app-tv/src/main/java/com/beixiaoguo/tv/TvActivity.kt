@@ -798,7 +798,7 @@ private fun TvRoot(lifecycleOwner: LifecycleOwner) {
                                 )
                                 scope.launch {
                                     val result = runCatching {
-                                        DiagnosticLanSender.send(peer, "贝小果 TV", "0.1.22", report)
+                                        DiagnosticLanSender.send(peer, "贝小果 TV", BuildConfig.VERSION_NAME, report)
                                     }
                                     tvDiagBusy = false
                                     tvDiagStatus = result.fold(

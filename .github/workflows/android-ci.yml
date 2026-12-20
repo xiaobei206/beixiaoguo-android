@@ -71,7 +71,7 @@ jobs:
       - name: Upload debug APKs
         uses: actions/upload-artifact@v4
         with:
-          name: beixiaoguo-android-build20-v0.1.27-feed-search-diagnostic-fixes
+          name: beixiaoguo-android-build21-v0.1.28-player-ui-menus
           if-no-files-found: error
           retention-days: 14
           path: |

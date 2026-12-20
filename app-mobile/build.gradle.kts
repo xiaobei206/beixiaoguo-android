@@ -10,8 +10,8 @@ android {
         applicationId = "com.beixiaoguo.mobile"
         minSdk = 24
         targetSdk = 35
-        versionCode = 28
-        versionName = "0.1.27"
+        versionCode = 29
+        versionName = "0.1.28"
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
     }
     buildFeatures {
