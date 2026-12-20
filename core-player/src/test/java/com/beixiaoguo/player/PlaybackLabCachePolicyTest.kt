@@ -33,7 +33,7 @@ class PlaybackLabCachePolicyTest {
 
         assertEquals(60, normalized.delaySeconds)
         assertEquals(9, normalized.resourceDepth)
-        assertEquals(4096, normalized.ramLimitMiB)
+        assertEquals(8192, normalized.ramLimitMiB)
         assertEquals(16 * 1024, normalized.diskLimitMiB)
     }
 }

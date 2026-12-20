@@ -1,6 +1,6 @@
 ## 2026-12-20 — In-app updater and signed-install fallback
 
-- Mobile 0.1.40 / versionCode 41; TV 0.1.36 / versionCode 37.
+- Mobile 0.1.41 / versionCode 42; TV 0.1.37 / versionCode 38.
 - Added stable numeric Release selection and per-release update JSON validation; incomplete Releases without metadata are skipped.
 - The updater downloads the mobile APK from h.henhei.win first, falls back to the official Release asset, reuses only SHA-256-verified cache entries, enforces the 200 MiB ceiling, and installs via PackageInstaller with explicit user action on Android 12+.
 - Added unknown-source permission continuation on resume, persisted install state/confirmation intents, status broadcasts, and verified-APK/system-installer/browser fallbacks.
@@ -263,3 +263,9 @@ xiaobei206/beixiaoguo-core-rust 的 v1.0.0 中 crates/core-protocol/src/catalog.
 
 - Defined the fallback episode scope before deriving the RAM resource key; the previous order referenced `scopeKey` before declaration and failed Kotlin compilation.
 - Version codes/names were incremented for both mobile and TV. Exact-SHA CI remains required.
+
+
+## Unit-test expectation sync — 0.1.41/0.1.37
+
+- Updated `PlaybackLabCachePolicyTest`: the normalized RAM target limit is 8192 MiB under schema v9, not the pre-v9 4096 MiB limit.
+- Incremented mobile/TV version names and codes for this source/test change. Exact-current-SHA CI must pass before release.
