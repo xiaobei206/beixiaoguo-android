@@ -1,3 +1,12 @@
+## 2026-12-20 — CI test syntax fix
+
+- Mobile 0.1.36 / versionCode 37; TV 0.1.32 / versionCode 33.
+- Fixed the missing closing parenthesis in `RamByteCacheTest.directBuffersAndExactCoverage`. The adjacent-range assertion remains 8 bytes.
+- Launcher icon is now layered: transparent object foreground + light circuit background, with Android adaptive icon and legacy fallback resources. About dialog renders the layers separately.
+- CI artifact: `beixiaoguo-android-mobile-v0.1.36-TV-v0.1.32-ci`. Release remains blocked until CI is green.
+
+---
+
 ## 2026-12-20 — Launcher icon correction and RAM interval test
 
 - Mobile 0.1.35 / versionCode 36; TV 0.1.31 / versionCode 32.
