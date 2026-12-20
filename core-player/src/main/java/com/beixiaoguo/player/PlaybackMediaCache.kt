@@ -185,7 +185,7 @@ internal class PlaybackMediaCache(context: Context) : ComponentCallbacks2 {
             config.ramCacheEnabled && ramCache.snapshot().effectiveBudgetBytes > 0L
         if (!directEligible && !protectedLoopbackRamEligible) return measuredUpstream
 
-        val resourceKey = canonicalCacheKey(sourceUrl)
+        val resourceKey = playbackResourceKey(sourceUrl, protected, episodeScopeKey) { canonicalCacheKey(it) }
         val scopeKey = episodeScopeKey.takeIf { it.isNotBlank() } ?: "resource#$resourceKey"
         val ramAwareUpstream = object : DataSource.Factory {
             override fun createDataSource(): DataSource =
@@ -359,4 +359,16 @@ internal class PlaybackMediaCache(context: Context) : ComponentCallbacks2 {
             lru.addAll(skipped)
         }
     }
+}
+
+
+/** Stable key selection for protected loopback media; avoids transient proxy-port URLs. */
+internal fun playbackResourceKey(
+    sourceUrl: String,
+    isProtected: Boolean,
+    episodeScopeKey: String,
+    canonicalize: (String) -> String,
+): String {
+    if (isProtected && episodeScopeKey.isNotBlank()) return "cenc-loopback:$episodeScopeKey"
+    return canonicalize(sourceUrl)
 }

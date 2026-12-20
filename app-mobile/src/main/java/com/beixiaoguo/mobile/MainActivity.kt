@@ -192,6 +192,10 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
     var feedPlaybackTrigger by remember { mutableIntStateOf(0) }
     var lastFeedFirstFrameKey by remember { mutableStateOf("") }
     var feedChannel by rememberSaveable { mutableStateOf("推荐") }
+    val activeFeedChannel = normalizeHomeFeedChannel(feedChannel)
+    LaunchedEffect(activeFeedChannel) {
+        if (feedChannel != activeFeedChannel) feedChannel = activeFeedChannel
+    }
     var feedRefreshEpoch by rememberSaveable { mutableIntStateOf(0) }
     val feedHistoryPrefs = remember(context.applicationContext) {
         context.applicationContext.getSharedPreferences("home_feed_randomizer", Context.MODE_PRIVATE)
@@ -285,7 +289,7 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
         feedHistoryPrefs.edit().putString("recent_feed_keys", next.joinToString("\n")).apply()
     }
 
-    suspend fun refreshFeed(channel: String = feedChannel) {
+    suspend fun refreshFeed(channel: String = activeFeedChannel) {
         feedLoading = true
         feedError = ""
         feedCursor = ""
@@ -345,7 +349,7 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
         val prev = feedCursor
         feedLoadingMore = true
         try {
-            val page = repository.discoverPage(feedChannel, prev)
+            val page = repository.discoverPage(activeFeedChannel, prev)
             val currentKeys = feed.map { it.hardKey }.toSet()
             val nextCards = HomeFeedOrdering.shuffle(
                 page.items.filterNot { it.hardKey in currentKeys },
@@ -569,12 +573,12 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
         playback.workId == selectedFeedCard.id && (playback.firstFrameMs > 0L || playback.isPlaying)
     val homeFeedBufferCount = playbackLabState.activeConfig.homeFeedBufferCount
 
-    LaunchedEffect(feedChannel, feedRefreshEpoch) {
+    LaunchedEffect(activeFeedChannel, feedRefreshEpoch) {
         // Publish the last successful first-page snapshot before the network refresh.
         // Only card metadata is stored; playback URLs, proxy headers and CENC capabilities never enter this cache.
         engine.stopForFeedSwitch()
         val cachedCards = runCatching {
-            val array = JSONArray(homeFeedCachePrefs.getString("cards:" + feedChannel, "[]").orEmpty())
+            val array = JSONArray(homeFeedCachePrefs.getString("cards:" + activeFeedChannel, "[]").orEmpty())
             (0 until array.length()).mapNotNull { index ->
                 array.optJSONObject(index)?.let { WorkCard.fromStoredJson(it) }
             }.take(24)
@@ -587,10 +591,10 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
         } else {
             feed = emptyList()
         }
-        refreshFeed(feedChannel)
+        refreshFeed(activeFeedChannel)
     }
 
-    LaunchedEffect(feedChannel) {
+    LaunchedEffect(activeFeedChannel) {
         preloadedFeedDetails = emptyMap()
         feedPrefetchJobs.values.forEach { it.cancel() }
         feedPrefetchJobs.clear()
@@ -607,7 +611,7 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
 
     // Resolve upcoming card details and first-episode playback variants in the background.
     // Limit concurrency, and cancel jobs that are no longer in the current lookahead window.
-    LaunchedEffect(feedVisible, feedChannel, pagerState.settledPage, feed.size, homeFeedBufferCount, currentFeedCardPlaying) {
+    LaunchedEffect(feedVisible, activeFeedChannel, pagerState.settledPage, feed.size, homeFeedBufferCount, currentFeedCardPlaying) {
         val currentIndex = pagerState.settledPage.coerceAtLeast(0)
         val lookahead = homeFeedBufferCount.coerceIn(0, 8)
         val keepKeys = (listOfNotNull(feed.getOrNull(currentIndex)?.hardKey) +
@@ -714,11 +718,12 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
     }
 
     fun selectFeedChannel(channel: String) {
-        if (channel != feedChannel) feedChannel = channel
+        val normalized = normalizeHomeFeedChannel(channel)
+        if (normalized != activeFeedChannel) feedChannel = normalized
     }
 
     fun refreshFreshBatch() {
-        PlaybackDiagnostics.record("FEED_REFRESH channel=" + feedChannel + "; cards=" + feed.size)
+        PlaybackDiagnostics.record("FEED_REFRESH channel=" + activeFeedChannel + "; cards=" + feed.size)
         recordFeedSeen(feed)
         feedRefreshEpoch += 1
     }
@@ -819,13 +824,13 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
                             danmakuComments = danmakuComments,
                             danmakuEnabled = danmakuEnabled,
                             playerAttachedToFeed = feedVisible,
-                            feedChannel = feedChannel,
+                            feedChannel = activeFeedChannel,
                             feedRefreshEpoch = feedRefreshEpoch,
                             onSelectFeedChannel = ::selectFeedChannel,
                             onRefreshFeed = ::refreshFreshBatch,
                             library = library,
                             libraryRevision = libraryRevision,
-                            onRetryRefresh = { scope.launch { refreshFeed(feedChannel) } },
+                            onRetryRefresh = { scope.launch { refreshFeed(activeFeedChannel) } },
                              onRetryPlayback = { card ->
                                  preloadedFeedDetails = preloadedFeedDetails - card.hardKey
                                  feedError = ""
@@ -1060,7 +1065,7 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
                 buildString {
                     appendLine("Tab=" + router.tab.name + "; TopRoute=" + (router.top?.javaClass?.simpleName ?: "none"))
                     appendLine("PlayerPresented=" + playerPresented + "; FeedVisible=" + feedVisible)
-                    appendLine("FeedChannel=" + feedChannel + "; Cards=" + feed.size + "; Loading=" + feedLoading +
+                    appendLine("FeedChannel=" + activeFeedChannel + "; Cards=" + feed.size + "; Loading=" + feedLoading +
                         "; SettledPage=" + pagerState.settledPage)
                     appendLine("FeedError=" + feedError.take(200))
                     val card = feed.getOrNull(pagerState.settledPage)

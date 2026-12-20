@@ -1,6 +1,7 @@
 name: Android Release
 
 on:
+  workflow_dispatch:
   push:
     branches: [main]
     tags:
@@ -10,7 +11,7 @@ permissions:
 
 jobs:
   build:
-    if: startsWith(github.ref, 'refs/tags/v') || (github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, 'publish-release'))
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v') || (github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, 'publish-release'))
     runs-on: ubuntu-latest
     env:
       ANDROID_HOME: /usr/local/lib/android/sdk
@@ -75,7 +76,7 @@ jobs:
           printf '%s' "$RELEASE_KEYSTORE_BASE64" | base64 --decode > "$keystore_path"
           chmod 600 "$keystore_path"
           test -s "$keystore_path"
-          keytool -list -storetype JKS -keystore "$keystore_path" \
+          keytool -list -keystore "$keystore_path" \
             -storepass "$RELEASE_KEYSTORE_PASSWORD" -alias "$RELEASE_KEY_ALIAS" >/dev/null
           echo "Release keystore decoded and alias verified."
 
@@ -147,3 +148,22 @@ jobs:
             release-assets/SHA256SUMS-mobile.txt
             release-assets/app-tv-release.apk
             release-assets/SHA256SUMS-tv.txt
+
+      - name: Refresh assets for existing release on manual dispatch
+        if: steps.release_check.outputs.exists == 'true' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release upload "v${{ steps.version.outputs.version }}" \
+            release-assets/app-mobile-release.apk \
+            release-assets/SHA256SUMS-mobile.txt \
+            release-assets/app-tv-release.apk \
+            release-assets/SHA256SUMS-tv.txt \
+            --repo "$GITHUB_REPOSITORY" --clobber
+
+      - name: Remove temporary release signing keystore
+        if: always()
+        shell: bash
+        run: rm -f "$GITHUB_WORKSPACE/.build/release-signing.jks"

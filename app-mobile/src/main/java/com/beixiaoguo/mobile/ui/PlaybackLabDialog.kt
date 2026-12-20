@@ -502,7 +502,7 @@ internal fun PlaybackLabDialog(
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Text(
-                                "Rust Core 安全边界：RAM/闪存缓存仅作用于非受保护 HTTPS 直连媒体；受保护 CENC 流、带凭证请求与本机 loopback 代理始终旁路。",
+                                "Rust Core 安全边界：闪存缓存仅作用于非受保护 HTTPS 直连媒体；带凭证请求不进入缓存；受保护 CENC 流与本机 loopback 代理永不落盘，仅允许进程内 RAM 缓存。",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = Color(0xFFD6C7A3),
                                 modifier = Modifier.padding(10.dp),

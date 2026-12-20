@@ -70,6 +70,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.ui.AspectRatioFrameLayout
 import coil.compose.AsyncImage
+import com.beixiaoguo.mobile.HOME_FEED_CHANNELS
 import com.beixiaoguo.domain.DanmakuComment
 import com.beixiaoguo.domain.LocalLibraryStore
 import com.beixiaoguo.domain.WorkCard
@@ -426,7 +427,7 @@ fun FeedScreen(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            listOf("推荐", "真人剧", "漫剧", "找剧", "电影", "经典").forEach { channel ->
+            HOME_FEED_CHANNELS.forEach { channel ->
                 FilterChip(
                     selected = feedChannel == channel,
                     onClick = { if (feedChannel != channel) onSelectFeedChannel(channel) },

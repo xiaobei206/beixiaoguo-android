@@ -690,6 +690,7 @@ class CorePlaybackEngine(
     /** Stop the current feed card without cancelling unrelated catalog HTTP requests. */
     fun stopForFeedSwitch() {
         pausePrewarm()
+        cancelTransitionQueue()
         val shouldCancelCore = activeJob?.isActive == true && resolvePlaybackInFlight.get() > 0
         generation.incrementAndGet()
         activeJobGeneration.incrementAndGet()
@@ -710,6 +711,8 @@ class CorePlaybackEngine(
 
     /** Cancel the active resolver, but only abort shared Core HTTP while resolvePlayback is in flight. */
     fun cancelCurrent() {
+        pausePrewarm()
+        cancelTransitionQueue()
         val shouldCancelCore = activeJob?.isActive == true && resolvePlaybackInFlight.get() > 0
         generation.incrementAndGet()
         activeJobGeneration.incrementAndGet()
@@ -966,9 +969,15 @@ class CorePlaybackEngine(
     }
 
 
+    private fun cancelTransitionQueue() {
+        transitionQueueJob?.cancel()
+        transitionQueueJob = null
+    }
+
     private fun pausePrewarm() {
         prewarmJob?.cancel()
         prewarmJob = null
+        cancelTransitionQueue()
     }
 
     private fun schedulePrewarm() {
@@ -1225,6 +1234,7 @@ class CorePlaybackEngine(
         activeJob?.cancel()
         sleepJob?.cancel()
         pausePrewarm()
+        cancelTransitionQueue()
         runCatching { player.stop() }
         player.release()
         scope.cancel()
