@@ -2,6 +2,7 @@
 
 package com.beixiaoguo.player
 
+import android.app.ActivityManager
 import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.res.Configuration
@@ -36,6 +37,9 @@ import java.util.concurrent.atomic.AtomicLong
  */
 internal class PlaybackMediaCache(context: Context) : ComponentCallbacks2 {
     private val appContext = context.applicationContext
+    private val activityManager = appContext.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+    @Volatile private var deviceTotalMemoryBytes = 0L
+    @Volatile private var deviceAvailableMemoryBytes = 0L
     companion object {
         private const val MIB = 1024L * 1024L
         private const val DISK_FRAGMENT_BYTES = 4L * MIB
@@ -81,16 +85,12 @@ internal class PlaybackMediaCache(context: Context) : ComponentCallbacks2 {
     }
 
     override fun onTrimMemory(level: Int) {
-        when (level) {
-            ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE ->
-                ramCache.trimToBudget(ramCache.snapshot().effectiveBudgetBytes / 2L)
-            ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW,
-            ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL,
-            ComponentCallbacks2.TRIM_MEMORY_BACKGROUND,
-            ComponentCallbacks2.TRIM_MEMORY_MODERATE,
-            ComponentCallbacks2.TRIM_MEMORY_COMPLETE -> ramCache.trimToBudget(0L)
-            // In particular, do not clear useful cache solely for TRIM_MEMORY_UI_HIDDEN.
-            else -> Unit
+        val allocated=ramCache.snapshot().allocatedBytes
+        when(level){
+            ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE->ramCache.trimToBudget(allocated*3L/4L)
+            ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW,ComponentCallbacks2.TRIM_MEMORY_BACKGROUND,ComponentCallbacks2.TRIM_MEMORY_MODERATE->ramCache.trimToBudget(allocated/2L)
+            ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL,ComponentCallbacks2.TRIM_MEMORY_COMPLETE->ramCache.trimToBudget(0L)
+            else->Unit
         }
     }
 
@@ -110,25 +110,24 @@ internal class PlaybackMediaCache(context: Context) : ComponentCallbacks2 {
     fun configure(next: PlaybackLabConfig) {
         config = next.normalized()
         evictor.updateMaxBytes(config.diskLimitMiB.toLong() * MIB)
-        val targetBytes = config.ramLimitMiB.toLong() * MIB
-        val effectiveBudget = if (config.ramCacheEnabled) {
-            minOf(targetBytes, Runtime.getRuntime().maxMemory() / 5L)
-        } else 0L
-        ramCache.configure(effectiveBudget)
-        if (activeScopeWorkId.isNotBlank() && activeScopeIndex >= 0) {
-            ramCache.setActiveEpisode(activeScopeWorkId, activeScopeIndex, config.backCacheEpisodes)
-        }
-        diskError = ""
-        if (config.diskMode == DiskCacheMode.OFF || config.diskLimitMiB <= 0) {
-            diskWriteUntilElapsedMs = 0L
-        }
+        refreshRamBudget(forceApply=true)
+        if(activeScopeWorkId.isNotBlank()&&activeScopeIndex>=0)ramCache.setActiveEpisode(activeScopeWorkId,activeScopeIndex,config.backCacheEpisodes,forwardCacheEpisodes())
     }
 
-    fun setActiveEpisode(workId: String, episodeIndex: Int, backCacheEpisodes: Int) {
-        activeScopeWorkId = workId
-        activeScopeIndex = episodeIndex
-        ramCache.setActiveEpisode(workId, episodeIndex, backCacheEpisodes)
+    fun setActiveEpisode(workId:String,episodeIndex:Int,backCacheEpisodes:Int,forwardCacheEpisodes:Int=0){
+        activeScopeWorkId=workId;activeScopeIndex=episodeIndex;ramCache.setActiveEpisode(workId,episodeIndex,backCacheEpisodes,forwardCacheEpisodes)
     }
+    fun setFeedWindow(keepWorkIds:Set<String>,unlimitedBack:Boolean){refreshRamBudget();ramCache.setFeedWindow(keepWorkIds,unlimitedBack)}
+    fun clearFeedWindow()=ramCache.clearFeedWindow()
+    private fun forwardCacheEpisodes()=(config.resourceDepth+if(config.mediaPrefetchEnabled)config.mediaPrefetchDepth else 0).coerceIn(0,70)
+    private fun refreshRamBudget(forceApply:Boolean=false){
+        val info=ActivityManager.MemoryInfo();activityManager.getMemoryInfo(info)
+        deviceTotalMemoryBytes=info.totalMem.coerceAtLeast(0L);deviceAvailableMemoryBytes=info.availMem.coerceAtLeast(0L)
+        val effective=computeEffectiveRamBudgetBytes(config.ramLimitMiB.toLong()*MIB,deviceTotalMemoryBytes,deviceAvailableMemoryBytes,config.ramCacheEnabled)
+        if(forceApply||effective!=ramCache.snapshot().effectiveBudgetBytes)ramCache.configure(effective)
+    }
+    fun isProtectedResourceFullyCached(scopeKey:String)=ramCache.isFullyCached("cenc-loopback:$scopeKey",scopeKey)
+
 
     fun noteNetworkTrouble() {
         if (config.diskMode == DiskCacheMode.ON_DEMAND && config.diskLimitMiB > 0) {
@@ -169,23 +168,21 @@ internal class PlaybackMediaCache(context: Context) : ComponentCallbacks2 {
      * Capability headers are held only by the in-memory upstream instance and are not logged.
      */
     fun wrap(
-        upstream: DataSource.Factory,
-        sourceUrl: String,
-        protected: Boolean,
-        headers: Map<String, String>,
-        episodeScopeKey: String = "",
+        upstream: DataSource.Factory, sourceUrl: String, protected: Boolean, headers: Map<String, String>,
+        episodeScopeKey: String = "", ramOnly: Boolean = false,
     ): DataSource.Factory {
+        refreshRamBudget()
         val measuredUpstream = object : DataSource.Factory {
             override fun createDataSource(): DataSource = upstream.createDataSource().apply {
                 addTransferListener(networkCounter)
             }
         }
-        val directEligible = eligible(sourceUrl, protected, headers)
+        val directEligible = eligible(sourceUrl, protected, headers) || (ramOnly && !protected && sourceUrl.startsWith("https://",ignoreCase=true))
         val protectedLoopbackRamEligible = protected && isLoopbackHttp(sourceUrl) &&
             config.ramCacheEnabled && ramCache.snapshot().effectiveBudgetBytes > 0L
         if (!directEligible && !protectedLoopbackRamEligible) return measuredUpstream
 
-        val resourceKey = playbackResourceKey(sourceUrl, protected, episodeScopeKey) { canonicalCacheKey(it) }
+        val resourceKey = if(protected&&ramOnly) "cenc-loopback:$episodeScopeKey" else canonicalCacheKey(sourceUrl)
         val scopeKey = episodeScopeKey.takeIf { it.isNotBlank() } ?: "resource#$resourceKey"
         val ramAwareUpstream = object : DataSource.Factory {
             override fun createDataSource(): DataSource =
@@ -195,7 +192,7 @@ internal class PlaybackMediaCache(context: Context) : ComponentCallbacks2 {
         }
 
         // Never permit protected loopback bytes, or its headers, into disk/SimpleCache.
-        if (protected) return ramAwareUpstream
+        if (protected || ramOnly) return ramAwareUpstream
 
         return object : DataSource.Factory {
             override fun createDataSource(): DataSource {
@@ -235,6 +232,7 @@ internal class PlaybackMediaCache(context: Context) : ComponentCallbacks2 {
     }
 
     fun snapshot(resourceEntries: Int, resourceBytesEstimate: Long): PlaybackLabStats {
+        refreshRamBudget()
         val initialized = cacheDelegate.isInitialized()
         val diskUsed = if (initialized) runCatching { cacheDelegate.value.cacheSpace }.getOrDefault(0L) else 0L
         val status = when {
@@ -255,6 +253,8 @@ internal class PlaybackMediaCache(context: Context) : ComponentCallbacks2 {
             memoryCachedBytes = memory.cachedBytes,
             memoryCachedEpisodes = memory.cachedEpisodes,
             memoryHitBytes = memory.hitBytes,
+            deviceTotalMemoryBytes = deviceTotalMemoryBytes,
+            deviceAvailableMemoryBytes = deviceAvailableMemoryBytes,
             diskCacheInitialized = initialized,
             diskUsedBytes = diskUsed,
             diskLimitBytes = config.diskLimitMiB.toLong() * MIB,
@@ -371,4 +371,11 @@ internal fun playbackResourceKey(
 ): String {
     if (isProtected && episodeScopeKey.isNotBlank()) return "cenc-loopback:$episodeScopeKey"
     return canonicalize(sourceUrl)
+}
+
+internal fun computeEffectiveRamBudgetBytes(targetBytes:Long,totalMemBytes:Long,availMemBytes:Long,enabled:Boolean):Long{
+    if(!enabled||targetBytes<=0L||totalMemBytes<=0L||availMemBytes<=0L)return 0L
+    val sixGiB=6L*1024L*1024L*1024L
+    return if(totalMemBytes<=sixGiB) minOf(targetBytes,totalMemBytes*12L/100L,availMemBytes/4L,384L*1024L*1024L).coerceAtLeast(0L)
+    else minOf(targetBytes,totalMemBytes/4L,availMemBytes/2L).coerceAtLeast(0L)
 }

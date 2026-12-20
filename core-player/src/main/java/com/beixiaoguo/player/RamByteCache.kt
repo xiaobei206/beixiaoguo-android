@@ -1,301 +1,159 @@
 @file:OptIn(androidx.media3.common.util.UnstableApi::class)
-
 package com.beixiaoguo.player
-
 import android.net.Uri
 import androidx.media3.common.C
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.TransferListener
 import java.io.IOException
-import java.util.BitSet
+import java.nio.ByteBuffer
 import java.util.LinkedHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import kotlin.math.max
 import kotlin.math.min
 
-/** Bounded RAM byte cache. Only covered bytes may be served; cache misses fall through to upstream. */
-internal class RamByteCache(private val chunkBytes: Int = DEFAULT_CHUNK_BYTES) {
-    companion object { const val DEFAULT_CHUNK_BYTES = 256 * 1024 }
-
-    internal data class Snapshot(
-        val effectiveBudgetBytes: Long,
-        val allocatedBytes: Long,
-        val cachedBytes: Long,
-        val cachedEpisodes: Int,
-        val hitBytes: Long,
-    )
-
-    private data class ChunkKey(val scopeKey: String, val resourceKey: String, val chunkIndex: Long)
-    private data class ResourceKey(val scopeKey: String, val resourceKey: String)
-    private class Chunk(val bytes: ByteArray, val coverage: BitSet, val allocationBytes: Long) {
-        var coveredBytes = 0
+internal class RamByteCache(private val chunkBytes:Int=DEFAULT_CHUNK_BYTES) {
+    companion object { const val DEFAULT_CHUNK_BYTES=512*1024 }
+    internal data class Snapshot(val effectiveBudgetBytes:Long,val allocatedBytes:Long,val cachedBytes:Long,val cachedEpisodes:Int,val hitBytes:Long)
+    private data class ChunkKey(val scopeKey:String,val resourceKey:String,val chunkIndex:Long)
+    private data class ResourceKey(val scopeKey:String,val resourceKey:String)
+    private data class Range(val start:Int,val endExclusive:Int)
+    private class Chunk(val buffer:ByteBuffer,val allocation:Long){val coverage=ArrayList<Range>(2);var covered=0}
+    private val chunks=LinkedHashMap<ChunkKey,Chunk>(16,.75f,true)
+    private val lengths=HashMap<ResourceKey,Long>()
+    private val feedWorkIds=LinkedHashSet<String>()
+    private var budget=0L;private var allocated=0L;private var cached=0L;private var hits=0L
+    init{require(chunkBytes>0)}
+    @Synchronized fun configure(maxBytes:Long){budget=maxBytes.coerceAtLeast(0L);if(budget==0L)clearLocked(true) else evictToBudget(0L)}
+    @Synchronized fun setResourceLength(resourceKey:String,scopeKey:String,totalLength:Long){if(resourceKey.isNotBlank()&&scopeKey.isNotBlank()&&totalLength>=0)lengths[ResourceKey(scopeKey,resourceKey)]=totalLength}
+    @Synchronized fun resourceLength(resourceKey:String,scopeKey:String)=lengths[ResourceKey(scopeKey,resourceKey)]
+    @Synchronized fun setActiveEpisode(workId:String,episodeIndex:Int,backCacheEpisodes:Int,forwardCacheEpisodes:Int=0){
+        if(workId.isBlank()||episodeIndex<0){pruneFeedWindow();return}
+        val back=backCacheEpisodes.coerceIn(0,50);val forward=forwardCacheEpisodes.coerceIn(0,70)
+        val first=if(back==0)0 else (episodeIndex-back).coerceAtLeast(0)
+        val last=(episodeIndex.toLong()+forward).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        prune { scope->val work=scope.substringBefore('#');if(work in feedWorkIds)true else if(work!=workId)false
+            else scope.substringAfter('#',"").substringBefore('|').toIntOrNull()?.let{it in first..last}==true}
     }
-
-    private val chunks = LinkedHashMap<ChunkKey, Chunk>(16, 0.75f, true)
-    private val resourceLengths = HashMap<ResourceKey, Long>()
-    private var budgetBytes = 0L
-    private var allocatedBytes = 0L
-    private var cachedBytes = 0L
-    private var hitBytes = 0L
-
-    @Synchronized fun configure(maxBytes: Long) {
-        budgetBytes = maxBytes.coerceAtLeast(0L)
-        if (budgetBytes == 0L) clearLocked(resetCounters = true) else evictToBudget(0L)
+    @Synchronized fun setFeedWindow(keepWorkIds:Set<String>,unlimitedBack:Boolean){
+        val valid=keepWorkIds.filterTo(LinkedHashSet()){it.isNotBlank()}
+        if(unlimitedBack)feedWorkIds.addAll(valid) else {feedWorkIds.clear();feedWorkIds.addAll(valid)}
+        if(!unlimitedBack&&valid.isEmpty())prune{false}else pruneFeedWindow()
     }
-
-    @Synchronized fun setResourceLength(resourceKey: String, scopeKey: String, totalLength: Long) {
-        if (resourceKey.isNotBlank() && scopeKey.isNotBlank() && totalLength >= 0L) {
-            resourceLengths[ResourceKey(scopeKey, resourceKey)] = totalLength
+    @Synchronized fun clearFeedWindow(){feedWorkIds.clear()}
+    @Synchronized fun read(resourceKey:String,scopeKey:String,position:Long,target:ByteArray,targetOffset:Int,length:Int):Int{
+        if(budget<=0||length<=0||position<0||targetOffset<0||targetOffset>target.size||length>target.size-targetOffset)return 0
+        var copied=0;var cursor=position
+        while(copied<length){
+            val offset=(cursor%chunkBytes).toInt()
+            val chunk=chunks[ChunkKey(scopeKey,resourceKey,cursor/chunkBytes)]?:break
+            val range=chunk.coverage.firstOrNull{offset>=it.start&&offset<it.endExclusive}?:break
+            val count=min(length-copied,range.endExclusive-offset);if(count<=0)break
+            val view=chunk.buffer.duplicate();view.position(offset);view.limit(offset+count);view.get(target,targetOffset+copied,count)
+            copied+=count;cursor+=count
         }
-    }
-
-    @Synchronized fun resourceLength(resourceKey: String, scopeKey: String): Long? =
-        resourceLengths[ResourceKey(scopeKey, resourceKey)]
-
-    /** Keep current plus configured earlier episodes; zero delegates history retention to RAM LRU. */
-    @Synchronized fun setActiveEpisode(workId: String, episodeIndex: Int, backCacheEpisodes: Int) {
-        if (workId.isBlank() || episodeIndex < 0) {
-            clearLocked(resetCounters = false)
-            return
-        }
-        val prefix = "$workId#"
-        val keep = backCacheEpisodes.coerceIn(0, 50)
-        val minEpisode = (episodeIndex - keep).coerceAtLeast(0)
-        val retain: (String) -> Boolean = { scope ->
-            val index = scope.takeIf { it.startsWith(prefix) }?.substringAfterLast('#')?.substringBefore('|')?.toIntOrNull()
-            index != null && index <= episodeIndex && (keep == 0 || index >= minEpisode)
-        }
-        val chunkIterator = chunks.entries.iterator()
-        while (chunkIterator.hasNext()) {
-            val entry = chunkIterator.next()
-            if (!retain(entry.key.scopeKey)) removeChunk(chunkIterator, entry.value)
-        }
-        val lengthIterator = resourceLengths.keys.iterator()
-        while (lengthIterator.hasNext()) if (!retain(lengthIterator.next().scopeKey)) lengthIterator.remove()
-    }
-
-    @Synchronized fun read(
-        resourceKey: String, scopeKey: String, position: Long,
-        target: ByteArray, targetOffset: Int, length: Int,
-    ): Int {
-        if (budgetBytes <= 0L || length <= 0 || position < 0L) return 0
-        var copied = 0
-        var cursor = position
-        while (copied < length) {
-            val chunkOffset = (cursor % chunkBytes).toInt()
-            val key = ChunkKey(scopeKey, resourceKey, cursor / chunkBytes)
-            val chunk = chunks[key] ?: break
-            if (!chunk.coverage.get(chunkOffset)) break
-            val end = min(chunkBytes, chunk.coverage.nextClearBit(chunkOffset))
-            val count = min(length - copied, end - chunkOffset)
-            if (count <= 0) break
-            System.arraycopy(chunk.bytes, chunkOffset, target, targetOffset + copied, count)
-            copied += count
-            cursor += count
-            if (chunkOffset + count < chunkBytes) break
-        }
-        if (copied > 0) hitBytes += copied
+        if(copied>0)hits+=copied.toLong()
         return copied
     }
-
-    @Synchronized fun put(
-        resourceKey: String, scopeKey: String, position: Long,
-        source: ByteArray, sourceOffset: Int, length: Int,
-    ) {
-        if (budgetBytes <= 0L || resourceKey.isBlank() || scopeKey.isBlank() || position < 0L || length <= 0) return
-        var copied = 0
-        var cursor = position
-        while (copied < length) {
-            val chunkOffset = (cursor % chunkBytes).toInt()
-            val count = min(length - copied, chunkBytes - chunkOffset)
-            val key = ChunkKey(scopeKey, resourceKey, cursor / chunkBytes)
-            var chunk = chunks[key]
-            if (chunk == null) {
-                // Account for both the byte array and the coverage bitmap, not just media bytes.
-                val allocation = chunkBytes.toLong() + ((chunkBytes + 7) / 8).toLong()
-                if (allocation > budgetBytes) return
-                evictToBudget(allocation)
-                if (allocatedBytes + allocation > budgetBytes) return
-                chunk = Chunk(ByteArray(chunkBytes), BitSet(chunkBytes), allocation)
-                chunks[key] = chunk
-                allocatedBytes += allocation
+    @Synchronized fun hasCoveredByte(resourceKey:String,scopeKey:String,position:Long):Boolean{
+        if(budget<=0||position<0)return false
+        val offset=(position%chunkBytes).toInt()
+        val chunk=chunks[ChunkKey(scopeKey,resourceKey,position/chunkBytes)]?:return false
+        return chunk.coverage.any{offset>=it.start&&offset<it.endExclusive}
+    }
+    @Synchronized fun isFullyCached(resourceKey:String,scopeKey:String):Boolean{
+        val total=lengths[ResourceKey(scopeKey,resourceKey)]?:return false
+        if(total<=0)return false
+        var cursor=0L
+        while(cursor<total){
+            val index=cursor/chunkBytes;val offset=(cursor%chunkBytes).toInt()
+            val chunk=chunks[ChunkKey(scopeKey,resourceKey,index)]?:return false
+            val range=chunk.coverage.firstOrNull{offset>=it.start&&offset<it.endExclusive}?:return false
+            val next=min(total,index*chunkBytes+range.endExclusive);if(next<=cursor)return false;cursor=next
+        }
+        return true
+    }
+    @Synchronized fun put(resourceKey:String,scopeKey:String,position:Long,source:ByteArray,sourceOffset:Int,length:Int){
+        if(budget<=0||resourceKey.isBlank()||scopeKey.isBlank()||position<0||sourceOffset<0||sourceOffset>source.size||length<=0||length>source.size-sourceOffset)return
+        var copied=0;var cursor=position
+        while(copied<length){
+            val offset=(cursor%chunkBytes).toInt();val count=min(length-copied,chunkBytes-offset)
+            val key=ChunkKey(scopeKey,resourceKey,cursor/chunkBytes);var chunk=chunks[key]
+            if(chunk==null){
+                val bytes=chunkBytes.toLong();if(bytes>budget)return;evictToBudget(bytes);if(allocated+bytes>budget)return
+                val direct=try{ByteBuffer.allocateDirect(chunkBytes)}catch(_:OutOfMemoryError){return}
+                chunk=Chunk(direct,bytes);chunks[key]=chunk;allocated+=bytes
             }
-            val newlyCovered = count - chunk.coverage.get(chunkOffset, chunkOffset + count).cardinality()
-            System.arraycopy(source, sourceOffset + copied, chunk.bytes, chunkOffset, count)
-            chunk.coverage.set(chunkOffset, chunkOffset + count)
-            if (newlyCovered > 0) {
-                chunk.coveredBytes += newlyCovered
-                cachedBytes += newlyCovered
-            }
-            cursor += count
-            copied += count
+            val end=offset+count;val additional=count-overlap(chunk.coverage,offset,end)
+            val view=chunk.buffer.duplicate();view.position(offset);view.limit(end);view.put(source,sourceOffset+copied,count)
+            merge(chunk.coverage,offset,end)
+            if(additional>0){chunk.covered+=additional;cached+=additional.toLong()}
+            cursor+=count;copied+=count
         }
     }
-
-    @Synchronized fun clear() = clearLocked(resetCounters = true)
-
-    /** Evict least-recently-used chunks under OS memory pressure without changing the target budget. */
-    @Synchronized fun trimToBudget(maxBytes: Long) {
-        val target = maxBytes.coerceAtLeast(0L)
-        if (target == 0L) {
-            clearLocked(resetCounters = false)
-            return
+    @Synchronized fun clear(){clearLocked(true)}
+    @Synchronized fun trimToBudget(maxBytes:Long){
+        val target=maxBytes.coerceAtLeast(0L);if(target==0L){clearLocked(false);return}
+        val it=chunks.entries.iterator();while(allocated>target&&it.hasNext())remove(it,it.next().value)
+    }
+    @Synchronized fun snapshot()=Snapshot(budget,allocated,cached,chunks.keys.asSequence().map{it.scopeKey}.distinct().count(),hits)
+    @Synchronized internal fun usesDirectBuffers()=chunks.values.all{it.buffer.isDirect}
+    private fun overlap(ranges:List<Range>,start:Int,end:Int)=ranges.sumOf{(min(end,it.endExclusive)-max(start,it.start)).coerceAtLeast(0)}
+    private fun merge(ranges:MutableList<Range>,start:Int,end:Int){
+        var left=start;var right=end;var inserted=false;val result=ArrayList<Range>(ranges.size+1)
+        for(r in ranges)when{
+            r.endExclusive<left->result+=r
+            right<r.start->{if(!inserted){result+=Range(left,right);inserted=true};result+=r}
+            else->{left=min(left,r.start);right=max(right,r.endExclusive)}
         }
-        val iterator = chunks.entries.iterator()
-        while (allocatedBytes > target && iterator.hasNext()) {
-            removeChunk(iterator, iterator.next().value)
-        }
+        if(!inserted)result+=Range(left,right);ranges.clear();ranges.addAll(result)
     }
-
-    @Synchronized fun snapshot(): Snapshot = Snapshot(
-        effectiveBudgetBytes = budgetBytes,
-        allocatedBytes = allocatedBytes,
-        cachedBytes = cachedBytes,
-        cachedEpisodes = chunks.keys.asSequence().map { it.scopeKey }.distinct().count(),
-        hitBytes = hitBytes,
-    )
-
-    private fun evictToBudget(requestedBytes: Long) {
-        val iterator = chunks.entries.iterator()
-        while (allocatedBytes + requestedBytes > budgetBytes && iterator.hasNext()) {
-            val entry = iterator.next()
-            removeChunk(iterator, entry.value)
-        }
+    private fun pruneFeedWindow(){if(feedWorkIds.isNotEmpty())prune{it.substringBefore('#') in feedWorkIds}}
+    private fun prune(retain:(String)->Boolean){
+        val it=chunks.entries.iterator();while(it.hasNext()){val e=it.next();if(!retain(e.key.scopeKey))remove(it,e.value)}
+        val keys=lengths.keys.iterator();while(keys.hasNext())if(!retain(keys.next().scopeKey))keys.remove()
     }
-
-    private fun removeChunk(iterator: MutableIterator<MutableMap.MutableEntry<ChunkKey, Chunk>>, chunk: Chunk) {
-        iterator.remove()
-        allocatedBytes = (allocatedBytes - chunk.allocationBytes).coerceAtLeast(0L)
-        cachedBytes = (cachedBytes - chunk.coveredBytes).coerceAtLeast(0L)
+    private fun evictToBudget(requested:Long){val it=chunks.entries.iterator();while(allocated+requested>budget&&it.hasNext()){val e=it.next();remove(it,e.value)}}
+    private fun remove(it:MutableIterator<MutableMap.MutableEntry<ChunkKey,Chunk>>,chunk:Chunk){
+        it.remove();allocated=(allocated-chunk.allocation).coerceAtLeast(0);cached=(cached-chunk.covered).coerceAtLeast(0)
     }
-
-    private fun clearLocked(resetCounters: Boolean) {
-        chunks.clear()
-        resourceLengths.clear()
-        allocatedBytes = 0L
-        cachedBytes = 0L
-        if (resetCounters) hitBytes = 0L
-    }
+    private fun clearLocked(resetHits:Boolean){chunks.clear();lengths.clear();allocated=0;cached=0;if(resetHits)hits=0}
 }
-
-/**
- * Media3 adapter that tees network reads into RAM and serves covered ranges from memory.
- * If the full-resource length is unknown, first open asks upstream for it and preserves that
- * length for MP4 extractors; subsequent opens can use the saved length without a network open.
- */
 internal class RamCachingDataSource(
-    private val upstreamFactory: DataSource.Factory,
-    private val cache: RamByteCache,
-    private val resourceKey: String,
-    private val scopeKey: String,
-) : DataSource {
-    private val listeners = CopyOnWriteArrayList<TransferListener>()
-    private var originalSpec: DataSpec? = null
-    private var currentPosition = 0L
-    private var bytesRemaining = C.LENGTH_UNSET.toLong()
-    private var upstream: DataSource? = null
-    private var opened = false
-
-    override fun addTransferListener(transferListener: TransferListener) {
-        listeners.addIfAbsent(transferListener)
-        upstream?.addTransferListener(transferListener)
+    private val upstreamFactory:DataSource.Factory,private val cache:RamByteCache,private val resourceKey:String,private val scopeKey:String,
+):DataSource{
+    private val listeners=CopyOnWriteArrayList<TransferListener>()
+    private var spec:DataSpec?=null;private var position=0L;private var remaining=C.LENGTH_UNSET.toLong();private var upstream:DataSource?=null;private var opened=false
+    override fun addTransferListener(listener:TransferListener){listeners.addIfAbsent(listener);upstream?.addTransferListener(listener)}
+    override fun open(dataSpec:DataSpec):Long{
+        closeUpstream();spec=dataSpec;position=dataSpec.position;opened=true
+        if(dataSpec.length!=C.LENGTH_UNSET.toLong()){remaining=dataSpec.length;return remaining}
+        cache.resourceLength(resourceKey,scopeKey)?.let{remaining=(it-position).coerceAtLeast(0L);return remaining}
+        if(cache.hasCoveredByte(resourceKey,scopeKey,position)){remaining=C.LENGTH_UNSET.toLong();return remaining}
+        val source=upstreamFactory.createDataSource();listeners.forEach(source::addTransferListener)
+        return try{val len=source.open(dataSpec);upstream=source;remaining=len;if(len!=C.LENGTH_UNSET.toLong())cache.setResourceLength(resourceKey,scopeKey,position+len);len}
+        catch(t:IOException){runCatching{source.close()};opened=false;spec=null;throw t}
     }
-
-    @Throws(IOException::class)
-    override fun open(dataSpec: DataSpec): Long {
-        closeUpstream()
-        originalSpec = dataSpec
-        currentPosition = dataSpec.position
-        opened = true
-        if (dataSpec.length != C.LENGTH_UNSET.toLong()) {
-            bytesRemaining = dataSpec.length
-            return bytesRemaining
-        }
-        val knownLength = cache.resourceLength(resourceKey, scopeKey)
-        if (knownLength != null) {
-            bytesRemaining = (knownLength - dataSpec.position).coerceAtLeast(0L)
-            return bytesRemaining
-        }
-        val source = upstreamFactory.createDataSource()
-        listeners.forEach(source::addTransferListener)
-        return try {
-            val length = source.open(dataSpec)
-            upstream = source
-            bytesRemaining = length
-            if (length != C.LENGTH_UNSET.toLong()) cache.setResourceLength(resourceKey, scopeKey, dataSpec.position + length)
-            length
-        } catch (error: IOException) {
-            runCatching { source.close() }
-            opened = false
-            originalSpec = null
-            throw error
-        }
+    override fun read(buffer:ByteArray,offset:Int,length:Int):Int{
+        if(!opened)throw IllegalStateException("DataSource is not open");if(length==0)return 0;if(remaining==0L)return C.RESULT_END_OF_INPUT
+        val allowed=if(remaining==C.LENGTH_UNSET.toLong())length else min(length.toLong(),remaining).toInt();if(allowed<=0)return C.RESULT_END_OF_INPUT
+        val hit=cache.read(resourceKey,scopeKey,position,buffer,offset,allowed)
+        if(hit>0){closeUpstream();advance(hit);return hit}
+        val source=ensureUpstream();val start=position;val n=source.read(buffer,offset,allowed)
+        if(n>0){cache.put(resourceKey,scopeKey,start,buffer,offset,n);advance(n)}
+        else if(n==C.RESULT_END_OF_INPUT){remaining=0L;cache.setResourceLength(resourceKey,scopeKey,position)}
+        return n
     }
-
-    @Throws(IOException::class)
-    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
-        if (!opened) throw IllegalStateException("DataSource is not open")
-        if (length == 0) return 0
-        if (bytesRemaining == 0L) return C.RESULT_END_OF_INPUT
-        val allowed = if (bytesRemaining == C.LENGTH_UNSET.toLong()) length else min(length.toLong(), bytesRemaining).toInt()
-        if (allowed <= 0) return C.RESULT_END_OF_INPUT
-
-        val cached = cache.read(resourceKey, scopeKey, currentPosition, buffer, offset, allowed)
-        if (cached > 0) {
-            closeUpstream()
-            advance(cached)
-            return cached
-        }
-
-        val source = ensureUpstream()
-        val start = currentPosition
-        val read = source.read(buffer, offset, allowed)
-        if (read > 0) {
-            cache.put(resourceKey, scopeKey, start, buffer, offset, read)
-            advance(read)
-        } else if (read == C.RESULT_END_OF_INPUT) {
-            bytesRemaining = 0L
-        }
-        return read
-    }
-
-    override fun getUri(): Uri? = upstream?.uri ?: originalSpec?.uri
-    override fun getResponseHeaders(): Map<String, List<String>> = upstream?.responseHeaders ?: emptyMap()
-
-    @Throws(IOException::class)
-    override fun close() {
-        opened = false
-        originalSpec = null
-        bytesRemaining = C.LENGTH_UNSET.toLong()
-        closeUpstream()
-    }
-
-    @Throws(IOException::class)
-    private fun ensureUpstream(): DataSource {
-        upstream?.let { return it }
-        val spec = originalSpec ?: throw IllegalStateException("DataSource is not open")
-        val offset = (currentPosition - spec.position).coerceAtLeast(0L)
-        val adjusted = if (offset > 0L) spec.subrange(offset) else spec
-        val source = upstreamFactory.createDataSource()
-        listeners.forEach(source::addTransferListener)
-        val length = source.open(adjusted)
-        upstream = source
-        if (bytesRemaining == C.LENGTH_UNSET.toLong() && length != C.LENGTH_UNSET.toLong()) {
-            bytesRemaining = length
-            cache.setResourceLength(resourceKey, scopeKey, currentPosition + length)
-        }
+    override fun getUri():Uri?=upstream?.uri?:spec?.uri
+    override fun getResponseHeaders():Map<String,List<String>> = upstream?.responseHeaders?:emptyMap()
+    override fun close(){opened=false;spec=null;remaining=C.LENGTH_UNSET.toLong();closeUpstream()}
+    private fun ensureUpstream():DataSource{
+        upstream?.let{return it};val original=spec?:throw IllegalStateException("DataSource is not open")
+        val delta=(position-original.position).coerceAtLeast(0L);val adjusted=if(delta>0L)original.subrange(delta)else original
+        val source=upstreamFactory.createDataSource();listeners.forEach(source::addTransferListener);val len=source.open(adjusted);upstream=source
+        if(remaining==C.LENGTH_UNSET.toLong()&&len!=C.LENGTH_UNSET.toLong()){remaining=len;cache.setResourceLength(resourceKey,scopeKey,position+len)}
         return source
     }
-
-    @Throws(IOException::class)
-    private fun closeUpstream() {
-        val source = upstream
-        upstream = null
-        source?.close()
-    }
-
-    private fun advance(count: Int) {
-        currentPosition += count
-        if (bytesRemaining != C.LENGTH_UNSET.toLong()) bytesRemaining = (bytesRemaining - count).coerceAtLeast(0L)
-    }
+    private fun closeUpstream(){val s=upstream;upstream=null;s?.close()}
+    private fun advance(n:Int){position+=n;if(remaining!=C.LENGTH_UNSET.toLong())remaining=(remaining-n).coerceAtLeast(0L)}
 }

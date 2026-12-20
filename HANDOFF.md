@@ -1,3 +1,14 @@
+## 2026-12-20 — Mobile v0.1.33 / TV v0.1.29 — off-heap RAM and adaptive memory budget
+
+- Mobile 0.1.33 / versionCode 34; TV 0.1.29 / versionCode 30.
+- RAM media bytes use 512 KiB DirectByteBuffer chunks. Per-chunk coverage is represented by sorted merged byte intervals, so a cache hit only returns contiguous, explicitly-covered bytes; holes go to upstream.
+- RAM cap is derived from ActivityManager.MemoryInfo: devices up to 6 GiB use min(target, total×12%, available/4, 384 MiB); larger devices use min(target, total/4, available/2). UI-hidden alone is ignored; actual trim events reduce budgets in stages.
+- Playback Lab schema 9 and expanded preset values retain older mobile/Wi-Fi profiles and migration behavior. Further home-feed UI and cold-start changes must advance the versions again before release.
+- Asset naming remains project/target/version-specific; CI artifact must be beixiaoguo-android-mobile-v0.1.33-TV-v0.1.29-ci.
+- Every source/config change advances affected versions; Gemini's “keep version” text does not override this.
+
+---
+
 ## 2026-12-20 — Mobile v0.1.32 / TV v0.1.28 — branded app icon
 
 - Mobile `0.1.32` / `versionCode 33`; TV `0.1.28` / `versionCode 29`.
