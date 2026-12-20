@@ -966,6 +966,11 @@ class CorePlaybackEngine(
     }
 
 
+    private fun pausePrewarm() {
+        prewarmJob?.cancel()
+        prewarmJob = null
+    }
+
     private fun schedulePrewarm() {
         pausePrewarm()
         val config = labConfig.normalized()
