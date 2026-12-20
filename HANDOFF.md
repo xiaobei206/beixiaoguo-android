@@ -1,3 +1,14 @@
+## 2026-12-20 — Launcher icon correction and RAM interval test
+
+- Mobile 0.1.35 / versionCode 36; TV 0.1.31 / versionCode 32.
+- v0.1.32 used a single full-square bitmap as both icon and roundIcon; Android inset/masked the image a second time, shrinking the subject and showing an extra white frame.
+- Added separate transparent foreground and pale circuit background, with proper adaptive-icon resources for Android 8+ and two-layer fallback resources for older Android.
+- About/Program Information draws the two layers directly; it no longer displays the launcher bitmap as a nested icon.
+- Fixed the adjacent-range unit assertion: [4,8) + [8,12) merges; reading 8 bytes from offset 4 yields 8 bytes.
+- CI artifact: `beixiaoguo-android-mobile-v0.1.35-TV-v0.1.31-ci`. Do not publish before exact-SHA CI and signing checks pass.
+
+---
+
 ## 2026-12-20 — CI repair: PlaybackLabStats RAM device fields
 
 - Mobile 0.1.34 / versionCode 35; TV 0.1.30 / versionCode 31.

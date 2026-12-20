@@ -6,10 +6,12 @@ import android.os.Build
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -61,11 +63,18 @@ fun AboutDialog(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Image(
-                    painter = painterResource(com.beixiaoguo.mobile.R.mipmap.ic_launcher),
-                    contentDescription = "贝小果图标",
-                    modifier = Modifier.size(76.dp).clip(RoundedCornerShape(16.dp)),
-                )
+                Box(Modifier.size(76.dp).clip(RoundedCornerShape(16.dp))) {
+                    Image(
+                        painter = painterResource(com.beixiaoguo.mobile.R.drawable.ic_launcher_background),
+                        contentDescription = null,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                    Image(
+                        painter = painterResource(com.beixiaoguo.mobile.R.drawable.ic_launcher_foreground),
+                        contentDescription = "贝小果图标",
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
                 Text(
                     "贝小果",
                     color = Color(0xFFE2C27A),

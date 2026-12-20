@@ -5,7 +5,7 @@ import org.junit.Test
 class RamByteCacheTest{
  @Test fun directBuffersAndExactCoverage(){
   val c=RamByteCache(16);c.configure(128);c.put("r","w#0",4,"abcd".toByteArray(),0,4);c.put("r","w#0",8,"efgh".toByteArray(),0,4)
-  assertTrue(c.usesDirectBuffers());val b=ByteArray(8);assertEquals(4,c.read("r","w#0",4,b,0,8));assertArrayEquals("abcd".toByteArray(),b.copyOfRange(0,4));assertEquals(0,c.read("r","w#0",3,b,0,1))
+  assertTrue(c.usesDirectBuffers());val b=ByteArray(8);assertEquals(8,c.read("r","w#0",4,b,0,8));assertArrayEquals("abcdefgh".toByteArray(),b);assertEquals(0,c.read("r","w#0",3,b,0,1)
  }
  @Test fun intervalMergeAndNoDoubleCount(){
   val c=RamByteCache(32);c.configure(64);c.put("r","w#0",8,"abcdefgh".toByteArray(),0,8);c.put("r","w#0",4,"12345678".toByteArray(),0,8);c.put("r","w#0",16,"xy".toByteArray(),0,2)
