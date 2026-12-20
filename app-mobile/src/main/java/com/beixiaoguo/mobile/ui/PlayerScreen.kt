@@ -179,6 +179,7 @@ fun PlayerScreen(
     playback: PlaybackSnapshot,
     danmakuComments: List<DanmakuComment>,
     danmakuEnabled: Boolean,
+    suppressControlsOnAutoNext: Boolean = true,
     library: LocalLibraryStore,
     libraryRevision: Int,
     onToggleDanmaku: () -> Unit,
@@ -193,6 +194,12 @@ fun PlayerScreen(
     val tablet = config.smallestScreenWidthDp >= 600
     val landscape = !tablet && config.orientation == Configuration.ORIENTATION_LANDSCAPE && config.screenHeightDp < 500
     val hud = remember { PlayerHudState() }
+    LaunchedEffect(playback.episodeIndex, playback.lastTransitionWasAuto, playback.status, suppressControlsOnAutoNext) {
+        if (suppressControlsOnAutoNext && playback.lastTransitionWasAuto && playback.status == "playing") {
+            hud.controlsVisible = false
+            hud.controlsPinned = false
+        }
+    }
     var showEpisodesSheet by remember { mutableStateOf(false) }
     var showTabletEpisodes by rememberSaveable { mutableStateOf(false) }
 

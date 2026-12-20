@@ -73,6 +73,8 @@ import com.beixiaoguo.domain.FollowUpNotice
 import com.beixiaoguo.domain.LocalLibraryStore
 import com.beixiaoguo.domain.WorkCard
 import com.beixiaoguo.domain.WorkDetail
+import org.json.JSONArray
+import org.json.JSONObject
 import com.beixiaoguo.mobile.AppUpdater
 import com.beixiaoguo.mobile.ui.AboutDialog
 import com.beixiaoguo.mobile.ui.AppRoute
@@ -179,6 +181,9 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
 
     // Feed state (Hongguo-style vertical stream).
     var feed by remember { mutableStateOf<List<WorkCard>>(emptyList()) }
+    val homeFeedCachePrefs = remember(context.applicationContext) {
+        context.applicationContext.getSharedPreferences("beixiaoguo-home-feed-v1", Context.MODE_PRIVATE)
+    }
     var feedLoading by remember { mutableStateOf(true) }
     var feedCursor by remember { mutableStateOf("") }
     var feedHasMore by remember { mutableStateOf(false) }
@@ -300,6 +305,11 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
 
                 if (collected.isNotEmpty()) {
                     feed = HomeFeedOrdering.shuffle(collected.values.toList(), recentFeedKeys.toSet())
+                    if (feed.isNotEmpty()) {
+                        val snapshot = JSONArray()
+                        feed.take(24).forEach { snapshot.put(JSONObject(it.storedJson())) }
+                        homeFeedCachePrefs.edit().putString("cards:" + channel, snapshot.toString()).apply()
+                    }
                     PlaybackDiagnostics.record("FEED_REFRESH_PAGE_PUBLISHED channel=" + channel +
                         "; attempt=" + (attempts + 1) + "; cards=" + feed.size)
                 }
@@ -427,6 +437,7 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
         showResetResult = true
         scope.launch {
             engine.cancelCurrentAndAwait()
+            engine.clearMediaRamCache()
             val result = withContext(Dispatchers.IO) { CoreClientProvider.resetAnonymousDevice(context) }
             if (result.isSuccess) {
                 repository.invalidateDeviceReadiness()
@@ -559,9 +570,23 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
     val homeFeedBufferCount = playbackLabState.activeConfig.homeFeedBufferCount
 
     LaunchedEffect(feedChannel, feedRefreshEpoch) {
-        // Never wait for an unmounted VerticalPager while the feed is empty.
+        // Publish the last successful first-page snapshot before the network refresh.
+        // Only card metadata is stored; playback URLs, proxy headers and CENC capabilities never enter this cache.
         engine.stopForFeedSwitch()
-        feed = emptyList()
+        val cachedCards = runCatching {
+            val array = JSONArray(homeFeedCachePrefs.getString("cards:" + feedChannel, "[]").orEmpty())
+            (0 until array.length()).mapNotNull { index ->
+                array.optJSONObject(index)?.let { WorkCard.fromStoredJson(it) }
+            }.take(24)
+        }.getOrDefault(emptyList())
+        if (cachedCards.isNotEmpty()) {
+            feed = cachedCards
+            feedError = ""
+            feedCursor = ""
+            feedHasMore = false
+        } else {
+            feed = emptyList()
+        }
         refreshFeed(feedChannel)
     }
 
@@ -881,6 +906,7 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
                     playback = playback,
                     danmakuComments = danmakuComments,
                     danmakuEnabled = danmakuEnabled,
+                    suppressControlsOnAutoNext = playbackLabState.activeConfig.suppressControlsOnAutoNext,
                     library = library,
                     libraryRevision = libraryRevision,
                     onToggleDanmaku = {

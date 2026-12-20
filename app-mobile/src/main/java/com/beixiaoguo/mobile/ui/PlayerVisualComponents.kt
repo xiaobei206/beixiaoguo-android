@@ -537,6 +537,10 @@ fun PlaybackStatsOverlay(
         StatsTextRow("Codecs", codecs)
         StatsTextRow("Decoder", decoder)
         StatsTextRow("播放器", "Rust Core · Media3 ExoPlayer")
+        StatsTextRow("切集引擎", playback.transitionStatus)
+        StatsTextRow("切集首帧", playback.lastSwitchLatencyMs?.let { "${it} ms" } ?: "暂无")
+        StatsTextRow("RAM 媒体缓存", "${labStats.memoryCachedEpisodes} 集 · ${labStats.memoryCachedBytes / (1024L * 1024L)} MiB")
+        StatsTextRow("正文预取累计", "${labStats.prefetchedBytes / (1024L * 1024L)} MiB")
         StatsTextRow("资源预热", "${labStats.resourceCacheEntries} 集 · 闪存 ${labStats.diskUsedBytes / (1024L * 1024L)} MiB")
         StatsGraphRow("Connection Speed", speed, graphHistory.value, StatsGraphKind.SPEED) { sweepPosition.floatValue }
         StatsGraphRow("Network Activity", net, graphHistory.value, StatsGraphKind.NETWORK) { sweepPosition.floatValue }

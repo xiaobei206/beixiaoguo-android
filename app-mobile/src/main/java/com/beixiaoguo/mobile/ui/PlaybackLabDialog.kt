@@ -46,6 +46,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.beixiaoguo.player.CorePlaybackEngine
 import com.beixiaoguo.player.DiskCacheMode
+import com.beixiaoguo.player.EpisodeTransitionMode
 import com.beixiaoguo.player.PlaybackLabConfig
 import com.beixiaoguo.player.PlaybackLabPreset
 import com.beixiaoguo.player.PlaybackLabStore
@@ -320,11 +321,57 @@ internal fun PlaybackLabDialog(
 
                     HorizontalDivider(color = LabDivider)
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text("连播切集引擎", style = MaterialTheme.typography.titleLarge, color = LabGold, fontWeight = FontWeight.SemiBold)
+                        Text("方案 A 在非受保护 HTTPS 直连媒体上可用单播放器队列预排；CENC 受保护流保持 Rust Core 单代理安全回退。方案 B 暂未启用第二播放器双核渲染，选择后会明确显示单核回退状态。", style = MaterialTheme.typography.bodySmall, color = LabMuted)
+                        EpisodeTransitionMode.entries.forEach { mode ->
+                            val selected = draft.transitionModeId == mode.id
+                            Surface(
+                                modifier = Modifier.fillMaxWidth().clickable {
+                                    draft = draft.copy(profileId = PlaybackLabPreset.CUSTOM.id, transitionModeId = mode.id)
+                                },
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (selected) Color(0xFF292315) else LabPanel,
+                                border = BorderStroke(1.dp, if (selected) LabGold else Color(0xFF363636)),
+                            ) {
+                                Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                    Text(mode.title, color = if (selected) LabGold else LabText, fontWeight = FontWeight.SemiBold)
+                                    Text(mode.summary, color = LabMuted, style = MaterialTheme.typography.bodySmall)
+                                }
+                            }
+                        }
+                        if (draft.transitionModeId != EpisodeTransitionMode.CLASSIC.id) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text("队列提前量", modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, color = LabText)
+                                Text("${draft.queueLeadSeconds} 秒", color = LabGold, fontWeight = FontWeight.SemiBold)
+                            }
+                            Slider(
+                                value = draft.queueLeadSeconds.toFloat(),
+                                onValueChange = { draft = draft.copy(profileId = PlaybackLabPreset.CUSTOM.id, queueLeadSeconds = it.roundToInt().coerceIn(0, 120)) },
+                                valueRange = 0f..120f,
+                                steps = 119,
+                                colors = SliderDefaults.colors(thumbColor = LabGold, activeTrackColor = LabGold, inactiveTrackColor = Color(0xFF484848)),
+                            )
+                            Text("跨季预排尚未接入；到本季末集仍使用既有跨季解析。双核接力参数已持久化，但当前不会创建副播放器。", style = MaterialTheme.typography.bodySmall, color = Color(0xFFD6C7A3))
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Text("自动连播不弹控制栏", style = MaterialTheme.typography.titleMedium, color = LabText)
+                                Text("自动切集首帧后隐藏控制栏；手动操作仍可唤出。", style = MaterialTheme.typography.bodySmall, color = LabMuted)
+                            }
+                            Switch(
+                                checked = draft.suppressControlsOnAutoNext,
+                                onCheckedChange = { draft = draft.copy(profileId = PlaybackLabPreset.CUSTOM.id, suppressControlsOnAutoNext = it) },
+                            )
+                        }
+                    }
+
+                    HorizontalDivider(color = LabDivider)
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text("RAM 视频字节缓存", style = MaterialTheme.typography.titleLarge, color = LabGold, fontWeight = FontWeight.SemiBold)
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                                 Text("启用 RAM 缓存", style = MaterialTheme.typography.titleMedium, color = LabText)
-                                Text("缓存播放时实际读取的明文 HTTPS 字节；关闭闪存策略即可使用纯 RAM 模式。", style = MaterialTheme.typography.bodySmall, color = LabMuted)
+                                Text("缓存播放器实际读取的字节。普通 HTTPS 按闪存策略缓存；受保护 CENC loopback 只进程内 RAM 命中，永不进入 SimpleCache。", style = MaterialTheme.typography.bodySmall, color = LabMuted)
                             }
                             Switch(checked = draft.ramCacheEnabled, onCheckedChange = {
                                 draft = draft.copy(profileId = PlaybackLabPreset.CUSTOM.id, ramCacheEnabled = it)
@@ -351,16 +398,57 @@ internal fun PlaybackLabDialog(
                                 Text("保留前序剧集", modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, color = LabText)
                                 Text(if (draft.backCacheEpisodes == 0) "不限集数" else "${draft.backCacheEpisodes} 集", style = MaterialTheme.typography.titleMedium, color = LabGold, fontWeight = FontWeight.SemiBold)
                             }
-                            Text("0 表示不限历史集数，由 RAM LRU 在预算满时淘汰；其他值保留当前集和指定数量的前序集。", style = MaterialTheme.typography.bodySmall, color = LabMuted)
+                            Text("范围 0–50 集。0 表示不按集数主动淘汰历史，由 RAM LRU 在预算满时回收。", style = MaterialTheme.typography.bodySmall, color = LabMuted)
                             Slider(
                                 value = draft.backCacheEpisodes.toFloat(),
-                                onValueChange = { draft = draft.copy(profileId = PlaybackLabPreset.CUSTOM.id, backCacheEpisodes = it.roundToInt().coerceIn(0, 10)) },
-                                valueRange = 0f..10f,
-                                steps = 9,
+                                onValueChange = { draft = draft.copy(profileId = PlaybackLabPreset.CUSTOM.id, backCacheEpisodes = it.roundToInt().coerceIn(0, 50)) },
+                                valueRange = 0f..50f,
+                                steps = 49,
                                 colors = SliderDefaults.colors(thumbColor = LabGold, activeTrackColor = LabGold, inactiveTrackColor = Color(0xFF484848)),
                             )
                         }
-                        Text("安全边界：RAM 与闪存缓存均只对符合条件的非受保护 HTTPS 直连媒体生效；受保护流、带凭证请求与本机 loopback 代理都会旁路。", style = MaterialTheme.typography.bodySmall, color = Color(0xFFD6C7A3))
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            HorizontalDivider(color = LabDivider)
+                            Text("媒体正文预取", style = MaterialTheme.typography.titleLarge, color = LabGold, fontWeight = FontWeight.SemiBold)
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                    Text("预热后续媒体正文", style = MaterialTheme.typography.titleMedium, color = LabText)
+                                    Text("只对不带鉴权/能力头的普通 HTTPS 直连流预读；CENC 与敏感请求自动跳过正文预取。", style = MaterialTheme.typography.bodySmall, color = LabMuted)
+                                }
+                                Switch(
+                                    checked = draft.mediaPrefetchEnabled,
+                                    onCheckedChange = { draft = draft.copy(profileId = PlaybackLabPreset.CUSTOM.id, mediaPrefetchEnabled = it) },
+                                )
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text("额外正文缓存集数", modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, color = LabText)
+                                Text("${draft.mediaPrefetchDepth} 集", color = LabGold, fontWeight = FontWeight.SemiBold)
+                            }
+                            Slider(
+                                value = draft.mediaPrefetchDepth.toFloat(),
+                                onValueChange = { draft = draft.copy(profileId = PlaybackLabPreset.CUSTOM.id, mediaPrefetchDepth = it.roundToInt().coerceIn(0, 50)) },
+                                valueRange = 0f..50f,
+                                steps = 49,
+                                enabled = draft.mediaPrefetchEnabled,
+                                colors = SliderDefaults.colors(thumbColor = LabGold, activeTrackColor = LabGold, inactiveTrackColor = Color(0xFF484848)),
+                            )
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text("每集正文预取上限", modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, color = LabText)
+                                Text(if (draft.prefetchLimitMiB == 0) "尽量整集" else "${draft.prefetchLimitMiB} MiB", color = LabGold, fontWeight = FontWeight.SemiBold)
+                            }
+                            Text("0 表示尽量读到整集结束（未知长度最多读 1 GiB）；其余值按 16 MiB 步进设置，最大 1024 MiB。", style = MaterialTheme.typography.bodySmall, color = LabMuted)
+                            Slider(
+                                value = draft.prefetchLimitMiB.toFloat(),
+                                onValueChange = {
+                                    val limit = if (it < 8f) 0 else (it / 16f).roundToInt().times(16).coerceIn(16, 1024)
+                                    draft = draft.copy(profileId = PlaybackLabPreset.CUSTOM.id, prefetchLimitMiB = limit)
+                                },
+                                valueRange = 0f..1024f,
+                                enabled = draft.mediaPrefetchEnabled,
+                                colors = SliderDefaults.colors(thumbColor = LabGold, activeTrackColor = LabGold, inactiveTrackColor = Color(0xFF484848)),
+                            )
+                        }
+                        Text("安全边界：受保护 CENC 只能走进程内 RAM 缓存；永不写入 SimpleCache/闪存，也不持久化或记录 X-BXG-Capability。普通媒体正文预取仅对无敏感头的 HTTPS 直连流执行。", style = MaterialTheme.typography.bodySmall, color = Color(0xFFD6C7A3))
                     }
 
                     HorizontalDivider(color = LabDivider)
@@ -443,6 +531,9 @@ internal fun PlaybackLabDialog(
                             color = LabMuted,
                         )
                         HorizontalDivider(color = LabDivider)
+                        Text("切集引擎：${playback.transitionStatus}", style = MaterialTheme.typography.bodySmall, color = LabText)
+                        Text("上次切集首帧：${playback.lastSwitchLatencyMs?.let { "${it} ms" } ?: "暂无"} · ${if (playback.lastTransitionWasAuto) "自动" else "手动/初次"}", style = MaterialTheme.typography.bodySmall, color = LabMuted)
+                        Text("正文预取累计：${labBytes(stats.prefetchedBytes)}", style = MaterialTheme.typography.bodySmall, color = LabMuted)
                         Text("资源预热缓存：${stats.resourceCacheEntries} 集 · 约 ${labBytes(stats.resourceCacheBytesEstimate)}", style = MaterialTheme.typography.bodySmall, color = LabText)
                         Text(
                             "内部存储：${if (stats.diskCacheInitialized) labBytes(stats.diskUsedBytes) else "尚未初始化"} / ${if (stats.diskLimitBytes == 0L) "0 MiB" else labBytes(stats.diskLimitBytes)}",
