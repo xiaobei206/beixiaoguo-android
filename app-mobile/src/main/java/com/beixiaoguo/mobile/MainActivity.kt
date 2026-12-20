@@ -196,9 +196,7 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
 
     // Feed state (Hongguo-style vertical stream).
     var feed by remember { mutableStateOf<List<WorkCard>>(emptyList()) }
-    val homeFeedCachePrefs = remember(context.applicationContext) {
-        context.applicationContext.getSharedPreferences("beixiaoguo-home-feed-v1", Context.MODE_PRIVATE)
-    }
+    val homeColdStartCache = remember(context.applicationContext) { HomeColdStartCache(context.applicationContext) }
     var feedLoading by remember { mutableStateOf(true) }
     var feedCursor by remember { mutableStateOf("") }
     var feedHasMore by remember { mutableStateOf(false) }
@@ -225,6 +223,7 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
     }
     var preloadedFeedDetails by remember { mutableStateOf<Map<String, WorkDetail>>(emptyMap()) }
     val feedPrefetchJobs = remember { linkedMapOf<String, Job>() }
+    val coldDetailJobs = remember { linkedMapOf<String, Job>() }
     val feedPrefetchSemaphore = remember { Semaphore(1) }
 
     // Formal full-screen player state (Kaixinguo-style overlay).
@@ -338,11 +337,6 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
                         currentIndex = preserveCurrentIndex,
                         replace = replace && attempts == 0,
                     )
-                    if (feed.isNotEmpty()) {
-                        val snapshot = JSONArray()
-                        feed.take(24).forEach { snapshot.put(JSONObject(it.storedJson())) }
-                        homeFeedCachePrefs.edit().putString("cards:" + channel, snapshot.toString()).apply()
-                    }
                     PlaybackDiagnostics.record("FEED_REFRESH_PAGE_PUBLISHED channel=" + channel +
                         "; attempt=" + (attempts + 1) + "; cards=" + feed.size)
                 }
@@ -398,6 +392,7 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
     }
 
     fun launchFormalPlayer(detail: WorkDetail, episodeIndex: Int, positionMs: Long) {
+        engine.setHostMode(PlaybackHostMode.FORMAL_PLAYER)
         formalPlayerDetail = detail
         activeDetail = detail
         playerPresented = true
@@ -408,6 +403,34 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
         }
     }
 
+    fun hydrateColdStartDetail(card: WorkCard, detail: WorkDetail) {
+        if (detail.diagnosticSummary != HOME_COLD_START_HINT || coldDetailJobs[card.hardKey]?.isActive == true) return
+        val job = scope.launch {
+            try {
+                val full = repository.detail(card)
+                val capacity = maxOf(
+                    32,
+                    playbackLabState.activeConfig.resourceDepth + playbackLabState.activeConfig.homeFeedMetaDepth + 12,
+                )
+                preloadedFeedDetails = (preloadedFeedDetails + (card.hardKey to full))
+                    .entries.toList().takeLast(capacity).associate { it.toPair() }
+                if (activeDetail?.card?.hardKey == card.hardKey) {
+                    activeDetail = full
+                    engine.hydrateActiveDetail(full)
+                }
+                if (formalPlayerDetail?.card?.hardKey == card.hardKey) formalPlayerDetail = full
+                PlaybackDiagnostics.record("HOME_COLD_START_DETAIL_HYDRATED workId=" + card.id + "; episodes=" + full.episodes.size)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                PlaybackDiagnostics.recordThrowable("HOME_COLD_START_DETAIL_FAILED workId=" + card.id, error)
+            } finally {
+                coldDetailJobs.remove(card.hardKey)
+            }
+        }
+        coldDetailJobs[card.hardKey] = job
+    }
+
     fun launchFormalPlayerForCard(card: WorkCard) {
         scope.launch {
             runCatching { preloadedFeedDetails[card.hardKey]?.takeIf { it.episodes.isNotEmpty() } ?: repository.detail(card) }
@@ -416,21 +439,20 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
                         feedError = "作品没有可播放剧集"
                         return@onSuccess
                     }
-                    val firstPlayable = detail.episodes.indexOfFirst { it.playable || !it.playabilityKnown }
-                    if (firstPlayable < 0) {
-                        feedError = "该作品没有可播放分集"
+                    val resume = library.progress(card)
+                    val targetEpisode = HomeFeedRefreshPolicy.targetEpisodeIndex(detail, resume?.episodeIndex)
+                    if (targetEpisode < 0) {
+                        feedError = "该作品没有可播放剧集"
                         return@onSuccess
                     }
-                    val resume = library.progress(card)
-                    val targetEpisode = resume?.episodeIndex?.takeIf { index ->
-                        detail.episodes.getOrNull(index)?.let { it.playable || !it.playabilityKnown } == true
-                    } ?: firstPlayable
                     val duration = detail.episodes.getOrNull(targetEpisode)?.durationMs ?: 0L
                     val rawPosition = resume?.takeIf { it.episodeIndex == targetEpisode }?.positionMs ?: 0L
-                    val safePosition = if (rawPosition <= 3_000L ||
-                        (duration > 6_000L && rawPosition >= duration - 3_000L)
-                    ) 0L else (rawPosition - 3_000L).coerceAtLeast(0L)
-                    launchFormalPlayer(detail, targetEpisode, safePosition)
+                    launchFormalPlayer(
+                        detail,
+                        targetEpisode,
+                        HomeFeedRefreshPolicy.resumePositionMs(duration, rawPosition),
+                    )
+                    hydrateColdStartDetail(card, detail)
                 }
                 .onFailure { feedError = it.message ?: "详情加载失败" }
         }
@@ -758,65 +780,90 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
         engine.stopForFeedSwitch()
 
         if (explicitFreshBatch) {
-            // "换一批" is an explicit replacement, not a soft refresh of the old snapshot.
             feed = emptyList()
             preloadedFeedDetails = emptyMap()
+            coldDetailJobs.values.forEach { it.cancel() }
+            coldDetailJobs.clear()
         } else if (channelChanged || feed.isEmpty()) {
-            // Snapshot is used for first paint only. A same-channel background refresh
-            // must never replace the list currently under the user's finger.
-            val cachedCards = runCatching {
-                val array = JSONArray(homeFeedCachePrefs.getString("cards:" + activeFeedChannel, "[]").orEmpty())
-                (0 until array.length()).mapNotNull { index ->
-                    array.optJSONObject(index)?.let { WorkCard.fromStoredJson(it) }
-                }.take(24)
-            }.getOrDefault(emptyList())
-            if (cachedCards.isNotEmpty()) {
-                feed = cachedCards
+            val snapshot = homeColdStartCache.restoreSnapshot(
+                activeFeedChannel,
+                playbackLabState.activeConfig.homeColdStartCacheModeId,
+            )
+            if (snapshot.cards.isNotEmpty()) {
+                feed = snapshot.cards
+                preloadedFeedDetails = snapshot.details
                 feedError = ""
                 feedCursor = ""
                 feedHasMore = false
             } else if (channelChanged || feed.isEmpty()) {
                 feed = emptyList()
+                preloadedFeedDetails = emptyMap()
             }
         }
 
-        val replace = explicitFreshBatch || feed.isEmpty()
         refreshFeed(
             channel = activeFeedChannel,
             preserveCurrentIndex = if (channelChanged || explicitFreshBatch) 0 else pagerState.settledPage,
-            replace = replace,
+            replace = explicitFreshBatch || feed.isEmpty(),
         )
     }
 
     LaunchedEffect(activeFeedChannel) {
-        preloadedFeedDetails = emptyMap()
         feedPrefetchJobs.values.forEach { it.cancel() }
         feedPrefetchJobs.clear()
+        coldDetailJobs.values.forEach { it.cancel() }
+        coldDetailJobs.clear()
     }
 
-    // Load before the end of the visible batch, leaving time for the next page and player warmup.
-    LaunchedEffect(feedVisible, pagerState.settledPage, feed.size, feedHasMore, feedLoading, homeFeedBufferCount) {
-        val threshold = (feed.size - maxOf(3, homeFeedBufferCount + 2)).coerceAtLeast(0)
+    LaunchedEffect(feedVisible, pagerState.settledPage, feed.size, feedHasMore, feedLoading, homeFeedMetaDepth) {
+        val threshold = (feed.size - maxOf(3, homeFeedMetaDepth + 2)).coerceAtLeast(0)
         if (feedVisible && !feedLoading && feed.isNotEmpty() &&
-            pagerState.settledPage >= threshold && feedHasMore && !feedLoadingMore) {
+            pagerState.settledPage >= threshold && feedHasMore && !feedLoadingMore
+        ) {
             loadMoreFeed()
         }
     }
 
-    // Resolve upcoming card details and first-episode playback variants in the background.
-    // Limit concurrency, and cancel jobs that are no longer in the current lookahead window.
-    LaunchedEffect(feedVisible, activeFeedChannel, pagerState.settledPage, feed.size, homeFeedBufferCount, currentFeedCardPlaying) {
+    LaunchedEffect(
+        feedVisible,
+        activeFeedChannel,
+        pagerState.settledPage,
+        feed.size,
+        homeFeedMetaDepth,
+        playbackLabState.activeConfig.homeFeedPrewarmEnabled,
+        playbackLabState.activeConfig.homeFeedBodyDepth,
+        playbackLabState.activeConfig.homeFeedBackCacheWorks,
+    ) {
         val currentIndex = pagerState.settledPage.coerceAtLeast(0)
-        val lookahead = homeFeedBufferCount.coerceIn(0, 8)
-        val keepKeys = (listOfNotNull(feed.getOrNull(currentIndex)?.hardKey) +
-            feed.drop(currentIndex + 1).take(lookahead).map { it.hardKey }).toSet()
+        val lookahead = homeFeedMetaDepth.coerceIn(0, 30)
+        if (feedVisible) {
+            engine.setHostMode(PlaybackHostMode.HOME_FEED)
+            val backWorks = playbackLabState.activeConfig.homeFeedBackCacheWorks
+            val windowStart = if (backWorks == 0) 0 else (currentIndex - backWorks).coerceAtLeast(0)
+            val windowEnd = (currentIndex + lookahead + 1).coerceAtMost(feed.size)
+            val keepWorkIds = if (feed.isEmpty()) emptySet() else
+                feed.subList(windowStart.coerceAtMost(feed.size), windowEnd).map { it.id }.toSet()
+            engine.setFeedWindow(keepWorkIds, unlimitedBack = backWorks == 0)
+        } else {
+            engine.setHostMode(PlaybackHostMode.FORMAL_PLAYER)
+        }
+
+        val keepKeys = if (!feedVisible) emptySet() else (
+            listOfNotNull(feed.getOrNull(currentIndex)?.hardKey) +
+                feed.drop(currentIndex + 1).take(lookahead).map { it.hardKey }
+        ).toSet()
         feedPrefetchJobs.entries.toList().filter { it.key !in keepKeys }.forEach { (key, job) ->
             job.cancel()
             feedPrefetchJobs.remove(key)
         }
-        if (!feedVisible || !currentFeedCardPlaying || lookahead <= 0) return@LaunchedEffect
-        feed.drop(currentIndex + 1).take(lookahead).forEach { card ->
-            if (preloadedFeedDetails.containsKey(card.hardKey) || feedPrefetchJobs.containsKey(card.hardKey)) return@forEach
+        if (!feedVisible || !playbackLabState.activeConfig.homeFeedPrewarmEnabled || lookahead <= 0) {
+            return@LaunchedEffect
+        }
+
+        feed.drop(currentIndex + 1).take(lookahead).forEachIndexed { relativeIndex, card ->
+            val cachedDetail = preloadedFeedDetails[card.hardKey]
+            if (cachedDetail != null && cachedDetail.diagnosticSummary != HOME_COLD_START_HINT) return@forEachIndexed
+            if (feedPrefetchJobs.containsKey(card.hardKey)) return@forEachIndexed
             val job = scope.launch {
                 try {
                     feedPrefetchSemaphore.withPermit {
@@ -825,11 +872,23 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
                             PlaybackDiagnostics.record("HOME_FEED_PREWARM_SKIP_EMPTY_DETAIL workId=" + card.id)
                             return@withPermit
                         }
-                        val targetEpisode = HomeFeedRefreshPolicy.targetEpisodeIndex(detail, library.progress(card)?.episodeIndex)
+                        hydrateColdStartDetail(card, detail)
+                        val targetEpisode = HomeFeedRefreshPolicy.targetEpisodeIndex(
+                            detail,
+                            library.progress(card)?.episodeIndex,
+                        )
                         if (targetEpisode < 0) return@withPermit
+                        val capacity = maxOf(
+                            32,
+                            playbackLabState.activeConfig.resourceDepth + homeFeedMetaDepth + 12,
+                        )
                         preloadedFeedDetails = (preloadedFeedDetails + (card.hardKey to detail))
-                            .entries.toList().takeLast(32).associate { entry -> entry.toPair() }
-                        engine.prewarmFeedEpisode(detail, targetEpisode)
+                            .entries.toList().takeLast(capacity).associate { it.toPair() }
+                        engine.prewarmFeedEpisode(
+                            detail,
+                            targetEpisode,
+                            prewarmBody = relativeIndex < playbackLabState.activeConfig.homeFeedBodyDepth,
+                        )
                     }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
@@ -869,23 +928,20 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
                 if (detail.episodes.isEmpty()) error("作品没有可播放剧集")
                 currentCoroutineContext().ensureActive()
                 if (!feedVisible || feed.getOrNull(pagerState.settledPage)?.hardKey != card.hardKey) return@LaunchedEffect
-                val firstPlayable = detail.episodes.indexOfFirst { it.playable || !it.playabilityKnown }
-                if (firstPlayable < 0) error("该作品没有可播放分集")
                 val progress = library.progress(card)
-                val targetEpisode = progress?.episodeIndex?.takeIf { index ->
-                    detail.episodes.getOrNull(index)?.let { it.playable || !it.playabilityKnown } == true
-                } ?: firstPlayable
+                val targetEpisode = HomeFeedRefreshPolicy.targetEpisodeIndex(detail, progress?.episodeIndex)
+                if (targetEpisode < 0) error("该作品没有可播放剧集")
                 val duration = detail.episodes.getOrNull(targetEpisode)?.durationMs ?: 0L
                 val rawPosition = progress?.takeIf { it.episodeIndex == targetEpisode }?.positionMs ?: 0L
-                val safePosition = if (rawPosition <= 3_000L ||
-                    (duration > 6_000L && rawPosition >= duration - 3_000L)
-                ) 0L else (rawPosition - 3_000L).coerceAtLeast(0L)
+                val safePosition = HomeFeedRefreshPolicy.resumePositionMs(duration, rawPosition)
                 activeDetail = detail
                 lastFeedFirstFrameKey = ""
                 PlaybackDiagnostics.record("FEED_PLAY_DISPATCH workId=" + card.id +
                     "; episodeIndex=" + targetEpisode + "; hasCover=" + card.coverUrl.isNotBlank() +
                     "; preloaded=" + preloadedFeedDetails.containsKey(card.hardKey))
+                engine.setHostMode(PlaybackHostMode.HOME_FEED)
                 engine.play(detail, targetEpisode, safePosition)
+                hydrateColdStartDetail(card, detail)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Throwable) {
@@ -944,6 +1000,37 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
         }
     }
 
+    LaunchedEffect(
+        feed,
+        activeFeedChannel,
+        pagerState.settledPage,
+        preloadedFeedDetails,
+        libraryRevision,
+        playbackLabState.activeConfig.homeColdStartCacheModeId,
+        playbackLabState.activeConfig.homeColdStartStarterLimitMiB,
+    ) {
+        val unviewed = feed.filter { library.progress(it) == null }.mapTo(LinkedHashSet()) { it.hardKey }
+        homeColdStartCache.stageSnapshot(
+            channel = activeFeedChannel,
+            cards = feed,
+            currentIndex = pagerState.settledPage,
+            unviewedKeys = unviewed,
+            details = preloadedFeedDetails,
+            mode = playbackLabState.activeConfig.homeColdStartCacheModeId,
+            starterLimitMiB = playbackLabState.activeConfig.homeColdStartStarterLimitMiB,
+            resumeEpisodeIndices = feed.associate { card ->
+                card.hardKey to (library.progress(card)?.episodeIndex ?: 0)
+            },
+        )
+    }
+
+    DisposableEffect(engine, homeColdStartCache) {
+        engine.setColdStartStarterLoader { workId, episodeId, episodeIndex ->
+            homeColdStartCache.findStarter(workId, episodeId, episodeIndex)?.let { it.variantTitle to it.file }
+        }
+        onDispose { engine.setColdStartStarterLoader(null) }
+    }
+
     // Persist playback progress & mark watched episodes.
     LaunchedEffect(playback.workId, playback.episodeId, playback.positionMs / 5_000L) {
         val detail = activeDetail ?: return@LaunchedEffect
@@ -955,9 +1042,14 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
         }
     }
 
-    DisposableEffect(lifecycleOwner, engine) {
+    DisposableEffect(lifecycleOwner, engine, homeColdStartCache) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP) {
+                scope.launch(Dispatchers.IO) {
+                    homeColdStartCache.persistIfDirty { workId, episodeId, episodeIndex, maxBytes, destination ->
+                        engine.exportColdStartStarter(workId, episodeId, episodeIndex, maxBytes, destination)
+                    }
+                }
                 engine.pause()
                 val detail = activeDetail
                 val snap = engine.state.value
@@ -1136,6 +1228,7 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
                     },
                     onClose = {
                         playerPresented = false
+                        engine.setHostMode(PlaybackHostMode.HOME_FEED)
                         engine.pause()
                         libraryRevision++
                     },
