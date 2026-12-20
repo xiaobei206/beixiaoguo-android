@@ -108,6 +108,7 @@ import com.beixiaoguo.mobile.ui.RankScreen
 import com.beixiaoguo.mobile.ui.SearchScreen
 import com.beixiaoguo.mobile.ui.SeriesScreen
 import com.beixiaoguo.player.CorePlaybackEngine
+import com.beixiaoguo.player.PlaybackHostMode
 import com.beixiaoguo.player.PlaybackLabStore
 import com.beixiaoguo.player.SleepTimer
 import com.beixiaoguo.player.PlaybackDiagnostics
@@ -768,6 +769,7 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
     val pagerState = rememberPagerState(pageCount = { feed.size })
     val feedVisible = !playerPresented && !playerVisibility.currentState && router.tab == AppTab.FEED && router.top == null
     val selectedFeedCard = feed.getOrNull(pagerState.settledPage)
+    val homeFeedMetaDepth = playbackLabState.activeConfig.homeFeedMetaDepth
     val currentFeedCardPlaying = selectedFeedCard != null &&
         playback.workId == selectedFeedCard.id && (playback.firstFrameMs > 0L || playback.isPlaying)
     val homeFeedBufferCount = playbackLabState.activeConfig.homeFeedBufferCount
