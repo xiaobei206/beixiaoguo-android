@@ -323,6 +323,7 @@ class CorePlaybackEngine(
     @Volatile private var labConfig = PlaybackLabConfig()
     @Volatile private var hostMode = PlaybackHostMode.HOME_FEED
     @Volatile private var activePlaybackProxy = false
+    @Volatile private var activePlaybackProxyOwner: Any? = null
     @Volatile private var coldStartStarterLoader: ((String, String, Int) -> Pair<String, File>?)? = null
     private val mediaDiskCache = PlaybackMediaCache(appContext)
     private val prewarmedVariants = object : LinkedHashMap<String, Pair<Long, List<PlaybackVariant>>>(32, 0.75f, true) {
@@ -1223,6 +1224,7 @@ class CorePlaybackEngine(
                 }
             }
             activePlaybackProxy = true
+            activePlaybackProxyOwner = Any()
             val scopeKey = "${detail.card.id}#${episodeIndex}|${protected.title}"
             val bytes = mediaDiskCache.prefetchRamPrefix(
                 proxyUrl, scopeKey, maxBytes, protected = true, headers = headers,
@@ -1235,6 +1237,7 @@ class CorePlaybackEngine(
         } finally {
             withContext(Dispatchers.IO) { runCatching { core.stopMediaProxy() } }
             activePlaybackProxy = false
+            activePlaybackProxyOwner = null
             proxyMutex.unlock()
         }
     }
@@ -1445,6 +1448,7 @@ class CorePlaybackEngine(
         try {
             runCatching { core.stopMediaProxy() }
             activePlaybackProxy = false
+            activePlaybackProxyOwner = null
             val raw = core.startMediaProxy(sourceUrl)
             val root = JSONObject(raw)
             val payload = root.optJSONObject("data") ?: root
@@ -1470,11 +1474,14 @@ class CorePlaybackEngine(
                 }
             }
             activePlaybackProxy = true
+            val proxyOwner = Any()
+            activePlaybackProxyOwner = proxyOwner
             PlaybackDiagnostics.record("CENC_PROXY_LAZY_STARTED; headerCount=" + headers.size)
-            return PreparedSource(proxyUrl, headers)
+            return PreparedSource(proxyUrl, headers, proxyOwnerToken = proxyOwner)
         } catch (error: Exception) {
             runCatching { core.stopMediaProxy() }
             activePlaybackProxy = false
+            activePlaybackProxyOwner = null
             if (error is IOException) throw error
             throw IOException("Core protected proxy start failed", error)
         } finally {
@@ -1482,12 +1489,17 @@ class CorePlaybackEngine(
         }
     }
 
-    private fun stopDeferredProtectedProxy() {
+    private fun stopDeferredProtectedProxy(expectedOwner: Any) {
         try {
             lockProxyMutexBlocking()
             try {
-                runCatching { core.stopMediaProxy() }
-                activePlaybackProxy = false
+                // A newer foreground/queued playback may have replaced this proxy while an
+                // old Range DataSource was closing. Never let the stale owner stop the new one.
+                if (activePlaybackProxyOwner === expectedOwner) {
+                    runCatching { core.stopMediaProxy() }
+                    activePlaybackProxy = false
+                    activePlaybackProxyOwner = null
+                }
             } finally {
                 proxyMutex.unlock()
             }
@@ -1519,14 +1531,15 @@ class CorePlaybackEngine(
         }
 
         fun releaseSession() {
-            val shouldStop = synchronized(sessionLock) {
+            var ownerToStop: Any? = null
+            synchronized(sessionLock) {
                 if (openReferences > 0) openReferences--
                 if (openReferences == 0 && resolvedProxy != null) {
+                    ownerToStop = resolvedProxy?.proxyOwnerToken
                     resolvedProxy = null
-                    true
-                } else false
+                }
             }
-            if (shouldStop) stopDeferredProtectedProxy()
+            ownerToStop?.let(::stopDeferredProtectedProxy)
         }
 
         return object : DataSource.Factory {
@@ -1596,6 +1609,7 @@ class CorePlaybackEngine(
         proxyMutex.withLock {
             withContext(Dispatchers.IO) { runCatching { core.stopMediaProxy() } }
             activePlaybackProxy = false
+            activePlaybackProxyOwner = null
         }
     }
 
@@ -1631,6 +1645,7 @@ class CorePlaybackEngine(
             withContext(Dispatchers.IO) {
                 runCatching { core.stopMediaProxy() }
                 activePlaybackProxy = false
+                activePlaybackProxyOwner = null
                 if (!variant.protected) {
                     PreparedSource(variant.url, variant.headers)
                 } else if (deferProtectedProxy) {
@@ -1645,6 +1660,8 @@ class CorePlaybackEngine(
                     diagnosticStage = "proxy_start"
                     val rawProxy = core.startMediaProxy(variant.url)
                     activePlaybackProxy = true
+                    val proxyOwner = Any()
+                    activePlaybackProxyOwner = proxyOwner
                     PlaybackDiagnostics.record("Stage=proxy_response_raw; raw=" + PlaybackDiagnostics.formatJsonForLog(rawProxy))
                     diagnosticStage = "proxy_response_parse"
                     val proxy = JSONObject(rawProxy)
@@ -1665,7 +1682,7 @@ class CorePlaybackEngine(
                     }
                     PlaybackDiagnostics.record("Stage=proxy_done; keys=[" + proxyKeys + "]; hasUrl=" + proxyUrl.isNotBlank() + "; headerCount=" + headers.size)
                     if (proxyUrl.isBlank()) throw IllegalStateException("Core media proxy returned blank url; keys=[" + proxyKeys + "]")
-                    PreparedSource(proxyUrl, headers)
+                    PreparedSource(proxyUrl, headers, proxyOwnerToken = proxyOwner)
                 }
             }
         }
@@ -1986,5 +2003,6 @@ class CorePlaybackEngine(
         val url: String,
         val headers: Map<String, String>,
         val deferredProtectedProxy: Boolean = false,
+        val proxyOwnerToken: Any? = null,
     )
 }
