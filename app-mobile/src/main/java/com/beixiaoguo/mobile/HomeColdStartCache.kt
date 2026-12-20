@@ -126,12 +126,12 @@ internal class HomeColdStartCache(context: Context) {
         selected.take(3).forEach { card ->
             details[card.hardKey]?.takeIf { it.episodes.isNotEmpty() }?.let { hintDetails[card.hardKey] = it }
         }
-        val encodedHints = encodeEpisodeHints(hintDetails)
+        val encodedHints = encodeEpisodeHints(hintDetails, resumeEpisodeIndices)
         val starterCandidates = if (mode == "metadata_and_clear_starter") {
             selected.take(3).mapNotNull { card ->
                 val detail = hintDetails[card.hardKey] ?: return@mapNotNull null
                 val savedIndex = resumeEpisodeIndices[card.hardKey]
-                val episode = detail.episodes.getOrNull(savedIndex ?: -1) ?: detail.episodes.firstOrNull()
+                val episode = detail.episodes.firstOrNull { it.index == savedIndex } ?: detail.episodes.firstOrNull()
                 episode?.takeIf { it.id.isNotBlank() }?.let {
                     StarterCandidate(card.id, it.id, it.index.coerceAtLeast(0))
                 }
@@ -301,19 +301,22 @@ internal class HomeColdStartCache(context: Context) {
         private val SAFE_FILE_KEY = Regex("^[0-9a-f]{64}$")
         private val SAFE_SHA = Regex("^[0-9a-f]{64}$")
 
-        internal fun encodeEpisodeHints(details: Map<String, WorkDetail>): String = JSONObject().apply {
+        internal fun encodeEpisodeHints(
+            details: Map<String, WorkDetail>,
+            resumeEpisodeIndices: Map<String, Int> = emptyMap(),
+        ): String = JSONObject().apply {
             details.forEach { (workKey, detail) ->
+                val preferredIndex = resumeEpisodeIndices[workKey]
+                val episode = detail.episodes.firstOrNull { it.index == preferredIndex } ?: detail.episodes.firstOrNull()
                 put(workKey, JSONArray().apply {
-                    detail.episodes.take(200).forEach { episode ->
-                        if (episode.id.isNotBlank()) {
-                            put(
-                                JSONObject()
-                                    .put("episodeId", episode.id)
-                                    .put("episodeIndex", episode.index.coerceAtLeast(0))
-                                    .put("episodeTitle", episode.title.take(160))
-                                    .put("durationMs", episode.durationMs.coerceAtLeast(0L))
-                            )
-                        }
+                    if (episode != null && episode.id.isNotBlank()) {
+                        put(
+                            JSONObject()
+                                .put("episodeId", episode.id)
+                                .put("episodeIndex", episode.index.coerceAtLeast(0))
+                                .put("episodeTitle", episode.title.take(160))
+                                .put("durationMs", episode.durationMs.coerceAtLeast(0L))
+                        )
                     }
                 })
             }

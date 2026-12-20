@@ -30,10 +30,17 @@ class HomeColdStartCacheTest {
         val card = WorkCard("w", "剧")
         val detail = WorkDetail(
             card,
-            listOf(Episode("ep-1", "第1集", 0, 12_000, rawJson = """{"url":"https://secret.invalid"}""")),
+            listOf(
+                Episode("ep-1", "第1集", 0, 12_000, rawJson = """{"url":"https://secret.invalid"}"""),
+                Episode("ep-2", "第2集", 1, 24_000, rawJson = """{"url":"https://secret.invalid/2"}"""),
+                Episode("ep-3", "第3集", 2, 36_000, rawJson = """{"url":"https://secret.invalid/3"}"""),
+            ),
         )
-        val row = JSONObject(HomeColdStartCache.encodeEpisodeHints(mapOf(card.hardKey to detail)))
-            .getJSONArray(card.hardKey).getJSONObject(0)
+        val rows = JSONObject(HomeColdStartCache.encodeEpisodeHints(mapOf(card.hardKey to detail), mapOf(card.hardKey to 2)))
+            .getJSONArray(card.hardKey)
+        assertEquals(1, rows.length())
+        val row = rows.getJSONObject(0)
+        assertEquals("ep-3", row.getString("episodeId"))
         assertEquals(setOf("episodeId", "episodeIndex", "episodeTitle", "durationMs"), row.keys().asSequence().toSet())
         assertFalse(row.toString().contains("secret.invalid"))
         assertFalse(row.toString().contains("headers"))

@@ -44,6 +44,18 @@ import java.util.concurrent.atomic.AtomicLong
  * ON_DEMAND keeps disk I/O disabled until a resource error opens a short recovery window.
  * ACTIVE reads/writes the cache for eligible direct HTTPS media; OFF always uses the upstream.
  */
+internal fun canPrefetchWholeResource(declaredLength: Long, availableBudgetBytes: Long): Boolean =
+    declaredLength > 0L &&
+        declaredLength != C.LENGTH_UNSET.toLong() &&
+        availableBudgetBytes > 0L &&
+        declaredLength <= availableBudgetBytes
+
+internal fun shouldDeferProtectedProxy(
+    hasCachedStartBytes: Boolean,
+    ramCacheEnabled: Boolean,
+    transitionModeId: String,
+): Boolean = hasCachedStartBytes && ramCacheEnabled && transitionModeId == "instant_ram"
+
 internal class PlaybackMediaCache(context: Context) : ComponentCallbacks2 {
     private val appContext = context.applicationContext
     private val activityManager = appContext.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
@@ -177,9 +189,11 @@ internal class PlaybackMediaCache(context: Context) : ComponentCallbacks2 {
                 if (maxBytes > 0L) setLength(requestLimit)
             }.build()
             val declaredLength = source.open(request)
-            val cap = if (maxBytes > 0L) requestLimit else {
-                if (declaredLength > 0L && declaredLength != C.LENGTH_UNSET.toLong()) minOf(declaredLength, free)
-                else free
+            val cap = if (maxBytes > 0L) {
+                requestLimit
+            } else {
+                if (!canPrefetchWholeResource(declaredLength, free)) return@withContext 0L
+                declaredLength
             }
             if (cap <= 0L) return@withContext 0L
             val buffer = ByteArray(64 * 1024)
@@ -284,6 +298,29 @@ internal class PlaybackMediaCache(context: Context) : ComponentCallbacks2 {
      * process-local RAM tee; the returned protected factory never reaches SimpleCache.
      * Capability headers are held only by the in-memory upstream instance and are not logged.
      */
+    /**
+     * Protected playback with an already-warmed start uses a stable RAM key before the
+     * per-play Core loopback server starts. This branch is RAM-only and never reaches disk.
+     */
+    fun wrapProtectedDeferred(upstream: DataSource.Factory, episodeScopeKey: String): DataSource.Factory {
+        refreshRamBudget()
+        val scopeKey = episodeScopeKey.takeIf { it.isNotBlank() } ?: return object : DataSource.Factory {
+            override fun createDataSource(): DataSource = upstream.createDataSource().apply {
+                addTransferListener(networkCounter)
+            }
+        }
+        val measured = object : DataSource.Factory {
+            override fun createDataSource(): DataSource = upstream.createDataSource().apply {
+                addTransferListener(networkCounter)
+            }
+        }
+        if (!config.ramCacheEnabled || ramCache.snapshot().effectiveBudgetBytes <= 0L) return measured
+        return object : DataSource.Factory {
+            override fun createDataSource(): DataSource =
+                RamCachingDataSource(measured, ramCache, "cenc-loopback:$scopeKey", scopeKey)
+        }
+    }
+
     fun wrap(
         upstream: DataSource.Factory, sourceUrl: String, protected: Boolean, headers: Map<String, String>,
         episodeScopeKey: String = "", ramOnly: Boolean = false,
