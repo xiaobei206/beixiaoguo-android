@@ -182,8 +182,8 @@ internal class PlaybackMediaCache(context: Context) : ComponentCallbacks2 {
             config.ramCacheEnabled && ramCache.snapshot().effectiveBudgetBytes > 0L
         if (!directEligible && !protectedLoopbackRamEligible) return measuredUpstream
 
+        val scopeKey = episodeScopeKey.takeIf { it.isNotBlank() } ?: "resource#${canonicalCacheKey(sourceUrl)}"
         val resourceKey = playbackResourceKey(sourceUrl, protected, scopeKey, ::canonicalCacheKey)
-        val scopeKey = episodeScopeKey.takeIf { it.isNotBlank() } ?: "resource#$resourceKey"
         val ramAwareUpstream = object : DataSource.Factory {
             override fun createDataSource(): DataSource =
                 if (config.ramCacheEnabled && ramCache.snapshot().effectiveBudgetBytes > 0L) {
