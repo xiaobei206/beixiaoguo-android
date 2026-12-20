@@ -39,8 +39,8 @@ android {
         applicationId = "com.beixiaoguo.mobile"
         minSdk = 24
         targetSdk = 35
-        versionCode = 44
-        versionName = "0.1.43"
+        versionCode = 45
+        versionName = "0.1.44"
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
     }
     buildFeatures {

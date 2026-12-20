@@ -8,6 +8,15 @@
 
 ---
 
+## 2026-12-20 — Mask-safe launcher icon release
+
+- Mobile v0.1.44 / versionCode 45; TV v0.1.40 / versionCode 41.
+- The adaptive launcher foreground uses a 16dp inset on all four sides; legacy launcher icons use 6dp. Phone and TV share the corrected resources.
+- Android CI validates the adaptive/legacy resource references and inset values. The pre-release icon fix passed exact-source CI on SHA `0621d849ad10c757c205b7d666c7d2030d446441` ([run](https://github.com/xiaobei206/beixiaoguo-android/actions/runs/50623478909)).
+- Formal publishing now waits for Android CI to complete successfully for the exact source SHA, then separately verifies signed APKs and package signatures before creating a Release.
+
+---
+
 ## 2026-12-20 — In-app updater and signed-install fallback
 
 - Mobile 0.1.41 / versionCode 42; TV 0.1.37 / versionCode 38.

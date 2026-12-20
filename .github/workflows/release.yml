@@ -7,6 +7,7 @@ on:
     tags:
       - 'v*'
 permissions:
+  actions: read
   contents: write
 
 jobs:
@@ -16,7 +17,7 @@ jobs:
     env:
       ANDROID_HOME: /usr/local/lib/android/sdk
       ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -30,6 +31,38 @@ jobs:
           test -n "$tag" || { echo "Asset refresh commit must name a version tag." >&2; exit 1; }
           git fetch --depth 1 origin "refs/tags/$tag:refs/tags/$tag"
           git checkout --detach "$tag"
+
+      - name: Require exact-source Android CI to pass before publishing
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          source_sha="$(git rev-parse HEAD)"
+          echo "Waiting for Android CI to pass for exact source $source_sha"
+          for attempt in $(seq 1 120); do
+            runs="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow android-ci.yml --commit "$source_sha" --limit 20 --json databaseId,headSha,status,conclusion)"
+            record="$(jq -c --arg sha "$source_sha" '[.[] | select(.headSha == $sha)] | sort_by(.databaseId) | last // empty' <<< "$runs")"
+            if [[ -n "$record" ]]; then
+              status="$(jq -r '.status' <<< "$record")"
+              conclusion="$(jq -r '.conclusion // ""' <<< "$record")"
+              run_id="$(jq -r '.databaseId' <<< "$record")"
+              echo "Android CI run $run_id: status=$status conclusion=$conclusion"
+              if [[ "$status" == "completed" ]]; then
+                if [[ "$conclusion" == "success" ]]; then
+                  echo "Exact-source Android CI passed."
+                  exit 0
+                fi
+                echo "::error::Refusing to publish: Android CI for $source_sha concluded $conclusion." >&2
+                exit 1
+              fi
+            else
+              echo "Android CI run for $source_sha has not appeared yet ($attempt/120)."
+            fi
+            sleep 15
+          done
+          echo "::error::Timed out waiting for exact-source Android CI for $source_sha." >&2
+          exit 1
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4

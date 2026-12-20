@@ -92,6 +92,7 @@ jobs:
         run: ./gradlew --no-daemon :app-mobile:assembleDebug :app-tv:assembleDebug
 
       - name: Stage descriptively named debug APKs
+        id: stage
         shell: bash
         run: |
           set -euo pipefail
@@ -103,11 +104,13 @@ jobs:
           cp app-tv/build/outputs/apk/debug/app-tv-debug.apk ".build/ci-assets/beixiaoguo-android-TV-v${tv_version}-debug.apk"
           cp core-ffi/libs/beixiaoguo-core-android.aar .build/ci-assets/beixiaoguo-core-android.aar
           cp .build/core-build-provenance.txt .build/ci-assets/CORE_BUILD_PROVENANCE.txt
+          echo "mobile_version=$mobile_version" >> "$GITHUB_OUTPUT"
+          echo "tv_version=$tv_version" >> "$GITHUB_OUTPUT"
 
       - name: Upload debug APKs
         uses: actions/upload-artifact@v4
         with:
-          name: beixiaoguo-android-mobile-v0.1.43-TV-v0.1.39-ci
+          name: beixiaoguo-android-mobile-v${{ steps.stage.outputs.mobile_version }}-TV-v${{ steps.stage.outputs.tv_version }}-ci
           if-no-files-found: error
           retention-days: 14
           path: .build/ci-assets/*
