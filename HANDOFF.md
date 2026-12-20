@@ -1,3 +1,13 @@
+# CI Retry and Version Policy — Effective 2026-12-20
+
+- **A red X / failed CI does not by itself justify increasing app versions.** Do not bump `versionName` or `versionCode` just to distinguish another CI attempt.
+- Fix the failing code/test/workflow and push the repair while keeping the same intended mobile/TV candidate versions. Re-run CI until the exact current source SHA passes.
+- Increment versions only when deliberately cutting the next app/TV candidate or release for a new intended product/source revision—not because the prior validation attempt failed. Keep mobile and TV version tracks independent, and bump each only when that deliverable is intentionally advanced.
+- **Never publish a formal Release while its exact-SHA CI or signing/package validation is red.** A failed build must not cause a tag or APK release.
+- The older log entries below record what happened at the time; any historical statement that every CI fix must bump versions is superseded by this policy.
+
+---
+
 ## 2026-12-20 — In-app updater and signed-install fallback
 
 - Mobile 0.1.41 / versionCode 42; TV 0.1.37 / versionCode 38.
@@ -46,7 +56,7 @@
 - Mobile 0.1.34 / versionCode 35; TV 0.1.30 / versionCode 31.
 - Fixed the compile contract: `PlaybackMediaCache.snapshot()` reports physical total and available memory, so `PlaybackLabStats` must declare both `deviceTotalMemoryBytes` and `deviceAvailableMemoryBytes`.
 - CI artifact: `beixiaoguo-android-mobile-v0.1.39-TV-v0.1.35-ci`.
-- Every source/config fix advances affected version numbers. Do not publish until exact-SHA CI is green.
+- Historical note: this entry reflects the prior per-fix versioning approach. It is superseded by the CI Retry and Version Policy at the top; a red X does not trigger another version bump.
 
 ---
 
@@ -77,13 +87,13 @@
 - **Historical release asset refresh:** a main-branch commit message containing `refresh-release-vX.Y.Z` makes Release check out that exact existing tag, remove previous generic APK/checksum asset names, then upload the same tag source under descriptive filenames. It does not alter the historical tag or app version.
 - **Cross-project naming:** names include the project slug, implementation lineage if product labels overlap, platform/target, and that target’s own version. Avoid collisions with siblings based on OpenHongGuo.
 - **CI:** artifact name is `beixiaoguo-android-mobile-v0.1.31-TV-v0.1.27-ci`. Verify the version-bumped source CI before creating `v0.1.31`.
-- **Version policy:** every source/config/workflow modification advances each affected deliverable to its next version, even if the previous build only appeared in CI; Gemini reports’ “keep version” wording does not override this.
+- **Version policy (superseded):** the prior rule to bump on every source/config/workflow modification is retired. Follow the CI Retry and Version Policy at the top: fix and retry the same intended app versions after a failed CI.
 
 ---
 ## 2026-12-20 — Mobile v0.1.29 / TV v0.1.25 release candidate
 
 - **Versions:** mobile `0.1.29` / `versionCode 30`; TV `0.1.25` / `versionCode 26`.
-- **Release/version rule:** every source-code change advances each affected deliverable to its next version, even when the prior change only reached CI/debug artifacts and no formal Release exists. Do not preserve a version because an audit report asks to keep it; use the next version for the next source state. Apply this to all maintained projects and their separate app/TV/SDK version tracks.
+- **Historical release/version rule (superseded):** the previous blanket version-bump rule is retired. Failed CI attempts and their fixes do not alone advance app version numbers; follow the CI Retry and Version Policy at the top. Deliberate product revisions/releases still use monotonically increasing versions.
 - **Core pin alignment:** Debug CI now builds the same official Core v1.0.1 source SHA (`463e4e5fb2c41b5df91c77cb6618d85177f4add4`) as the formal release workflow instead of the older PR #20 candidate SHA.
 - **This revision:** four short-drama feed channels only, restored unsupported channels normalize to `推荐`, CENC RAM keys are stable across random loopback ports, transition queue cancellation is limited to teardown paths (not ordinary pause/prewarm callbacks), and release workflow supports manual dispatch, keystore type auto-detection, existing-asset refresh, and temporary-keystore cleanup.
 - **Validation:** CI for prior source commit `d787956583ff7a8d94105f4a9b93ac6637041c13` passed. The version-bumped/Core-pin-aligned revision must pass its own CI before publishing v0.1.29.
