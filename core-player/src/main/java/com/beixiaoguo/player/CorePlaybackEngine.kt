@@ -1687,7 +1687,8 @@ class CorePlaybackEngine(
             }
         }
         if (token != generation.get()) {
-            if (variant.protected) stopProxySafely()
+            // Do not let a stale activation tear down a newer protected proxy.
+            prepared.proxyOwnerToken?.let { stopDeferredProtectedProxy(it) }
             return
         }
         diagnosticStage = "media_url_policy"

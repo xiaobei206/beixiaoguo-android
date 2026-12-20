@@ -322,7 +322,6 @@ internal fun PlaybackLabDialog(
                     }
 
                     HorizontalDivider(color = LabDivider)
-                    HorizontalDivider(color = LabDivider)
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text("连播切集引擎", style = MaterialTheme.typography.titleLarge, color = LabGold, fontWeight = FontWeight.SemiBold)
                         Text("方案 A 在非受保护 HTTPS 直连媒体上可用单播放器队列预排；CENC 受保护流保持 Rust Core 单代理安全回退。方案 B 暂未启用第二播放器双核渲染，选择后会明确显示单核回退状态。", style = MaterialTheme.typography.bodySmall, color = LabMuted)
@@ -755,7 +754,7 @@ private fun HomeFeedSettingsDialog(
                     }
                     HomeDepthSlider(
                         title = "普通 HTTPS 片头预算", value = config.homeColdStartStarterLimitMiB,
-                        description = "8–256 MiB，供最多前三部作品共用。", min = 8, max = 256,
+                        description = "8–256 MiB，供最多前三部作品共用。", min = 8, max = 256, steps = 30,
                     ) { onChange(config.copy(profileId = PlaybackLabPreset.CUSTOM.id, homeColdStartStarterLimitMiB = it)) }
                     HorizontalDivider(color = LabDivider)
                     Text("RAM 目标：${labBytes(stats.memoryTargetBytes)} · 实际生效预算：${labBytes(stats.memoryEffectiveBudgetBytes)}", color = LabText)
@@ -781,6 +780,7 @@ private fun HomeDepthSlider(
     description: String,
     min: Int,
     max: Int,
+    steps: Int = (max - min - 1).coerceAtLeast(0),
     tail: String = "${value} 部",
     onChange: (Int) -> Unit,
 ) {
@@ -794,7 +794,7 @@ private fun HomeDepthSlider(
             value = value.toFloat(),
             onValueChange = { onChange(it.roundToInt().coerceIn(min, max)) },
             valueRange = min.toFloat()..max.toFloat(),
-            steps = (max - min - 1).coerceAtLeast(0),
+            steps = steps,
             colors = SliderDefaults.colors(thumbColor = LabGold, activeTrackColor = LabGold, inactiveTrackColor = Color(0xFF484848)),
         )
     }
