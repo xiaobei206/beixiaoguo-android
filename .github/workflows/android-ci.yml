@@ -49,6 +49,29 @@ jobs:
           set -o pipefail
           "$SDKMANAGER" "platform-tools" "platforms;android-35" "build-tools;35.0.0" "ndk;$ANDROID_NDK_VERSION" "cmake;3.22.1"
 
+      - name: Verify launcher icon mask-safe insets
+        shell: bash
+        run: |
+          set -euo pipefail
+          for app in app-mobile app-tv; do
+            adaptive="$app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml"
+            legacy="$app/src/main/res/mipmap-anydpi/ic_launcher.xml"
+            safe="$app/src/main/res/drawable/ic_launcher_foreground_safe.xml"
+            legacy_fg="$app/src/main/res/drawable/ic_launcher_foreground_legacy.xml"
+
+            grep -Fq 'android:drawable="@drawable/ic_launcher_background"' "$adaptive"
+            grep -Fq 'android:drawable="@drawable/ic_launcher_foreground_safe"' "$adaptive"
+            grep -Fq 'android:drawable="@drawable/ic_launcher_background"' "$legacy"
+            grep -Fq 'android:drawable="@drawable/ic_launcher_foreground_legacy"' "$legacy"
+            grep -Fq 'android:drawable="@drawable/ic_launcher_foreground"' "$safe"
+            grep -Fq 'android:drawable="@drawable/ic_launcher_foreground"' "$legacy_fg"
+
+            for edge in Left Top Right Bottom; do
+              grep -Fq "android:inset${edge}=\"16dp\"" "$safe"
+              grep -Fq "android:inset${edge}=\"6dp\"" "$legacy_fg"
+            done
+          done
+
       - name: Set up Rust stable with Android targets
         uses: dtolnay/rust-toolchain@stable
         with:
