@@ -63,7 +63,9 @@ import androidx.compose.material.icons.filled.HighQuality
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
-import androidx.compose.material.icons.filled.MoreHoriz
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Bedtime
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Replay10
 import androidx.compose.material.icons.filled.ScreenRotation
@@ -142,7 +144,6 @@ import com.beixiaoguo.domain.WorkCard
 import com.beixiaoguo.domain.WorkDetail
 import com.beixiaoguo.player.CorePlaybackEngine
 import com.beixiaoguo.player.SleepTimer
-import com.beixiaoguo.player.DanmakuOverlayView
 import com.beixiaoguo.player.PlaybackSnapshot
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -178,8 +179,6 @@ fun PlayerScreen(
     playback: PlaybackSnapshot,
     danmakuComments: List<DanmakuComment>,
     danmakuEnabled: Boolean,
-    receivingDiagnostics: Boolean = false,
-    onToggleReceivingDiagnostics: (Boolean) -> Unit = {},
     library: LocalLibraryStore,
     libraryRevision: Int,
     onToggleDanmaku: () -> Unit,
@@ -240,8 +239,6 @@ fun PlayerScreen(
                         hud = hud,
                         danmakuComments = danmakuComments,
                         danmakuEnabled = danmakuEnabled,
-                        receivingDiagnostics = receivingDiagnostics,
-                        onToggleReceivingDiagnostics = onToggleReceivingDiagnostics,
                         library = library,
                         libraryRevision = libraryRevision,
                         edgeToBottom = landscape || tablet,
@@ -360,8 +357,6 @@ private fun PlayerVideoStage(
     hud: PlayerHudState,
     danmakuComments: List<DanmakuComment>,
     danmakuEnabled: Boolean,
-    receivingDiagnostics: Boolean,
-    onToggleReceivingDiagnostics: (Boolean) -> Unit,
     library: LocalLibraryStore,
     libraryRevision: Int,
     edgeToBottom: Boolean,
@@ -587,6 +582,14 @@ private fun PlayerVideoStage(
                             Button(onClick = { engine.play(detail, playback.episodeIndex, playback.positionMs) }) { Text("重试") }
                             if (hasNext) OutlinedButton(onClick = { engine.nextEpisode() }) { Text("下一集") }
                         }
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OutlinedButton(onClick = { onOpenTool(PlayerToolAction.DIAGNOSTICS_CENTER) }) { Text("打开诊断中心") }
+                            OutlinedButton(onClick = { onOpenTool(PlayerToolAction.RESET_ANONYMOUS_DEVICE) }) { Text("更换匿名设备并重试") }
+                        }
                     }
                 }
             }
@@ -624,8 +627,6 @@ private fun PlayerVideoStage(
                     tabletEpisodesVisible = tabletEpisodesVisible,
                     isFav = remember(detail.card.hardKey, libraryRevision) { library.isFavorite(detail.card) },
                     danmakuEnabled = danmakuEnabled,
-                    receivingDiagnostics = receivingDiagnostics,
-                    onToggleReceivingDiagnostics = onToggleReceivingDiagnostics,
                     onSpeedChange = { engine.setSpeed(it) },
                     onSelectVariant = { engine.selectVariant(it) },
                     onToggleAutoPlayNext = { engine.setAutoPlayNext(!playback.autoPlayNext) },
@@ -702,8 +703,6 @@ private fun PlayerTopBar(
     tabletEpisodesVisible: Boolean,
     isFav: Boolean,
     danmakuEnabled: Boolean,
-    receivingDiagnostics: Boolean = false,
-    onToggleReceivingDiagnostics: (Boolean) -> Unit = {},
     onSpeedChange: (Float) -> Unit,
     onSelectVariant: (Int) -> Unit,
     onToggleAutoPlayNext: () -> Unit,
@@ -729,7 +728,7 @@ private fun PlayerTopBar(
             IconButton(onClick = onClose) {
                 Icon(Icons.AutoMirrored.Filled.ArrowBackIos, contentDescription = "退出播放", tint = Color.White)
             }
-            Column(Modifier.weight(1f).padding(end = if (showClock) 160.dp else 0.dp)) {
+            Column(Modifier.weight(1f)) {
                 Text(
                     "第 ${playback.episodeIndex + 1} 集",
                     color = Color.White,
@@ -743,6 +742,11 @@ private fun PlayerTopBar(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+            }
+            if (showClock) {
+                Spacer(Modifier.width(4.dp))
+                ClockBatteryPill()
+                Spacer(Modifier.width(4.dp))
             }
             if (landscape || hud.touchLocked) {
                 IconButton(onClick = onToggleDualLock) {
@@ -775,8 +779,6 @@ private fun PlayerTopBar(
                 hud = hud,
                 isFav = isFav,
                 danmakuEnabled = danmakuEnabled,
-                receivingDiagnostics = receivingDiagnostics,
-                onToggleReceivingDiagnostics = onToggleReceivingDiagnostics,
                 onSpeedChange = onSpeedChange,
                 onSelectVariant = onSelectVariant,
                 onToggleAutoPlayNext = onToggleAutoPlayNext,
@@ -786,65 +788,9 @@ private fun PlayerTopBar(
                 onOpenTool = onOpenTool,
             )
         }
-        if (showClock) {
-            Box(
-                Modifier
-                    .align(Alignment.TopCenter)
-                    .windowInsetsPadding(WindowInsets.statusBars.union(WindowInsets.displayCutout).only(WindowInsetsSides.Top))
-                    .height(48.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                ClockBatteryPill()
-            }
-        }
     }
 }
 
-@Composable
-private fun ClockBatteryBadge() {
-    val context = LocalContext.current
-    val fmt = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
-    var timeText by remember { mutableStateOf(fmt.format(Date())) }
-    var batteryPct by remember { mutableStateOf<Int?>(null) }
-
-    LaunchedEffect(Unit) {
-        while (true) {
-            timeText = fmt.format(Date())
-            delay(30_000L)
-        }
-    }
-    DisposableEffect(context) {
-        val receiver = object : BroadcastReceiver() {
-            override fun onReceive(ctx: Context?, intent: Intent?) {
-                if (intent == null) return
-                val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
-                val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
-                if (level >= 0 && scale > 0) batteryPct = (level * 100f / scale).roundToInt().coerceIn(0, 100)
-            }
-        }
-        val sticky = ContextCompat.registerReceiver(
-            context, receiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED), ContextCompat.RECEIVER_EXPORTED
-        )
-        receiver.onReceive(context, sticky)
-        onDispose { runCatching { context.unregisterReceiver(receiver) } }
-    }
-
-    Row(
-        Modifier.clip(CircleShape).background(Color.Black.copy(alpha = 0.56f)).padding(horizontal = 11.dp, vertical = 5.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(timeText, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-        batteryPct?.let { pct ->
-            val tint = when {
-                pct < 20 -> Color(0xFFF44336)
-                pct < 40 -> Color(0xFFFFC107)
-                else -> Color(0xFF4CAF50)
-            }
-            Text("$pct%", color = tint, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-        }
-    }
-}
 
 private fun formatSpeed(speed: Float): String {
     val hundredths = (speed.coerceIn(0.5f, 5f) * 100f).roundToInt()
@@ -928,9 +874,12 @@ private fun SpeedPickerBody(currentSpeed: Float, onSpeedChange: (Float) -> Unit,
     }
 }
 
-enum class PlayerToolAction { SLEEP_TIMER, PLAYBACK_LAB, CAST_HANDOFF, IN_PLAYER_SEARCH, DIAGNOSTICS_CENTER, DIAGNOSTIC_INBOX, UPDATE, RESET_ANONYMOUS_DEVICE, ABOUT, STATS }
+enum class PlayerToolAction {
+    SLEEP_TIMER_OFF, SLEEP_TIMER_END_OF_EPISODE, SLEEP_TIMER_15, SLEEP_TIMER_30, SLEEP_TIMER_60, SLEEP_TIMER_90,
+    PLAYBACK_LAB, CAST_HANDOFF, IN_PLAYER_SEARCH, DIAGNOSTICS_CENTER, RESET_ANONYMOUS_DEVICE
+}
 
-private enum class MorePage { MAIN, SPEED, QUALITY }
+private enum class MorePage { MAIN, SPEED, QUALITY, SLEEP }
 
 @Composable
 private fun PlayerMoreMenu(
@@ -938,8 +887,6 @@ private fun PlayerMoreMenu(
     hud: PlayerHudState,
     isFav: Boolean,
     danmakuEnabled: Boolean,
-    receivingDiagnostics: Boolean = false,
-    onToggleReceivingDiagnostics: (Boolean) -> Unit = {},
     onSpeedChange: (Float) -> Unit,
     onSelectVariant: (Int) -> Unit,
     onToggleAutoPlayNext: () -> Unit,
@@ -953,7 +900,7 @@ private fun PlayerMoreMenu(
     fun close() { open = false; hud.controlsPinned = false }
     Box {
         IconButton(onClick = { page = MorePage.MAIN; open = true; hud.controlsPinned = true }) {
-            Icon(Icons.Filled.MoreHoriz, contentDescription = "更多", tint = Color.White)
+            Icon(Icons.Filled.MoreVert, contentDescription = "更多", tint = Color.White)
         }
         DropdownMenu(expanded = open, onDismissRequest = ::close) {
             when (page) {
@@ -973,15 +920,26 @@ private fun PlayerMoreMenu(
                         )
                     }
                     DropdownMenuItem(
+                        text = { Text("定时关闭") },
+                        leadingIcon = { Icon(Icons.Filled.Bedtime, contentDescription = null) },
+                        trailingIcon = { Text(sleepTimerLabel(playback.sleepTimer), style = MaterialTheme.typography.bodySmall) },
+                        onClick = { page = MorePage.SLEEP },
+                    )
+                    DropdownMenuItem(
                         text = { Text("自动连播") },
                         trailingIcon = { Switch(checked = playback.autoPlayNext, onCheckedChange = null) },
-                        onClick = { onToggleAutoPlayNext() },
+                        onClick = onToggleAutoPlayNext,
                     )
                     DropdownMenuItem(
                         text = { Text("弹幕") },
                         leadingIcon = { Icon(Icons.Filled.Subtitles, contentDescription = null) },
                         trailingIcon = { Switch(checked = danmakuEnabled, onCheckedChange = null) },
-                        onClick = { onToggleDanmaku() },
+                        onClick = onToggleDanmaku,
+                    )
+                    DropdownMenuItem(
+                        text = { Text("播放诊断信息") },
+                        trailingIcon = { Switch(checked = hud.diagnosticsVisible, onCheckedChange = null) },
+                        onClick = { hud.diagnosticsVisible = !hud.diagnosticsVisible; close() },
                     )
                     HorizontalDivider()
                     DropdownMenuItem(
@@ -994,37 +952,11 @@ private fun PlayerMoreMenu(
                         leadingIcon = { Icon(Icons.Outlined.Info, contentDescription = null) },
                         onClick = { close(); onOpenSeriesDetail() },
                     )
-                    DropdownMenuItem(
-                        text = { Text("定时关闭") },
-                        leadingIcon = { Icon(Icons.Filled.MoreHoriz, contentDescription = null) },
-                        trailingIcon = { Text(sleepTimerLabel(playback.sleepTimer), style = MaterialTheme.typography.bodySmall) },
-                        onClick = { close(); onOpenTool(PlayerToolAction.SLEEP_TIMER) },
-                    )
+                    HorizontalDivider()
                     DropdownMenuItem(
                         text = { Text("播放实验室") },
+                        leadingIcon = { Icon(Icons.Filled.Tune, contentDescription = null) },
                         onClick = { close(); onOpenTool(PlayerToolAction.PLAYBACK_LAB) },
-                    )
-                    DropdownMenuItem(
-                        text = { Text("更换匿名设备") },
-                        onClick = { close(); onOpenTool(PlayerToolAction.RESET_ANONYMOUS_DEVICE) },
-                    )
-                    DropdownMenuItem(
-                        text = { Text("播放诊断信息") },
-                        trailingIcon = { Switch(checked = hud.diagnosticsVisible, onCheckedChange = null) },
-                        onClick = { hud.diagnosticsVisible = !hud.diagnosticsVisible; close() },
-                    )
-                    DropdownMenuItem(
-                        text = { Text("接收诊断") },
-                        trailingIcon = { Switch(checked = receivingDiagnostics, onCheckedChange = null) },
-                        onClick = { onToggleReceivingDiagnostics(!receivingDiagnostics) },
-                    )
-                    DropdownMenuItem(
-                        text = { Text("诊断中心（一键体检 / 精简导出）") },
-                        onClick = { close(); onOpenTool(PlayerToolAction.DIAGNOSTICS_CENTER) },
-                    )
-                    DropdownMenuItem(
-                        text = { Text("诊断收件箱") },
-                        onClick = { close(); onOpenTool(PlayerToolAction.DIAGNOSTIC_INBOX) },
                     )
                 }
                 MorePage.SPEED -> {
@@ -1051,11 +983,49 @@ private fun PlayerMoreMenu(
                         )
                     }
                 }
-
+                MorePage.SLEEP -> {
+                    DropdownMenuItem(
+                        text = { Text("定时关闭", fontWeight = FontWeight.SemiBold) },
+                        leadingIcon = { Icon(Icons.AutoMirrored.Filled.ArrowBackIos, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                        onClick = { page = MorePage.MAIN },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("当前：${sleepTimerLabel(playback.sleepTimer)}") },
+                        enabled = false,
+                        onClick = {},
+                    )
+                    HorizontalDivider()
+                    val choices = listOf(
+                        SleepChoice("不开启", PlayerToolAction.SLEEP_TIMER_OFF),
+                        SleepChoice("播完本集", PlayerToolAction.SLEEP_TIMER_END_OF_EPISODE),
+                        SleepChoice("15 分钟", PlayerToolAction.SLEEP_TIMER_15),
+                        SleepChoice("30 分钟", PlayerToolAction.SLEEP_TIMER_30),
+                        SleepChoice("60 分钟", PlayerToolAction.SLEEP_TIMER_60),
+                        SleepChoice("90 分钟", PlayerToolAction.SLEEP_TIMER_90),
+                    )
+                    choices.forEach { choice ->
+                        val selected = when (choice.action) {
+                            PlayerToolAction.SLEEP_TIMER_OFF -> playback.sleepTimer == SleepTimer.Off
+                            PlayerToolAction.SLEEP_TIMER_END_OF_EPISODE -> playback.sleepTimer == SleepTimer.EndOfEpisode
+                            PlayerToolAction.SLEEP_TIMER_15 -> playback.sleepTimer == SleepTimer.Minutes(15)
+                            PlayerToolAction.SLEEP_TIMER_30 -> playback.sleepTimer == SleepTimer.Minutes(30)
+                            PlayerToolAction.SLEEP_TIMER_60 -> playback.sleepTimer == SleepTimer.Minutes(60)
+                            PlayerToolAction.SLEEP_TIMER_90 -> playback.sleepTimer == SleepTimer.Minutes(90)
+                            else -> false
+                        }
+                        DropdownMenuItem(
+                            text = { Text(choice.label) },
+                            trailingIcon = { if (selected) Icon(Icons.Filled.Check, contentDescription = null) },
+                            onClick = { onOpenTool(choice.action); close() },
+                        )
+                    }
+                }
             }
         }
     }
 }
+
+private data class SleepChoice(val label: String, val action: PlayerToolAction)
 
 private fun sleepTimerLabel(timer: SleepTimer): String = when (timer) {
     SleepTimer.Off -> "关闭"

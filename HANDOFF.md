@@ -1,3 +1,11 @@
+## 2026-12-20 — v0.1.28 / TV v0.1.24 UI cleanup candidate
+
+- Mobile candidate: `0.1.28` / `versionCode 29`; TV candidate: `0.1.24` / `versionCode 25`. This is a main-branch debug candidate; no formal release tag is moved here.
+- Mine menu is reduced to nine short entries. Backup export/import is one dialog; anonymous-device replacement requires confirmation and explains that local favorites, follow-ups, history, and progress are retained.
+- Player menu is playback-focused, with a menu-internal sleep-timer page. System diagnostics receiver/inbox and anonymous-device actions are removed from that menu; the failure overlay offers diagnostic and reset shortcuts. Clock/battery is inline with the top row.
+- Decoder details and full debug export are consolidated in Diagnostics Center. The unused detached clock badge and legacy stats panel are removed. Duplicate TV Wi-Fi permissions are removed and TV diagnostic sends use `BuildConfig.VERSION_NAME`.
+- `largeHeap=true` provides heap headroom but does not override the runtime RAM-cache budget. CI is the acceptance gate for this candidate.
+
 ## 2026-12-19 — v0.1.27 feed deadlock, diagnostic and search protocol fixes
 
 - Mobile: `0.1.27` / `versionCode 28`; TV: `0.1.23` / `versionCode 24`.

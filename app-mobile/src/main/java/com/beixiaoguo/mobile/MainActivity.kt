@@ -97,7 +97,6 @@ import com.beixiaoguo.mobile.ui.SeriesScreen
 import com.beixiaoguo.player.CorePlaybackEngine
 import com.beixiaoguo.player.PlaybackLabStore
 import com.beixiaoguo.player.SleepTimer
-import com.beixiaoguo.mobile.LivePlaybackStatsPanel
 import com.beixiaoguo.player.PlaybackDiagnostics
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -228,12 +227,11 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
     var updateMessage by remember { mutableStateOf("") }
     var updateUrl by remember { mutableStateOf("https://github.com/xiaobei206/beixiaoguo-android/releases/latest") }
     var showResetResult by rememberSaveable { mutableStateOf(false) }
+    var showResetConfirm by rememberSaveable { mutableStateOf(false) }
     var resetMessage by remember { mutableStateOf("") }
     var showDiagnosticsInbox by rememberSaveable { mutableStateOf(false) }
     var showDiagnosticsCenter by rememberSaveable { mutableStateOf(false) }
     var showAbout by rememberSaveable { mutableStateOf(false) }
-    var showStats by rememberSaveable { mutableStateOf(false) }
-    var showSleepTimer by rememberSaveable { mutableStateOf(false) }
     var handoffNotice by remember { mutableStateOf("") }
     val handoffPrefs = remember(context.applicationContext) {
         context.applicationContext.getSharedPreferences("phone_handoff_receiver", Context.MODE_PRIVATE)
@@ -850,7 +848,7 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
                             onRefreshLibrary = { libraryRevision++ },
                             onOpenPlaybackLab = { showPlaybackLab = true },
                             onCheckUpdates = ::checkForUpdates,
-                            onRequestResetAnonymousDevice = ::resetAnonymousDevice,
+                            onRequestResetAnonymousDevice = { showResetConfirm = true },
                             onOpenDiagnosticsCenter = { showDiagnosticsCenter = true },
                             onOpenAbout = { showAbout = true },
                             receivingHandoff = receivingHandoff,
@@ -883,11 +881,6 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
                     playback = playback,
                     danmakuComments = danmakuComments,
                     danmakuEnabled = danmakuEnabled,
-                    receivingDiagnostics = receivingDiagnostics,
-                    onToggleReceivingDiagnostics = { enabled ->
-                        receivingDiagnostics = enabled
-                        diagnosticPrefs.edit().putBoolean("enabled", enabled).apply()
-                    },
                     library = library,
                     libraryRevision = libraryRevision,
                     onToggleDanmaku = {
@@ -898,7 +891,12 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
                     onOpenSeriesDetail = { router.openSeries(it) },
                     onOpenTool = { action ->
                         when (action) {
-                            PlayerToolAction.SLEEP_TIMER -> showSleepTimer = true
+                            PlayerToolAction.SLEEP_TIMER_OFF -> engine.setSleepTimer(SleepTimer.Off)
+                            PlayerToolAction.SLEEP_TIMER_END_OF_EPISODE -> engine.setSleepTimer(SleepTimer.EndOfEpisode)
+                            PlayerToolAction.SLEEP_TIMER_15 -> engine.setSleepTimer(SleepTimer.Minutes(15))
+                            PlayerToolAction.SLEEP_TIMER_30 -> engine.setSleepTimer(SleepTimer.Minutes(30))
+                            PlayerToolAction.SLEEP_TIMER_60 -> engine.setSleepTimer(SleepTimer.Minutes(60))
+                            PlayerToolAction.SLEEP_TIMER_90 -> engine.setSleepTimer(SleepTimer.Minutes(90))
                             PlayerToolAction.PLAYBACK_LAB -> showPlaybackLab = true
                             PlayerToolAction.CAST_HANDOFF -> {
                                 if (activeDetail != null) showCastDialog = true
@@ -906,11 +904,7 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
                             }
                             PlayerToolAction.IN_PLAYER_SEARCH -> showPlayerSearch = true
                             PlayerToolAction.DIAGNOSTICS_CENTER -> showDiagnosticsCenter = true
-                            PlayerToolAction.UPDATE -> checkForUpdates()
-                            PlayerToolAction.RESET_ANONYMOUS_DEVICE -> resetAnonymousDevice()
-                            PlayerToolAction.DIAGNOSTIC_INBOX -> showDiagnosticsInbox = true
-                            PlayerToolAction.ABOUT -> showAbout = true
-                            PlayerToolAction.STATS -> showStats = true
+                            PlayerToolAction.RESET_ANONYMOUS_DEVICE -> showResetConfirm = true
                         }
                     },
                     onClose = {
@@ -999,50 +993,27 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
         )
     }
 
+    if (showResetConfirm) {
+        AlertDialog(
+            onDismissRequest = { showResetConfirm = false },
+            title = { Text("更换匿名设备？") },
+            text = { Text("将重新生成匿名设备身份。此操作不会删除本机收藏、追更、观看历史或播放进度；正在播放的剧集会在重置成功后尝试恢复。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    showResetConfirm = false
+                    resetAnonymousDevice()
+                }) { Text("确认更换") }
+            },
+            dismissButton = { TextButton(onClick = { showResetConfirm = false }) { Text("取消") } },
+        )
+    }
+
     if (showResetResult) {
         AlertDialog(
             onDismissRequest = { showResetResult = false },
             title = { Text("更换匿名设备") },
             text = { Text(resetMessage) },
             confirmButton = { TextButton(onClick = { showResetResult = false }) { Text("确定") } }
-        )
-    }
-
-    if (showSleepTimer) {
-        val choices: List<Pair<SleepTimer, String>> = listOf(
-            SleepTimer.Off to "不开启",
-            SleepTimer.EndOfEpisode to "播完本集自动停止"
-        ) + listOf(15, 30, 60, 90).map { SleepTimer.Minutes(it) to (it.toString() + " 分钟后停止") }
-        AlertDialog(
-            onDismissRequest = { showSleepTimer = false },
-            title = { Text("定时关闭") },
-            text = {
-                Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
-                    val currentTimerLabel = when (val timer = playback.sleepTimer) {
-                        SleepTimer.Off -> "未开启"
-                        SleepTimer.EndOfEpisode -> "播完本集"
-                        is SleepTimer.Minutes -> timer.minutes.toString() + " 分钟"
-                    }
-                    Text("当前：" + currentTimerLabel)
-                    choices.forEach { (timer, label) ->
-                        TextButton(onClick = { engine.setSleepTimer(timer); showSleepTimer = false }) { Text(label) }
-                    }
-                }
-            },
-            confirmButton = { TextButton(onClick = { showSleepTimer = false }) { Text("关闭") } }
-        )
-    }
-
-    if (showStats) {
-        AlertDialog(
-            onDismissRequest = { showStats = false },
-            title = { Text("Stats for nerds") },
-            text = {
-                Column(Modifier.heightIn(max = 480.dp).verticalScroll(rememberScrollState())) {
-                    LivePlaybackStatsPanel(engine, playback)
-                }
-            },
-            confirmButton = { TextButton(onClick = { showStats = false }) { Text("关闭") } }
         )
     }
 

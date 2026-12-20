@@ -434,7 +434,6 @@ fun FeedScreen(
                 )
             }
             TextButton(onClick = onRefreshFeed) { Text("换一批") }
-            TextButton(onClick = onOpenDiagnostics) { Text("诊断") }
         }
     }
 }

@@ -15,10 +15,12 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -48,6 +50,7 @@ import com.beixiaoguo.core.BeixiaoguoClient
 import com.beixiaoguo.domain.CoreCatalogRepository
 import com.beixiaoguo.mobile.BuildConfig
 import com.beixiaoguo.player.CorePlaybackEngine
+import com.beixiaoguo.player.DecoderCapabilities
 import com.beixiaoguo.player.DiagnosticExportMode
 import com.beixiaoguo.player.DiagnosticLanDiscovery
 import com.beixiaoguo.player.DiagnosticLanSender
@@ -75,6 +78,7 @@ internal fun DiagnosticsCenterDialog(
     var busy by remember { mutableStateOf(false) }
     var statusText by remember { mutableStateOf("") }
     var showLanPeers by remember { mutableStateOf(false) }
+    var showDecoderDetails by remember { mutableStateOf(false) }
     var lanPeers by remember { mutableStateOf<List<DiagnosticPeer>>(emptyList()) }
     val discovery = remember(context) { DiagnosticLanDiscovery(context) }
 
@@ -224,6 +228,8 @@ internal fun DiagnosticsCenterDialog(
                         },
                     ) { Text("导出 TXT") }
 
+                    OutlinedButton(onClick = { showDecoderDetails = true }) { Text("解码器详情") }
+
                     OutlinedButton(
                         onClick = {
                             val report = makeReport()
@@ -320,5 +326,21 @@ internal fun DiagnosticsCenterDialog(
                 )
             }
         }
+    }
+
+    if (showDecoderDetails) {
+        AlertDialog(
+            onDismissRequest = { showDecoderDetails = false },
+            title = { Text("本机视频解码器") },
+            text = {
+                Text(
+                    DecoderCapabilities.report(),
+                    modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp)
+                        .verticalScroll(rememberScrollState()).padding(4.dp),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            },
+            confirmButton = { TextButton(onClick = { showDecoderDetails = false }) { Text("关闭") } },
+        )
     }
 }

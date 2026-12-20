@@ -706,10 +706,7 @@ fun MineScreen(
     val lastTvHandoff by remember(context) { TvHandoffResultRecord.observe(context) }.collectAsState()
 
     var menuExpanded by remember { mutableStateOf(false) }
-    var showDecoderDialog by remember { mutableStateOf(false) }
-    var decoderReport by remember { mutableStateOf("") }
-    var exportStatus by remember { mutableStateOf("") }
-    var exportBusy by remember { mutableStateOf(false) }
+    var showBackupDialog by remember { mutableStateOf(false) }
     var backupStatus by remember { mutableStateOf("") }
     var backupBusy by remember { mutableStateOf(false) }
 
@@ -756,10 +753,6 @@ fun MineScreen(
                 }
                 DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
                     DropdownMenuItem(
-                        text = { Text("诊断中心（一键体检 / 精简导出）") },
-                        onClick = { menuExpanded = false; onOpenDiagnosticsCenter() },
-                    )
-                    DropdownMenuItem(
                         text = { Text("播放实验室") },
                         onClick = { menuExpanded = false; onOpenPlaybackLab() },
                     )
@@ -768,13 +761,9 @@ fun MineScreen(
                         onClick = { menuExpanded = false; onCheckUpdates() },
                     )
                     DropdownMenuItem(
-                        text = { Text("更换匿名设备") },
-                        onClick = { menuExpanded = false; onRequestResetAnonymousDevice() },
-                    )
-                    DropdownMenuItem(
                         text = {
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text("接力播放接收", modifier = Modifier.weight(1f))
+                                Text("接力播放", modifier = Modifier.weight(1f))
                                 Switch(checked = receivingHandoff, onCheckedChange = null)
                             }
                         },
@@ -783,62 +772,31 @@ fun MineScreen(
                     DropdownMenuItem(
                         text = {
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text("诊断接收", modifier = Modifier.weight(1f))
+                                Text("接收诊断", modifier = Modifier.weight(1f))
                                 Switch(checked = receivingDiagnostics, onCheckedChange = null)
                             }
                         },
                         onClick = { menuExpanded = false; onToggleReceivingDiagnostics(!receivingDiagnostics) },
                     )
                     DropdownMenuItem(
+                        text = { Text("诊断与日志") },
+                        onClick = { menuExpanded = false; onOpenDiagnosticsCenter() },
+                    )
+                    DropdownMenuItem(
                         text = { Text("诊断收件箱") },
                         onClick = { menuExpanded = false; onOpenDiagnosticsInbox() },
                     )
                     DropdownMenuItem(
+                        text = { Text("数据备份与恢复") },
+                        onClick = { menuExpanded = false; showBackupDialog = true },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("更换匿名设备") },
+                        onClick = { menuExpanded = false; onRequestResetAnonymousDevice() },
+                    )
+                    DropdownMenuItem(
                         text = { Text("关于贝小果") },
                         onClick = { menuExpanded = false; onOpenAbout() },
-                    )
-                    DropdownMenuItem(
-                        text = { Text(if (backupBusy) "正在备份…" else "导出本地片单与进度") },
-                        enabled = !backupBusy,
-                        onClick = { menuExpanded = false; backupExportLauncher.launch("beixiaoguo-library-backup.json") },
-                    )
-                    DropdownMenuItem(
-                        text = { Text(if (backupBusy) "正在备份…" else "导入本地片单与进度") },
-                        enabled = !backupBusy,
-                        onClick = { menuExpanded = false; backupImportLauncher.launch(arrayOf("application/json", "text/plain", "application/octet-stream")) },
-                    )
-                    HorizontalDivider()
-                    DropdownMenuItem(
-                        text = { Text("检测本机视频解码器") },
-                        onClick = {
-                            menuExpanded = false
-                            decoderReport = DecoderCapabilities.report()
-                            showDecoderDialog = true
-                        },
-                    )
-                    DropdownMenuItem(
-                        text = { Text(if (exportBusy) "正在导出 DEBUG TXT…" else "导出完整 DEBUG TXT") },
-                        enabled = !exportBusy,
-                        onClick = {
-                            menuExpanded = false
-                            exportBusy = true
-                            exportStatus = "正在收集日志并写入 Downloads…"
-                            scope.launch {
-                                val result = runCatching {
-                                    capturePlaybackSnapshotThenExport(
-                                        snapshotDispatcher = Dispatchers.Main.immediate,
-                                        captureSnapshot = engine::diagnosticsSnapshot,
-                                    ) { snapshot ->
-                                        PlaybackDiagnostics.exportToDownloads(context, snapshot)
-                                    }
-                                }
-                                exportBusy = false
-                                exportStatus = result.fold(
-                                    { if (it.publicDownloads) "已导出：${it.displayLocation}" else "已保存到应用目录：${it.displayLocation}" },
-                                    { "导出失败：${it.message ?: it.javaClass.simpleName}" },
-                                )
-                            }
-                        },
                     )
                 }
             }
@@ -848,16 +806,6 @@ fun MineScreen(
             if (backupStatus.isNotBlank()) {
                 fullLine("library-backup-status") {
                     Text(backupStatus, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(bottom = 4.dp))
-                }
-            }
-            if (exportStatus.isNotBlank()) {
-                fullLine("export-status") {
-                    Text(
-                        exportStatus,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.padding(bottom = 4.dp),
-                    )
                 }
             }
             lastTvHandoff?.let { result ->
@@ -948,12 +896,35 @@ fun MineScreen(
         }
     }
 
-    if (showDecoderDialog) {
+    if (showBackupDialog) {
         AlertDialog(
-            onDismissRequest = { showDecoderDialog = false },
-            title = { Text("本机视频解码器 · Core Rust") },
-            text = { Text(decoderReport, Modifier.heightIn(max = 460.dp).verticalScroll(rememberScrollState()), style = MaterialTheme.typography.bodySmall) },
-            confirmButton = { TextButton(onClick = { showDecoderDialog = false }) { Text("关闭") } },
+            onDismissRequest = { if (!backupBusy) showBackupDialog = false },
+            title = { Text("数据备份与恢复") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("备份仅包含本机片单与观看记录；导入会校验后合并，不会替换现有数据。")
+                    if (backupStatus.isNotBlank()) {
+                        Text(backupStatus, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                    }
+                    OutlinedButton(
+                        enabled = !backupBusy,
+                        onClick = {
+                            showBackupDialog = false
+                            backupExportLauncher.launch("beixiaoguo-library-backup.json")
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("导出本地备份") }
+                    OutlinedButton(
+                        enabled = !backupBusy,
+                        onClick = {
+                            showBackupDialog = false
+                            backupImportLauncher.launch(arrayOf("application/json", "text/plain", "application/octet-stream"))
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("导入并合并备份") }
+                }
+            },
+            confirmButton = { TextButton(onClick = { if (!backupBusy) showBackupDialog = false }) { Text("关闭") } },
         )
     }
 }
