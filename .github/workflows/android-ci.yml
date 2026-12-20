@@ -84,7 +84,7 @@ jobs:
       - name: Upload debug APKs
         uses: actions/upload-artifact@v4
         with:
-          name: beixiaoguo-android-mobile-v0.1.30-TV-v0.1.26-ci
+          name: beixiaoguo-android-mobile-v0.1.31-TV-v0.1.27-ci
           if-no-files-found: error
           retention-days: 14
           path: .build/ci-assets/*
