@@ -158,22 +158,19 @@ internal class HomeColdStartCache(context: Context) {
         exportAlreadyCachedHttpsPrefix: ((String, String, Int, Long, File) -> String?)? = null,
     ): Boolean {
         if (!dirty || staged.isEmpty()) return false
-        val oldFiles = readStarterIndex().mapNotNull {
-            it.optString("fileKey").takeIf { key -> SAFE_FILE_KEY.matches(key) }
-        }.toSet()
         val newFiles = LinkedHashSet<String>()
         val nextIndex = JSONArray()
         val totalLimit = staged.values.last().starterLimitMiB.toLong() * MIB
         var usedBytes = 0L
 
-        outer@ if (exportAlreadyCachedHttpsPrefix != null &&
+        if (exportAlreadyCachedHttpsPrefix != null &&
             staged.values.any { it.mode == "metadata_and_clear_starter" }) {
             starterDirectory.mkdirs()
             for (entry in staged.values) {
                 if (entry.mode != "metadata_and_clear_starter") continue
                 for (candidate in entry.starterCandidates) {
                     val remaining = (totalLimit - usedBytes).coerceAtLeast(0L)
-                    if (remaining <= 0L) break@outer
+                    if (remaining <= 0L) break
                     val identity = starterIdentity(candidate.workId, candidate.episodeId, candidate.episodeIndex)
                     val temp = File(starterDirectory, ".tmp-${sha256(identity).take(20)}-${System.nanoTime()}.part")
                     val variantTitle = runCatching {
