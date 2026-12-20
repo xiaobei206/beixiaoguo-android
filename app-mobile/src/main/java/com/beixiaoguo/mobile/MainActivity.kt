@@ -1260,7 +1260,12 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
     }
 
     if (showPlaybackLab) {
-        PlaybackLabDialog(store = playbackLabStore, engine = engine, onDismiss = { showPlaybackLab = false })
+        PlaybackLabDialog(
+            store = playbackLabStore,
+            engine = engine,
+            homeColdStartCache = homeColdStartCache,
+            onDismiss = { showPlaybackLab = false },
+        )
     }
 
     if (showCastDialog && activeDetail != null) {

@@ -1,5 +1,6 @@
 package com.beixiaoguo.mobile.ui
 
+import com.beixiaoguo.mobile.HomeColdStartCache
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -49,6 +50,7 @@ import com.beixiaoguo.player.DiskCacheMode
 import com.beixiaoguo.player.EpisodeTransitionMode
 import com.beixiaoguo.player.PlaybackLabConfig
 import com.beixiaoguo.player.PlaybackLabPreset
+import com.beixiaoguo.player.PlaybackLabStats
 import com.beixiaoguo.player.PlaybackLabStore
 import kotlinx.coroutines.delay
 import java.util.Locale
@@ -65,6 +67,7 @@ private val LabDivider = Color(0xFF39332A)
 internal fun PlaybackLabDialog(
     store: PlaybackLabStore,
     engine: CorePlaybackEngine,
+    homeColdStartCache: HomeColdStartCache,
     onDismiss: () -> Unit,
 ) {
     val state by store.state.collectAsState()
@@ -75,6 +78,7 @@ internal fun PlaybackLabDialog(
     val dirty = draft != active
     var stats by remember { mutableStateOf(engine.playbackLabStats()) }
     var actionNote by remember { mutableStateOf("") }
+    var showHomeFeedSettings by remember { mutableStateOf(false) }
 
     LaunchedEffect(engine) {
         while (true) {
@@ -159,6 +163,24 @@ internal fun PlaybackLabDialog(
                         }
                     }
                 }
+                Surface(
+                    modifier = Modifier.fillMaxWidth().clickable { showHomeFeedSettings = true },
+                    shape = RoundedCornerShape(14.dp),
+                    color = LabPanel,
+                    border = BorderStroke(1.dp, Color(0xFF51452D)),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Text("首页刷剧与冷启动设置 ›", color = LabGold, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                            Text("首页预热、RAM 命中切换、冷启动快照与片头缓存", color = LabMuted, style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
                 Text(
                     if (editingWifi == state.isWifi) {
                         "当前网络：${if (state.isWifi) "Wi-Fi" else "非 Wi-Fi"} · 正在编辑生效配置"
@@ -283,12 +305,12 @@ internal fun PlaybackLabDialog(
                             Text("资源预热深度", modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, color = LabText)
                             Text("${draft.resourceDepth} 集", style = MaterialTheme.typography.titleMedium, color = LabGold, fontWeight = FontWeight.SemiBold)
                         }
-                        Text("范围 1–10 集。提前向 Rust Core 解析后续剧集的可用流信息；这是资源解析预热，不会自动下载整集视频。", style = MaterialTheme.typography.bodySmall, color = LabMuted)
+                        Text("范围 1–20 集。提前向 Rust Core 解析后续剧集的可用流信息；这是资源解析预热，不会自动下载整集视频。", style = MaterialTheme.typography.bodySmall, color = LabMuted)
                         Slider(
                             value = draft.resourceDepth.toFloat(),
-                            onValueChange = { draft = draft.copy(profileId = PlaybackLabPreset.CUSTOM.id, resourceDepth = it.roundToInt().coerceIn(1, 10)) },
-                            valueRange = 1f..10f,
-                            steps = 8,
+                            onValueChange = { draft = draft.copy(profileId = PlaybackLabPreset.CUSTOM.id, resourceDepth = it.roundToInt().coerceIn(1, 20)) },
+                            valueRange = 1f..20f,
+                            steps = 18,
                             colors = SliderDefaults.colors(
                                 thumbColor = LabGold,
                                 activeTrackColor = LabGold,
@@ -300,25 +322,6 @@ internal fun PlaybackLabDialog(
                     }
 
                     HorizontalDivider(color = LabDivider)
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text("首页向后缓冲", modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, color = LabText)
-                            Text(if (draft.homeFeedBufferCount == 0) "关闭" else "${draft.homeFeedBufferCount} 部", style = MaterialTheme.typography.titleMedium, color = LabGold, fontWeight = FontWeight.SemiBold)
-                        }
-                        Text(
-                            "预取后续短剧的详情和首集播放资源，滑动到下一部时更容易接上。0 表示关闭；最多 8 部。不是整集下载。设置写入本机配置，重启后保留；视频字节是否落闪存仍由下方闪存缓存策略决定。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = LabMuted,
-                        )
-                        Slider(
-                            value = draft.homeFeedBufferCount.toFloat(),
-                            onValueChange = { draft = draft.copy(profileId = PlaybackLabPreset.CUSTOM.id, homeFeedBufferCount = it.roundToInt().coerceIn(0, 8)) },
-                            valueRange = 0f..8f,
-                            steps = 7,
-                            colors = SliderDefaults.colors(thumbColor = LabGold, activeTrackColor = LabGold, inactiveTrackColor = Color(0xFF484848)),
-                        )
-                    }
-
                     HorizontalDivider(color = LabDivider)
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text("连播切集引擎", style = MaterialTheme.typography.titleLarge, color = LabGold, fontWeight = FontWeight.SemiBold)
@@ -386,10 +389,10 @@ internal fun PlaybackLabDialog(
                             Slider(
                                 value = draft.ramLimitMiB.toFloat(),
                                 onValueChange = {
-                                    val next = if (it <= 16f) 16 else (it / 64f).roundToInt().times(64).coerceIn(16, 4096)
+                                    val next = (it / 64f).roundToInt().times(64).coerceIn(64, 8192)
                                     draft = draft.copy(profileId = PlaybackLabPreset.CUSTOM.id, ramLimitMiB = next)
                                 },
-                                valueRange = 16f..4096f,
+                                valueRange = 64f..8192f,
                                 colors = SliderDefaults.colors(thumbColor = LabGold, activeTrackColor = LabGold, inactiveTrackColor = Color(0xFF484848)),
                             )
                         }
@@ -546,6 +549,7 @@ internal fun PlaybackLabDialog(
                             style = MaterialTheme.typography.bodySmall,
                             color = LabText,
                         )
+                        Text("设备物理内存：总 ${labBytes(stats.deviceTotalMemoryBytes)} · 可用 ${labBytes(stats.deviceAvailableMemoryBytes)}", style = MaterialTheme.typography.bodySmall, color = LabText)
                         Text(
                             "RAM 已分配 ${labBytes(stats.memoryAllocatedBytes)} · 有效数据 ${labBytes(stats.memoryCachedBytes)} · 命中 ${labBytes(stats.memoryHitBytes)} · ${stats.memoryCachedEpisodes} 集",
                             style = MaterialTheme.typography.bodySmall,
@@ -636,6 +640,163 @@ internal fun PlaybackLabDialog(
                 }
             }
         }
+    }
+    if (showHomeFeedSettings) {
+        HomeFeedSettingsDialog(
+            config = draft,
+            stats = stats,
+            onChange = { draft = it },
+            onApply = {
+                val safe = draft.normalized()
+                store.update(safe, forWifi = editingWifi)
+                draft = safe
+                if (editingWifi == state.isWifi) engine.configurePlaybackLab(safe)
+                actionNote = "首页刷剧与冷启动设置已应用"
+                showHomeFeedSettings = false
+            },
+            onClearCache = {
+                homeColdStartCache.clear()
+                actionNote = "首页冷启动元数据与片头缓存已清除"
+            },
+            onDismiss = { showHomeFeedSettings = false },
+        )
+    }
+}
+
+@Composable
+private fun HomeFeedSettingsDialog(
+    config: PlaybackLabConfig,
+    stats: PlaybackLabStats,
+    onChange: (PlaybackLabConfig) -> Unit,
+    onApply: () -> Unit,
+    onClearCache: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Surface(
+            modifier = Modifier.fillMaxWidth().fillMaxHeight(0.94f).padding(horizontal = 8.dp, vertical = 6.dp),
+            shape = RoundedCornerShape(24.dp),
+            color = LabBackground,
+            contentColor = LabText,
+        ) {
+            Column(Modifier.fillMaxSize().padding(horizontal = 18.dp, vertical = 14.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(Modifier.weight(1f)) {
+                        Text("首页刷剧与冷启动设置", color = LabGold, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                        Text("Wi-Fi / 移动数据分别保存；正文只使用堆外 RAM 预算。", color = LabMuted, style = MaterialTheme.typography.bodySmall)
+                    }
+                    TextButton(onClick = onDismiss) { Text("返回") }
+                }
+                HorizontalDivider(color = LabDivider)
+                Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Text("首页预热", color = LabText, style = MaterialTheme.typography.titleMedium)
+                            Text("在当前作品附近预解析可播放的分集资源。", color = LabMuted, style = MaterialTheme.typography.bodySmall)
+                        }
+                        Switch(checked = config.homeFeedPrewarmEnabled, onCheckedChange = { onChange(config.copy(profileId = PlaybackLabPreset.CUSTOM.id, homeFeedPrewarmEnabled = it)) })
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("切换方式", color = LabText, style = MaterialTheme.typography.titleMedium)
+                        listOf("classic" to "经典切换", "instant_ram" to "RAM 命中优先").forEach { (id, title) ->
+                            Surface(
+                                modifier = Modifier.fillMaxWidth().clickable { onChange(config.copy(profileId = PlaybackLabPreset.CUSTOM.id, homeFeedTransitionModeId = id)) },
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (config.homeFeedTransitionModeId == id) Color(0xFF292315) else LabPanel,
+                                border = BorderStroke(1.dp, if (config.homeFeedTransitionModeId == id) LabGold else Color(0xFF363636)),
+                            ) { Text(title, modifier = Modifier.padding(12.dp), color = if (config.homeFeedTransitionModeId == id) LabGold else LabText) }
+                        }
+                    }
+                    HomeDepthSlider(
+                        title = "首页元数据深度", value = config.homeFeedMetaDepth,
+                        description = "0–30 部。决定后台最多提前解析多少部作品，不阻塞当前首屏。", min = 0, max = 30,
+                    ) { onChange(config.copy(profileId = PlaybackLabPreset.CUSTOM.id, homeFeedMetaDepth = it)) }
+                    HomeDepthSlider(
+                        title = "正文预热深度", value = config.homeFeedBodyDepth,
+                        description = "0–20 部。普通 HTTPS 正文与安全闲置时的 CENC 代理正文只进堆外 RAM。", min = 0, max = 20,
+                    ) { onChange(config.copy(profileId = PlaybackLabPreset.CUSTOM.id, homeFeedBodyDepth = it)) }
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("单集正文预热上限", color = LabText, style = MaterialTheme.typography.titleMedium)
+                        Text(if (config.homeFeedBodyCapMiB == 0) "整集（完整资源能放入空闲 RAM 预算才尝试）" else "${config.homeFeedBodyCapMiB} MiB", color = LabGold, fontWeight = FontWeight.SemiBold)
+                        listOf(0, 4, 8, 16, 32, 64, 128).chunked(4).forEach { rowValues ->
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                rowValues.forEach { value ->
+                                    OutlinedButton(
+                                        onClick = { onChange(config.copy(profileId = PlaybackLabPreset.CUSTOM.id, homeFeedBodyCapMiB = value)) },
+                                        modifier = Modifier.weight(1f),
+                                        border = BorderStroke(1.dp, if (config.homeFeedBodyCapMiB == value) LabGold else Color(0xFF474137)),
+                                        colors = ButtonDefaults.outlinedButtonColors(contentColor = if (config.homeFeedBodyCapMiB == value) LabGold else LabText),
+                                    ) { Text(if (value == 0) "整集" else value.toString(), maxLines = 1) }
+                                }
+                                repeat(4 - rowValues.size) { Spacer(Modifier.weight(1f)) }
+                            }
+                        }
+                    }
+                    HomeDepthSlider(
+                        title = "跨作品后退缓存", value = config.homeFeedBackCacheWorks,
+                        description = "0–20 部。0 不按作品数量淘汰历史，由 RAM LRU 按预算回收。", min = 0, max = 20,
+                        tail = if (config.homeFeedBackCacheWorks == 0) "LRU 不限" else "${config.homeFeedBackCacheWorks} 部",
+                    ) { onChange(config.copy(profileId = PlaybackLabPreset.CUSTOM.id, homeFeedBackCacheWorks = it)) }
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("冷启动缓存方式", color = LabText, style = MaterialTheme.typography.titleMedium)
+                        listOf(
+                            "off" to "关闭",
+                            "metadata_only" to "仅元数据（推荐）",
+                            "metadata_and_clear_starter" to "元数据 + 普通 HTTPS 片头",
+                        ).forEach { (id, title) ->
+                            Surface(
+                                modifier = Modifier.fillMaxWidth().clickable { onChange(config.copy(profileId = PlaybackLabPreset.CUSTOM.id, homeColdStartCacheModeId = id)) },
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (config.homeColdStartCacheModeId == id) Color(0xFF292315) else LabPanel,
+                                border = BorderStroke(1.dp, if (config.homeColdStartCacheModeId == id) LabGold else Color(0xFF363636)),
+                            ) { Text(title, modifier = Modifier.padding(12.dp), color = if (config.homeColdStartCacheModeId == id) LabGold else LabText) }
+                        }
+                        Text("CENC 永不写入磁盘；可选片头只复制进程 RAM 中已缓存的普通 HTTPS 字节，不在退后台时联网。", color = LabMuted, style = MaterialTheme.typography.bodySmall)
+                    }
+                    HomeDepthSlider(
+                        title = "普通 HTTPS 片头预算", value = config.homeColdStartStarterLimitMiB,
+                        description = "8–256 MiB，供最多前三部作品共用。", min = 8, max = 256,
+                    ) { onChange(config.copy(profileId = PlaybackLabPreset.CUSTOM.id, homeColdStartStarterLimitMiB = it)) }
+                    HorizontalDivider(color = LabDivider)
+                    Text("RAM 目标：${labBytes(stats.memoryTargetBytes)} · 实际生效预算：${labBytes(stats.memoryEffectiveBudgetBytes)}", color = LabText)
+                    Text("设备物理内存：总 ${labBytes(stats.deviceTotalMemoryBytes)} · 可用 ${labBytes(stats.deviceAvailableMemoryBytes)}", color = LabText, style = MaterialTheme.typography.bodySmall)
+                    Text("RAM 已分配：${labBytes(stats.memoryAllocatedBytes)} · 有效数据：${labBytes(stats.memoryCachedBytes)} · 命中：${labBytes(stats.memoryHitBytes)}", color = LabMuted, style = MaterialTheme.typography.bodySmall)
+                    OutlinedButton(onClick = onClearCache, modifier = Modifier.fillMaxWidth(), border = BorderStroke(1.dp, Color(0xFF51452D)), colors = ButtonDefaults.outlinedButtonColors(contentColor = LabGold)) { Text("清除首页冷启动缓存") }
+                }
+                HorizontalDivider(color = LabDivider)
+                Row(modifier = Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(onClick = onDismiss, colors = ButtonDefaults.textButtonColors(contentColor = LabMuted)) { Text("返回") }
+                    Spacer(Modifier.weight(1f))
+                    Button(onClick = onApply, colors = ButtonDefaults.buttonColors(containerColor = LabGold, contentColor = Color(0xFF19140A))) { Text("应用设置") }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HomeDepthSlider(
+    title: String,
+    value: Int,
+    description: String,
+    min: Int,
+    max: Int,
+    tail: String = "${value} 部",
+    onChange: (Int) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(title, modifier = Modifier.weight(1f), color = LabText, style = MaterialTheme.typography.titleMedium)
+            Text(tail, color = LabGold, fontWeight = FontWeight.SemiBold)
+        }
+        Text(description, color = LabMuted, style = MaterialTheme.typography.bodySmall)
+        Slider(
+            value = value.toFloat(),
+            onValueChange = { onChange(it.roundToInt().coerceIn(min, max)) },
+            valueRange = min.toFloat()..max.toFloat(),
+            steps = (max - min - 1).coerceAtLeast(0),
+            colors = SliderDefaults.colors(thumbColor = LabGold, activeTrackColor = LabGold, inactiveTrackColor = Color(0xFF484848)),
+        )
     }
 }
 
