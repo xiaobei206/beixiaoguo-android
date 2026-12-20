@@ -141,7 +141,14 @@ internal class RamCachingDataSource(
         if(hit>0){closeUpstream();advance(hit);return hit}
         val source=ensureUpstream();val start=position;val n=source.read(buffer,offset,allowed)
         if(n>0){cache.put(resourceKey,scopeKey,start,buffer,offset,n);advance(n)}
-        else if(n==C.RESULT_END_OF_INPUT){remaining=0L;cache.setResourceLength(resourceKey,scopeKey,position)}
+        else if(n==C.RESULT_END_OF_INPUT){
+            remaining=0L
+            val requestedLength = spec?.length ?: C.LENGTH_UNSET.toLong()
+            val knownLength = cache.resourceLength(resourceKey, scopeKey)
+            if (requestedLength == C.LENGTH_UNSET.toLong() && (knownLength == null || position >= knownLength)) {
+                cache.setResourceLength(resourceKey, scopeKey, position)
+            }
+        }
         return n
     }
     override fun getUri():Uri?=upstream?.uri?:spec?.uri

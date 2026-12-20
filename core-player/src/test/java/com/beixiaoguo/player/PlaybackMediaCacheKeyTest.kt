@@ -25,6 +25,15 @@ class PlaybackMediaCacheKeyTest {
     }
 
     @Test
+    fun protectedWrapSelectorUsesStableCencKeyRegardlessOfRamOnlyFlag() {
+        val scopeKey = "work#3|1080p"
+        val first = playbackResourceKey("http://127.0.0.1:50001/v1/media", true, scopeKey) { "hash:$it" }
+        val second = playbackResourceKey("http://127.0.0.1:59999/v1/media", true, scopeKey) { "hash:$it" }
+        assertEquals("cenc-loopback:$scopeKey", first)
+        assertEquals(first, second)
+    }
+
+    @Test
     fun unprotectedMediaStillUsesCanonicalResourceKey() {
         val key = playbackResourceKey("https://media.example/video.m3u8", false, "series#0") {
             assertTrue(it.startsWith("https://"))

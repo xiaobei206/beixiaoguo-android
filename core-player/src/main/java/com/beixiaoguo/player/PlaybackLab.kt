@@ -49,13 +49,13 @@ enum class PlaybackLabPreset(
     ),
     OPTIMIZED(
         "optimized", "流畅优化",
-        "提前解析后续资源；启用受预算约束的 RAM 字节缓存，并可使用安全的闪存缓存。",
-        5, 2, 5, 512, true, DiskCacheMode.ACTIVE.id, 2048, true, 128
+        "提前准备更多资源和正文片段；启用受预算约束的 RAM 字节缓存与安全 HTTPS 闪存缓存。",
+        5, 3, 6, 1024, true, DiskCacheMode.ACTIVE.id, 2048, true, 128
     ),
     FLAGSHIP(
         "flagship", "旗舰性能",
-        "更早准备后续资源；启用 RAM 字节缓存，关闭视频闪存缓存。",
-        3, 2, 8, 2048, true, DiskCacheMode.OFF.id, 0, true, 0
+        "更早准备更多后续集；启用 4 GiB 目标 RAM 预算并关闭视频闪存缓存。",
+        2, 8, 8, 4096, true, DiskCacheMode.OFF.id, 0, true, 0
     ),
     CUSTOM(
         "custom", "自定义",
@@ -89,7 +89,15 @@ data class PlaybackLabConfig(
     val relayLeadSeconds: Int = 10,
     val relayPrerenderFirstFrame: Boolean = true,
     val relayHandoffLeadMs: Int = 120,
-    val suppressControlsOnAutoNext: Boolean = true
+    val suppressControlsOnAutoNext: Boolean = true,
+    val homeFeedPrewarmEnabled: Boolean = true,
+    val homeFeedTransitionModeId: String = "instant_ram",
+    val homeFeedMetaDepth: Int = 3,
+    val homeFeedBodyDepth: Int = 1,
+    val homeFeedBodyCapMiB: Int = 4,
+    val homeFeedBackCacheWorks: Int = 1,
+    val homeColdStartCacheModeId: String = "metadata_only",
+    val homeColdStartStarterLimitMiB: Int = 64
 ) {
     val profile: PlaybackLabPreset get() = PlaybackLabPreset.fromId(profileId)
     val diskMode: DiskCacheMode get() = DiskCacheMode.fromId(diskModeId)
@@ -97,9 +105,17 @@ data class PlaybackLabConfig(
     fun normalized(): PlaybackLabConfig = copy(
         profileId = if (PlaybackLabPreset.values().any { it.id == profileId }) profileId else PlaybackLabPreset.CUSTOM.id,
         delaySeconds = delaySeconds.coerceIn(0, 60),
-        resourceDepth = resourceDepth.coerceIn(1, 10),
+        resourceDepth = resourceDepth.coerceIn(1, 20),
         homeFeedBufferCount = homeFeedBufferCount.coerceIn(0, 8),
-        ramLimitMiB = ramLimitMiB.coerceIn(16, 4096),
+        ramLimitMiB = ramLimitMiB.coerceIn(64, 8192),
+        homeFeedPrewarmEnabled = homeFeedPrewarmEnabled,
+        homeFeedTransitionModeId = if (homeFeedTransitionModeId in setOf("classic", "instant_ram")) homeFeedTransitionModeId else "instant_ram",
+        homeFeedMetaDepth = homeFeedMetaDepth.coerceIn(0, 30),
+        homeFeedBodyDepth = homeFeedBodyDepth.coerceIn(0, 20),
+        homeFeedBodyCapMiB = if (homeFeedBodyCapMiB in setOf(0, 4, 8, 16, 32, 64, 128)) homeFeedBodyCapMiB else 4,
+        homeFeedBackCacheWorks = homeFeedBackCacheWorks.coerceIn(0, 20),
+        homeColdStartCacheModeId = if (homeColdStartCacheModeId in setOf("off", "metadata_only", "metadata_and_clear_starter")) homeColdStartCacheModeId else "metadata_only",
+        homeColdStartStarterLimitMiB = homeColdStartStarterLimitMiB.coerceIn(8, 256),
         diskModeId = DiskCacheMode.fromId(diskModeId).id,
         diskLimitMiB = diskLimitMiB.coerceIn(0, 16 * 1024),
         prefetchLimitMiB = prefetchLimitMiB.coerceIn(0, 1024),
@@ -112,7 +128,7 @@ data class PlaybackLabConfig(
     )
 
     fun toJson(): JSONObject = JSONObject()
-        .put("schemaVersion", 8)
+        .put("schemaVersion", 9)
         .put("profileId", profileId)
         .put("prewarmEnabled", prewarmEnabled)
         .put("delaySeconds", delaySeconds)
@@ -133,6 +149,14 @@ data class PlaybackLabConfig(
         .put("relayPrerenderFirstFrame", relayPrerenderFirstFrame)
         .put("relayHandoffLeadMs", relayHandoffLeadMs)
         .put("suppressControlsOnAutoNext", suppressControlsOnAutoNext)
+        .put("homeFeedPrewarmEnabled", homeFeedPrewarmEnabled)
+        .put("homeFeedTransitionModeId", homeFeedTransitionModeId)
+        .put("homeFeedMetaDepth", homeFeedMetaDepth)
+        .put("homeFeedBodyDepth", homeFeedBodyDepth)
+        .put("homeFeedBodyCapMiB", homeFeedBodyCapMiB)
+        .put("homeFeedBackCacheWorks", homeFeedBackCacheWorks)
+        .put("homeColdStartCacheModeId", homeColdStartCacheModeId)
+        .put("homeColdStartStarterLimitMiB", homeColdStartStarterLimitMiB)
 
     companion object {
         fun forPreset(preset: PlaybackLabPreset): PlaybackLabConfig {
@@ -149,8 +173,45 @@ data class PlaybackLabConfig(
                 diskLimitMiB = selected.diskLimitMiB,
                 mediaPrefetchEnabled = selected.mediaPrefetchEnabled,
                 prefetchLimitMiB = selected.prefetchLimitMiB,
-                mediaPrefetchDepth = 0,
-                backCacheEpisodes = 2
+                mediaPrefetchDepth = when (selected) {
+                    PlaybackLabPreset.OPTIMIZED -> 2
+                    PlaybackLabPreset.FLAGSHIP -> 8
+                    else -> 0
+                },
+                backCacheEpisodes = when (selected) {
+                    PlaybackLabPreset.DEFAULT -> 1
+                    PlaybackLabPreset.OPTIMIZED -> 3
+                    PlaybackLabPreset.FLAGSHIP -> 10
+                    else -> 1
+                },
+                homeFeedPrewarmEnabled = true,
+                homeFeedTransitionModeId = "instant_ram",
+                homeFeedMetaDepth = when (selected) {
+                    PlaybackLabPreset.DEFAULT -> 3
+                    PlaybackLabPreset.OPTIMIZED -> 6
+                    PlaybackLabPreset.FLAGSHIP -> 15
+                    else -> 3
+                },
+                homeFeedBodyDepth = when (selected) {
+                    PlaybackLabPreset.DEFAULT -> 1
+                    PlaybackLabPreset.OPTIMIZED -> 3
+                    PlaybackLabPreset.FLAGSHIP -> 8
+                    else -> 1
+                },
+                homeFeedBodyCapMiB = when (selected) {
+                    PlaybackLabPreset.DEFAULT -> 4
+                    PlaybackLabPreset.OPTIMIZED -> 8
+                    PlaybackLabPreset.FLAGSHIP -> 0
+                    else -> 4
+                },
+                homeFeedBackCacheWorks = when (selected) {
+                    PlaybackLabPreset.DEFAULT -> 1
+                    PlaybackLabPreset.OPTIMIZED -> 3
+                    PlaybackLabPreset.FLAGSHIP -> 10
+                    else -> 1
+                },
+                homeColdStartCacheModeId = "metadata_only",
+                homeColdStartStarterLimitMiB = 64
             )
         }
 
@@ -169,8 +230,16 @@ data class PlaybackLabConfig(
                 diskLimitMiB = json.optInt("diskLimitMiB", base.diskLimitMiB),
                 mediaPrefetchEnabled = json.optBoolean("mediaPrefetchEnabled", base.mediaPrefetchEnabled),
                 prefetchLimitMiB = json.optInt("prefetchLimitMiB", base.prefetchLimitMiB),
-                mediaPrefetchDepth = json.optInt("mediaPrefetchDepth", 0),
+                mediaPrefetchDepth = json.optInt("mediaPrefetchDepth", base.mediaPrefetchDepth),
                 backCacheEpisodes = json.optInt("backCacheEpisodes", base.backCacheEpisodes),
+                homeFeedPrewarmEnabled = json.optBoolean("homeFeedPrewarmEnabled", base.homeFeedPrewarmEnabled),
+                homeFeedTransitionModeId = json.optString("homeFeedTransitionModeId", base.homeFeedTransitionModeId),
+                homeFeedMetaDepth = json.optInt("homeFeedMetaDepth", json.optInt("homeFeedBufferCount", base.homeFeedMetaDepth)),
+                homeFeedBodyDepth = json.optInt("homeFeedBodyDepth", base.homeFeedBodyDepth),
+                homeFeedBodyCapMiB = json.optInt("homeFeedBodyCapMiB", base.homeFeedBodyCapMiB),
+                homeFeedBackCacheWorks = json.optInt("homeFeedBackCacheWorks", base.homeFeedBackCacheWorks),
+                homeColdStartCacheModeId = json.optString("homeColdStartCacheModeId", base.homeColdStartCacheModeId),
+                homeColdStartStarterLimitMiB = json.optInt("homeColdStartStarterLimitMiB", base.homeColdStartStarterLimitMiB),
                 transitionModeId = json.optString("transitionModeId", EpisodeTransitionMode.CLASSIC.id),
                 queueLeadSeconds = json.optInt("queueLeadSeconds", 15),
                 queueCrossSeason = json.optBoolean("queueCrossSeason", false),
@@ -253,7 +322,7 @@ class PlaybackLabStore(context: Context) {
         runCatching {
             file.parentFile?.mkdirs()
             val json = JSONObject()
-                .put("schemaVersion", 8)
+                .put("schemaVersion", 9)
                 .put("mobileConfig", current.mobileConfig.toJson())
                 .put("wifiConfig", current.wifiConfig.toJson())
             val tmp = File(file.parentFile, file.name + ".tmp")

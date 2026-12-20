@@ -1,3 +1,14 @@
+## 2026-12-20 — RAM cache regressions and Playback Lab schema v9
+
+- Mobile 0.1.37 / versionCode 38; TV 0.1.33 / versionCode 34.
+- Fixed PlaybackMediaCache.wrap() to use playbackResourceKey() for every protected loopback request regardless of ramOnly.
+- Preserved configured forward RAM cache windows on transitions and configuration changes; the default derives from resource depth plus enabled media-prefetch depth.
+- RamCachingDataSource no longer lets bounded-range EOF or an EOF before a recorded total shrink cached resource length.
+- Playback Lab JSON/store schema is v9, migrates v7/v8, expands RAM to 64–8192 MiB and resource depth to 1–20, and adds the home-feed/cold-start parameters. Preset media-prefetch depths are no longer hardcoded to zero.
+- Tests cover stable CENC keys, expanded bounds, v9 roundtrip, and preset values. Release remains blocked until exact-SHA CI is green.
+
+---
+
 ## 2026-12-20 — CI test syntax fix
 
 - Mobile 0.1.36 / versionCode 37; TV 0.1.32 / versionCode 33.

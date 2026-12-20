@@ -111,15 +111,15 @@ internal class PlaybackMediaCache(context: Context) : ComponentCallbacks2 {
         config = next.normalized()
         evictor.updateMaxBytes(config.diskLimitMiB.toLong() * MIB)
         refreshRamBudget(forceApply=true)
-        if(activeScopeWorkId.isNotBlank()&&activeScopeIndex>=0)ramCache.setActiveEpisode(activeScopeWorkId,activeScopeIndex,config.backCacheEpisodes,forwardCacheEpisodes())
+        if(activeScopeWorkId.isNotBlank()&&activeScopeIndex>=0)ramCache.setActiveEpisode(activeScopeWorkId,activeScopeIndex,config.backCacheEpisodes,effectiveForwardCacheEpisodes())
     }
 
-    fun setActiveEpisode(workId:String,episodeIndex:Int,backCacheEpisodes:Int,forwardCacheEpisodes:Int=0){
+    fun setActiveEpisode(workId:String,episodeIndex:Int,backCacheEpisodes:Int,forwardCacheEpisodes:Int=effectiveForwardCacheEpisodes()){
         activeScopeWorkId=workId;activeScopeIndex=episodeIndex;ramCache.setActiveEpisode(workId,episodeIndex,backCacheEpisodes,forwardCacheEpisodes)
     }
     fun setFeedWindow(keepWorkIds:Set<String>,unlimitedBack:Boolean){refreshRamBudget();ramCache.setFeedWindow(keepWorkIds,unlimitedBack)}
     fun clearFeedWindow()=ramCache.clearFeedWindow()
-    private fun forwardCacheEpisodes()=(config.resourceDepth+if(config.mediaPrefetchEnabled)config.mediaPrefetchDepth else 0).coerceIn(0,70)
+    private fun effectiveForwardCacheEpisodes()=(config.resourceDepth+if(config.mediaPrefetchEnabled)config.mediaPrefetchDepth else 0).coerceIn(0,70)
     private fun refreshRamBudget(forceApply:Boolean=false){
         val info=ActivityManager.MemoryInfo();activityManager.getMemoryInfo(info)
         deviceTotalMemoryBytes=info.totalMem.coerceAtLeast(0L);deviceAvailableMemoryBytes=info.availMem.coerceAtLeast(0L)
@@ -182,7 +182,7 @@ internal class PlaybackMediaCache(context: Context) : ComponentCallbacks2 {
             config.ramCacheEnabled && ramCache.snapshot().effectiveBudgetBytes > 0L
         if (!directEligible && !protectedLoopbackRamEligible) return measuredUpstream
 
-        val resourceKey = if(protected&&ramOnly) "cenc-loopback:$episodeScopeKey" else canonicalCacheKey(sourceUrl)
+        val resourceKey = playbackResourceKey(sourceUrl, protected, scopeKey, ::canonicalCacheKey)
         val scopeKey = episodeScopeKey.takeIf { it.isNotBlank() } ?: "resource#$resourceKey"
         val ramAwareUpstream = object : DataSource.Factory {
             override fun createDataSource(): DataSource =
