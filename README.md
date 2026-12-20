@@ -7,7 +7,7 @@
 - 修正既有播放核心任务取消方法名，恢复当前主线 Kotlin 编译。
 
 
-以 `beixiaoguo-core-rust v1.0.0` 为唯一核心运行时的新 Android 手机/电视应用。独立于旧版开心果 Android；参考其功能清单，但不迁移旧架构。
+以 `beixiaoguo-core-rust` 正式 Release AAR 为唯一核心运行时的新 Android 手机/电视应用。正式版本固定在 `scripts/fetch-core-aar.sh`，并使用同一 Release 附带的 `SHA256SUMS.txt` 校验 AAR 与第三方许可声明。独立于旧版开心果 Android；参考其功能清单，但不迁移旧架构。
 
 ## 目标
 
