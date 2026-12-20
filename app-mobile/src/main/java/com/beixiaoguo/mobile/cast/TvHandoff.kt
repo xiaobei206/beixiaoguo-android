@@ -22,6 +22,7 @@ import java.net.SocketTimeoutException
 import java.util.ArrayDeque
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 
 data class TvDevice(
     val deviceId: String,
@@ -174,6 +175,7 @@ class TvDiscovery(context: Context) {
         private val SERVICE_TYPES = listOf(SERVICE_TYPE, PHONE_SERVICE_TYPE)
         private const val TAG = "BxgTvDiscovery"
         private const val RESOLVE_TIMEOUT_MS = 4_000L
+        private const val DEVICE_INFO_TIMEOUT_MS = 2_000
 
         private fun normalizeType(value: String): String =
             value.trimEnd('.').lowercase()
@@ -184,6 +186,17 @@ class TvDiscovery(context: Context) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var multicastLock: WifiManager.MulticastLock? = null
     private val resolveTimeouts = ConcurrentHashMap<String, Runnable>()
+    private val infoProbeExecutor = Executors.newFixedThreadPool(2) { task ->
+        Thread(task, "bxg-peer-device-info").apply { isDaemon = true }
+    }
+
+    private data class PeerDeviceInfo(
+        val deviceId: String,
+        val displayName: String = "",
+        val manufacturer: String = "",
+        val model: String = "",
+        val shortCode: String = "",
+    )
     private val selfDeviceId = appContext.getSharedPreferences("phone_handoff_receiver", Context.MODE_PRIVATE)
         .getString("device_id", "").orEmpty().trim()
     private val devices = ConcurrentHashMap<String, TvDevice>()
@@ -359,6 +372,15 @@ class TvDiscovery(context: Context) {
                             )
                             devices[device.key] = device
                             publish(runGen)
+                            // Older Android TV releases sometimes advertise NSD without TXT fields.
+                            // The protocol-1 device_info request is side-effect-free and enriches that fallback.
+                            if (!phone && (
+                                attribute(info, "deviceid").isBlank() ||
+                                    attribute(info, "model").isBlank() ||
+                                    attribute(info, "code").isBlank()
+                            )) {
+                                probeDeviceInfo(device, sourceKey, runGen)
+                            }
                         }
                     }
                     finishAndPump(sourceKey, runGen)
@@ -367,6 +389,65 @@ class TvDiscovery(context: Context) {
         } catch (e: Exception) {
             Log.w(TAG, "Unable to resolve ${serviceInfo.serviceName}", e)
             finishAndPump(sourceKey, runGen)
+        }
+    }
+
+    private fun probeDeviceInfo(initial: TvDevice, sourceKey: String, runGen: Long) {
+        infoProbeExecutor.execute {
+            val probeId = UUID.randomUUID().toString()
+            val probed = runCatching {
+                Socket().use { socket ->
+                    socket.tcpNoDelay = true
+                    socket.connect(InetSocketAddress(initial.host, initial.port), DEVICE_INFO_TIMEOUT_MS)
+                    socket.soTimeout = DEVICE_INFO_TIMEOUT_MS
+                    val request = JSONObject()
+                        .put("protocol", 1)
+                        .put("type", "device_info")
+                        .put("transferId", probeId)
+                        .toString() + "\n"
+                    socket.getOutputStream().write(request.toByteArray(Charsets.UTF_8))
+                    socket.getOutputStream().flush()
+                    val line = readLineLimited(socket.getInputStream(), 8_192)
+                        ?: return@use null
+                    val reply = JSONObject(line)
+                    val type = reply.optString("type").trim()
+                    val replyTransferId = reply.optString("transferId").trim()
+                    val id = reply.optString("deviceId").trim()
+                    when {
+                        type == "device_info_ack" && reply.optInt("protocol", -1) == 1 &&
+                            replyTransferId == probeId && id.isNotBlank() -> PeerDeviceInfo(
+                                deviceId = id,
+                                displayName = reply.optString("displayName").trim(),
+                                manufacturer = reply.optString("manufacturer").trim(),
+                                model = reply.optString("model").trim(),
+                                shortCode = reply.optString("shortCode").trim(),
+                            )
+                        type == "play_ack" && replyTransferId == probeId && id.isNotBlank() ->
+                            PeerDeviceInfo(deviceId = id)
+                        type.isEmpty() && replyTransferId.isEmpty() && id.isNotBlank() ->
+                            PeerDeviceInfo(deviceId = id)
+                        else -> null
+                    }
+                }
+            }.getOrNull() ?: return@execute
+
+            var changed = false
+            synchronized(resolveLock) {
+                if (generation != runGen || sourceKey !in discoveredNames) return@execute
+                val existingKey = devices.entries.firstOrNull { it.value.serviceName == initial.serviceName }?.key
+                val latest = existingKey?.let { devices[it] } ?: initial
+                val enriched = latest.copy(
+                    deviceId = probed.deviceId.ifBlank { latest.deviceId },
+                    displayName = probed.displayName.ifBlank { latest.displayName },
+                    manufacturer = probed.manufacturer.ifBlank { latest.manufacturer },
+                    model = probed.model.ifBlank { latest.model },
+                    shortCode = probed.shortCode.ifBlank { latest.shortCode },
+                )
+                if (existingKey != null) devices.remove(existingKey)
+                devices[enriched.key] = enriched
+                changed = true
+            }
+            if (changed) publish(runGen)
         }
     }
 
