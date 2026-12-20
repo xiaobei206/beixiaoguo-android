@@ -269,3 +269,9 @@ xiaobei206/beixiaoguo-core-rust 的 v1.0.0 中 crates/core-protocol/src/catalog.
 
 - Updated `PlaybackLabCachePolicyTest`: the normalized RAM target limit is 8192 MiB under schema v9, not the pre-v9 4096 MiB limit.
 - Incremented mobile/TV version names and codes for this source/test change. Exact-current-SHA CI must pass before release.
+
+
+## Updater test-fixture correction — 0.1.42/0.1.38
+
+- Added valid HTTPS update-metadata assets to the v0.1.30 and v0.1.29 Release fixtures in the semantic-version ordering test. Releases without metadata remain intentionally ineligible for in-app updates.
+- Incremented mobile/TV version names and codes. Await exact-SHA CI before tagging a Release.

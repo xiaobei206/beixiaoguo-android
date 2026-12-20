@@ -50,14 +50,30 @@ class AppUpdaterTest {
                     .put("tag_name", "v0.1.30")
                     .put("draft", false)
                     .put("prerelease", false)
-                    .put("published_at", "2026-11-24T13:10:34Z"),
+                    .put("published_at", "2026-11-24T13:10:34Z")
+                    .put(
+                        "assets",
+                        org.json.JSONArray().put(
+                            org.json.JSONObject()
+                                .put("name", "beixiaoguo-android-v0.1.30-update.json")
+                                .put("browser_download_url", "https://github.com/xiaobei206/beixiaoguo-android/releases/download/v0.1.30/beixiaoguo-android-v0.1.30-update.json"),
+                        ),
+                    ),
             )
             .put(
                 org.json.JSONObject()
                     .put("tag_name", "v0.1.29")
                     .put("draft", false)
                     .put("prerelease", false)
-                    .put("published_at", "2026-11-24T13:11:38Z"),
+                    .put("published_at", "2026-11-24T13:11:38Z")
+                    .put(
+                        "assets",
+                        org.json.JSONArray().put(
+                            org.json.JSONObject()
+                                .put("name", "beixiaoguo-android-v0.1.29-update.json")
+                                .put("browser_download_url", "https://github.com/xiaobei206/beixiaoguo-android/releases/download/v0.1.29/beixiaoguo-android-v0.1.29-update.json"),
+                        ),
+                    ),
             )
             .put(
                 org.json.JSONObject()
