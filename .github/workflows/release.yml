@@ -55,8 +55,51 @@ jobs:
       - name: Test
         run: ./gradlew --no-daemon testDebugUnitTest
 
-      - name: Assemble APKs
-        run: ./gradlew --no-daemon :app-mobile:assembleRelease :app-tv:assembleRelease
+      - name: Configure release signing keystore
+        env:
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for variable in RELEASE_KEY_ALIAS RELEASE_KEY_PASSWORD RELEASE_KEYSTORE_PASSWORD RELEASE_KEYSTORE_BASE64; do
+            if [[ -z "${!variable:-}" ]]; then
+              echo "::error::Missing required GitHub Actions secret: $variable"
+              exit 1
+            fi
+          done
+          keystore_path="$GITHUB_WORKSPACE/.build/release-signing.jks"
+          mkdir -p "$(dirname "$keystore_path")"
+          printf '%s' "$RELEASE_KEYSTORE_BASE64" | base64 --decode > "$keystore_path"
+          chmod 600 "$keystore_path"
+          test -s "$keystore_path"
+          keytool -list -storetype JKS -keystore "$keystore_path" \
+            -storepass "$RELEASE_KEYSTORE_PASSWORD" -alias "$RELEASE_KEY_ALIAS" >/dev/null
+          echo "Release keystore decoded and alias verified."
+
+      - name: Assemble and verify signed APKs
+        env:
+          RELEASE_KEYSTORE_PATH: ${{ github.workspace }}/.build/release-signing.jks
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./gradlew --no-daemon :app-mobile:assembleRelease :app-tv:assembleRelease
+          mobile_apk="$(find app-mobile/build/outputs/apk/release -maxdepth 1 -type f -name '*.apk' ! -name '*unsigned*' -print -quit)"
+          tv_apk="$(find app-tv/build/outputs/apk/release -maxdepth 1 -type f -name '*.apk' ! -name '*unsigned*' -print -quit)"
+          test -n "$mobile_apk" || { echo "Signed mobile APK was not produced." >&2; exit 1; }
+          test -n "$tv_apk" || { echo "Signed TV APK was not produced." >&2; exit 1; }
+          apksigner="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          test -x "$apksigner"
+          "$apksigner" verify --verbose "$mobile_apk"
+          "$apksigner" verify --verbose "$tv_apk"
+          mkdir -p release-assets
+          cp "$mobile_apk" release-assets/app-mobile-release.apk
+          cp "$tv_apk" release-assets/app-tv-release.apk
 
       - name: Read and verify release version
         id: version
@@ -87,10 +130,10 @@ jobs:
 
       - name: Generate checksums
         run: |
-          cd app-mobile/build/outputs/apk/release
-          sha256sum app-mobile-release-unsigned.apk > SHA256SUMS-mobile.txt
-          cd "$GITHUB_WORKSPACE/app-tv/build/outputs/apk/release"
-          sha256sum app-tv-release-unsigned.apk > SHA256SUMS-tv.txt
+          set -euo pipefail
+          cd release-assets
+          sha256sum app-mobile-release.apk > SHA256SUMS-mobile.txt
+          sha256sum app-tv-release.apk > SHA256SUMS-tv.txt
 
       - name: Publish GitHub Release
         if: steps.release_check.outputs.exists == 'false'
@@ -100,7 +143,7 @@ jobs:
           target_commitish: ${{ github.sha }}
           generate_release_notes: true
           files: |
-            app-mobile/build/outputs/apk/release/app-mobile-release-unsigned.apk
-            app-mobile/build/outputs/apk/release/SHA256SUMS-mobile.txt
-            app-tv/build/outputs/apk/release/app-tv-release-unsigned.apk
-            app-tv/build/outputs/apk/release/SHA256SUMS-tv.txt
+            release-assets/app-mobile-release.apk
+            release-assets/SHA256SUMS-mobile.txt
+            release-assets/app-tv-release.apk
+            release-assets/SHA256SUMS-tv.txt
