@@ -17,6 +17,8 @@ import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.TransferListener
 import androidx.media3.datasource.DataSpec
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -45,9 +47,11 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
+import java.io.InterruptedIOException
 import java.text.SimpleDateFormat
 import java.util.ArrayDeque
 import java.util.LinkedHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
@@ -1416,6 +1420,178 @@ class CorePlaybackEngine(
         activateVariantLocked(token, activeVariantIndex)
     }
 
+
+    private fun lockProxyMutexBlocking() {
+        var waitedMs = 0
+        while (!proxyMutex.tryLock()) {
+            if (Thread.currentThread().isInterrupted) {
+                throw InterruptedIOException("Interrupted while waiting for the Core media proxy")
+            }
+            if (waitedMs >= 15_000) throw IOException("Timed out waiting for the Core media proxy")
+            try {
+                Thread.sleep(25L)
+            } catch (interrupted: InterruptedException) {
+                Thread.currentThread().interrupt()
+                val error = InterruptedIOException("Interrupted while waiting for the Core media proxy")
+                error.initCause(interrupted)
+                throw error
+            }
+            waitedMs += 25
+        }
+    }
+
+    private fun startDeferredProtectedProxy(sourceUrl: String): PreparedSource {
+        lockProxyMutexBlocking()
+        try {
+            runCatching { core.stopMediaProxy() }
+            activePlaybackProxy = false
+            val raw = core.startMediaProxy(sourceUrl)
+            val root = JSONObject(raw)
+            val payload = root.optJSONObject("data") ?: root
+            if ((root.has("success") && !root.optBoolean("success", true)) ||
+                (root.has("ok") && !root.optBoolean("ok", true))
+            ) {
+                throw IOException("Core media proxy rejected the protected source")
+            }
+            val proxyUrl = firstString(payload, "url", "proxy_url", "proxyUrl", "local_url", "localUrl", "stream_url", "streamUrl")
+                .ifBlank { firstString(root, "url", "proxy_url", "proxyUrl", "local_url", "localUrl", "stream_url", "streamUrl") }
+            val proxyUri = Uri.parse(proxyUrl)
+            val proxyHost = proxyUri.host?.lowercase(Locale.ROOT)
+            if (proxyUri.scheme != "http" || proxyHost !in setOf("127.0.0.1", "localhost", "::1", "[::1]")) {
+                throw IOException("Core protected proxy did not return a loopback HTTP URL")
+            }
+            val headerObject = payload.optJSONObject("headers") ?: root.optJSONObject("headers") ?: JSONObject()
+            val headers = LinkedHashMap<String, String>()
+            val keys = headerObject.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                if (!headerObject.isNull(key)) {
+                    headerObject.optString(key).takeIf { it.isNotBlank() && it != "null" }?.let { headers[key] = it }
+                }
+            }
+            activePlaybackProxy = true
+            PlaybackDiagnostics.record("CENC_PROXY_LAZY_STARTED; headerCount=" + headers.size)
+            return PreparedSource(proxyUrl, headers)
+        } catch (error: Exception) {
+            runCatching { core.stopMediaProxy() }
+            activePlaybackProxy = false
+            if (error is IOException) throw error
+            throw IOException("Core protected proxy start failed", error)
+        } finally {
+            proxyMutex.unlock()
+        }
+    }
+
+    private fun stopDeferredProtectedProxy() {
+        try {
+            lockProxyMutexBlocking()
+            try {
+                runCatching { core.stopMediaProxy() }
+                activePlaybackProxy = false
+            } finally {
+                proxyMutex.unlock()
+            }
+        } catch (error: Exception) {
+            PlaybackDiagnostics.recordThrowable("CENC_PROXY_LAZY_STOP_FAILED", error)
+        }
+    }
+
+    /**
+     * ExoPlayer may open several range DataSources for one item. Share one Core proxy session
+     * across them and stop it only when the final range source closes.
+     */
+    private fun deferredProtectedProxyFactory(sourceUrl: String): DataSource.Factory {
+        val sessionLock = Any()
+        var resolvedProxy: PreparedSource? = null
+        var openReferences = 0
+
+        fun acquireSession(): PreparedSource = synchronized(sessionLock) {
+            val existing = resolvedProxy
+            if (existing != null) {
+                openReferences++
+                existing
+            } else {
+                val started = startDeferredProtectedProxy(sourceUrl)
+                resolvedProxy = started
+                openReferences = 1
+                started
+            }
+        }
+
+        fun releaseSession() {
+            val shouldStop = synchronized(sessionLock) {
+                if (openReferences > 0) openReferences--
+                if (openReferences == 0 && resolvedProxy != null) {
+                    resolvedProxy = null
+                    true
+                } else false
+            }
+            if (shouldStop) stopDeferredProtectedProxy()
+        }
+
+        return object : DataSource.Factory {
+            override fun createDataSource(): DataSource = object : DataSource {
+                private val listeners = CopyOnWriteArrayList<TransferListener>()
+                private var delegate: DataSource? = null
+                private var originalSpec: DataSpec? = null
+                private var ownsSession = false
+
+                override fun addTransferListener(listener: TransferListener) {
+                    listeners.addIfAbsent(listener)
+                    delegate?.addTransferListener(listener)
+                }
+
+                override fun open(dataSpec: DataSpec): Long {
+                    close()
+                    originalSpec = dataSpec
+                    try {
+                        val prepared = acquireSession()
+                        ownsSession = true
+                        val http = DefaultHttpDataSource.Factory()
+                            .setConnectTimeoutMs(12_000)
+                            .setReadTimeoutMs(20_000)
+                            .setAllowCrossProtocolRedirects(false)
+                            .setDefaultRequestProperties(prepared.headers)
+                            .setTransferListener(LivePlaybackMetrics)
+                        val source = DefaultDataSource.Factory(appContext, http).createDataSource()
+                        listeners.forEach(source::addTransferListener)
+                        delegate = source
+                        return source.open(dataSpec.buildUpon().setUri(Uri.parse(prepared.url)).build())
+                    } catch (error: Exception) {
+                        runCatching { delegate?.close() }
+                        delegate = null
+                        originalSpec = null
+                        if (ownsSession) {
+                            ownsSession = false
+                            releaseSession()
+                        }
+                        if (error is IOException) throw error
+                        throw IOException("Deferred protected media open failed", error)
+                    }
+                }
+
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
+                    delegate?.read(buffer, offset, length) ?: throw IOException("Deferred protected source is not open")
+
+                override fun getUri(): Uri? = delegate?.uri ?: originalSpec?.uri
+
+                override fun getResponseHeaders(): Map<String, List<String>> =
+                    delegate?.responseHeaders ?: emptyMap()
+
+                override fun close() {
+                    val current = delegate
+                    delegate = null
+                    runCatching { current?.close() }
+                    originalSpec = null
+                    if (ownsSession) {
+                        ownsSession = false
+                        releaseSession()
+                    }
+                }
+            }
+        }
+    }
+
     private suspend fun stopProxySafely() {
         proxyMutex.withLock {
             withContext(Dispatchers.IO) { runCatching { core.stopMediaProxy() } }
@@ -1445,12 +1621,25 @@ class CorePlaybackEngine(
         }
         PlaybackDiagnostics.record("Stage=activate_variant; index=" + index + "; protected=" + variant.protected + "; url=" + variant.url)
         diagnosticStage = "stop_previous_proxy"
+        val episodeScopeKey = "${activeDetail?.card?.id.orEmpty()}#$activeEpisodeIndex|${variant.title}"
+        val deferProtectedProxy = shouldDeferProtectedProxy(
+            hasCachedStartBytes = mediaDiskCache.hasProtectedStartBytes(episodeScopeKey),
+            ramCacheEnabled = labConfig.ramCacheEnabled,
+            transitionModeId = labConfig.homeFeedTransitionModeId,
+        )
         val prepared = proxyMutex.withLock {
             withContext(Dispatchers.IO) {
                 runCatching { core.stopMediaProxy() }
                 activePlaybackProxy = false
                 if (!variant.protected) {
                     PreparedSource(variant.url, variant.headers)
+                } else if (deferProtectedProxy) {
+                    PlaybackDiagnostics.record("Stage=proxy_deferred; cachedStartBytes=true; index=" + index)
+                    PreparedSource(
+                        "http://127.0.0.1/beixiaoguo-deferred-cenc",
+                        emptyMap(),
+                        deferredProtectedProxy = true,
+                    )
                 } else {
                     PlaybackDiagnostics.record("Stage=proxy_start; index=" + index)
                     diagnosticStage = "proxy_start"
@@ -1485,15 +1674,19 @@ class CorePlaybackEngine(
             return
         }
         diagnosticStage = "media_url_policy"
-        PlaybackDiagnostics.record("Stage=media_url_policy; allowed=" + PlaybackRecoveryPolicy.isAllowedMediaUrl(prepared.url))
-        if (!PlaybackRecoveryPolicy.isAllowedMediaUrl(prepared.url)) {
+        val mediaUrlAllowed = prepared.deferredProtectedProxy || PlaybackRecoveryPolicy.isAllowedMediaUrl(prepared.url)
+        PlaybackDiagnostics.record("Stage=media_url_policy; allowed=" + mediaUrlAllowed)
+        if (!mediaUrlAllowed) {
             throw IllegalArgumentException("External cleartext HTTP media is blocked by the Android security policy")
         }
         val httpFactory = DefaultHttpDataSource.Factory().setConnectTimeoutMs(12_000).setReadTimeoutMs(20_000)
             .setAllowCrossProtocolRedirects(false).setDefaultRequestProperties(prepared.headers)
             .setTransferListener(LivePlaybackMetrics)
-        val upstreamFactory = DefaultDataSource.Factory(appContext, httpFactory)
-        val episodeScopeKey = "${activeDetail?.card?.id.orEmpty()}#$activeEpisodeIndex|${variant.title}"
+        val upstreamFactory: DataSource.Factory = if (prepared.deferredProtectedProxy) {
+            deferredProtectedProxyFactory(variant.url)
+        } else {
+            DefaultDataSource.Factory(appContext, httpFactory)
+        }
         if (!variant.protected && isSafeClearHttpsVariant(variant) && prepared.headers.isEmpty() &&
             labConfig.homeColdStartCacheModeId == "metadata_and_clear_starter") {
             val episodeId = activeDetail?.episodes?.getOrNull(activeEpisodeIndex)?.id.orEmpty()
@@ -1508,9 +1701,11 @@ class CorePlaybackEngine(
                 if (seeded > 0L) PlaybackDiagnostics.record("HOME_COLD_START_STARTER_SEEDED bytes=" + seeded)
             }
         }
-        val dataFactory = mediaDiskCache.wrap(
-            upstreamFactory, prepared.url, variant.protected, prepared.headers, episodeScopeKey
-        )
+        val dataFactory = if (prepared.deferredProtectedProxy) {
+            mediaDiskCache.wrapProtectedDeferred(upstreamFactory, episodeScopeKey)
+        } else {
+            mediaDiskCache.wrap(upstreamFactory, prepared.url, variant.protected, prepared.headers, episodeScopeKey)
+        }
         diagnosticStage = "media_source_create"
         PlaybackDiagnostics.record("Stage=media_source_create")
         val mediaSource = DefaultMediaSourceFactory(dataFactory).createMediaSource(MediaItem.fromUri(prepared.url))
@@ -1787,5 +1982,9 @@ class CorePlaybackEngine(
     }
 
     private fun update(block: (PlaybackSnapshot) -> PlaybackSnapshot) { mutableState.value = block(mutableState.value) }
-    private data class PreparedSource(val url: String, val headers: Map<String, String>)
+    private data class PreparedSource(
+        val url: String,
+        val headers: Map<String, String>,
+        val deferredProtectedProxy: Boolean = false,
+    )
 }
