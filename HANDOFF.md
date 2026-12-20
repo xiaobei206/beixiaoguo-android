@@ -1,3 +1,12 @@
+## 2026-12-20 — CI repair: PlaybackLabStats RAM device fields
+
+- Mobile 0.1.34 / versionCode 35; TV 0.1.30 / versionCode 31.
+- Fixed the compile contract: `PlaybackMediaCache.snapshot()` reports physical total and available memory, so `PlaybackLabStats` must declare both `deviceTotalMemoryBytes` and `deviceAvailableMemoryBytes`.
+- CI artifact: `beixiaoguo-android-mobile-v${nextM}-TV-v${nextT}-ci`.
+- Every source/config fix advances affected version numbers. Do not publish until exact-SHA CI is green.
+
+---
+
 ## 2026-12-20 — Mobile v0.1.33 / TV v0.1.29 — off-heap RAM and adaptive memory budget
 
 - Mobile 0.1.33 / versionCode 34; TV 0.1.29 / versionCode 30.

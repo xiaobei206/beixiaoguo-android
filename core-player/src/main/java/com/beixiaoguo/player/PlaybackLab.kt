@@ -192,6 +192,8 @@ data class PlaybackLabStats(
     val memoryCachedBytes: Long = 0L,
     val memoryCachedEpisodes: Int = 0,
     val memoryHitBytes: Long = 0L,
+    val deviceTotalMemoryBytes: Long = 0L,
+    val deviceAvailableMemoryBytes: Long = 0L,
     val diskCacheInitialized: Boolean = false,
     val diskUsedBytes: Long = 0L,
     val diskLimitBytes: Long = 0L,
