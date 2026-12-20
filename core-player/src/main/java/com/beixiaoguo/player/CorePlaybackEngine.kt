@@ -43,6 +43,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.ArrayDeque
@@ -51,6 +52,8 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+
+enum class PlaybackHostMode { HOME_FEED, FORMAL_PLAYER }
 
 data class DecoderRecord(val name: String, val hardware: Boolean, val mimeTypes: List<String>, val details: List<String>)
 
@@ -314,6 +317,9 @@ class CorePlaybackEngine(
     private var sleepJob: Job? = null
     private var prewarmJob: Job? = null
     @Volatile private var labConfig = PlaybackLabConfig()
+    @Volatile private var hostMode = PlaybackHostMode.HOME_FEED
+    @Volatile private var activePlaybackProxy = false
+    @Volatile private var coldStartStarterLoader: ((String, String, Int) -> Pair<String, File>?)? = null
     private val mediaDiskCache = PlaybackMediaCache(appContext)
     private val prewarmedVariants = object : LinkedHashMap<String, Pair<Long, List<PlaybackVariant>>>(32, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<Long, List<PlaybackVariant>>>?): Boolean =
@@ -784,6 +790,59 @@ class CorePlaybackEngine(
         update { it.copy(speed = speed) }
     }
 
+    fun setHostMode(mode: PlaybackHostMode) {
+        hostMode = mode
+        if (mode == PlaybackHostMode.FORMAL_PLAYER) mediaDiskCache.clearFeedWindow()
+    }
+
+    fun setFeedWindow(workIds: Set<String>, unlimitedBack: Boolean) {
+        if (hostMode == PlaybackHostMode.HOME_FEED) mediaDiskCache.setFeedWindow(workIds, unlimitedBack)
+    }
+
+    fun setColdStartStarterLoader(loader: ((String, String, Int) -> Pair<String, File>?)?) {
+        coldStartStarterLoader = loader
+    }
+
+    fun exportColdStartStarter(
+        workId: String,
+        episodeId: String,
+        episodeIndex: Int,
+        maxBytes: Long,
+        destination: File,
+    ): String? {
+        if (labConfig.homeColdStartCacheModeId != "metadata_and_clear_starter" || maxBytes <= 0L) return null
+        val candidates = if (activeDetail?.card?.id == workId &&
+            activeDetail?.episodes?.getOrNull(activeEpisodeIndex)?.id == episodeId
+        ) {
+            variants
+        } else {
+            synchronized(prewarmedVariants) { prewarmedVariants[workId + "|" + episodeId]?.second.orEmpty() }
+        }
+        val candidate = candidates.firstOrNull { isSafeClearHttpsVariant(it) && it.headers.isEmpty() } ?: return null
+        val scopeKey = "$workId#$episodeIndex|${candidate.title}"
+        val written = mediaDiskCache.writeCachedPlainHttpsPrefix(candidate.url, scopeKey, maxBytes, destination)
+        return candidate.title.takeIf { written > 0L }
+    }
+
+    fun hydrateActiveDetail(detail: WorkDetail) {
+        if (activeDetail?.card?.hardKey != detail.card.hardKey) return
+        val currentEpisodeId = mutableState.value.episodeId
+        val hydratedIndex = detail.episodes.indexOfFirst { it.id == currentEpisodeId }
+            .takeIf { it >= 0 } ?: activeEpisodeIndex
+        activeDetail = detail
+        activeEpisodeIndex = hydratedIndex.coerceIn(0, (detail.episodes.size - 1).coerceAtLeast(0))
+        mediaDiskCache.setActiveEpisode(detail.card.id, activeEpisodeIndex, labConfig.backCacheEpisodes)
+        val episode = detail.episodes.getOrNull(activeEpisodeIndex)
+        update {
+            it.copy(
+                workTitle = detail.card.title,
+                episodeIndex = activeEpisodeIndex,
+                episodeTitle = episode?.title ?: it.episodeTitle,
+                durationMs = episode?.durationMs?.takeIf { duration -> duration > 0L } ?: it.durationMs,
+            )
+        }
+    }
+
     fun configurePlaybackLab(config: PlaybackLabConfig) {
         labConfig = config.normalized()
         mediaDiskCache.configure(labConfig)
@@ -1070,7 +1129,11 @@ class CorePlaybackEngine(
      * second Core resolver request when the user settles on that card.
      * Only stream metadata is prepared here; the video body is not downloaded.
      */
-    suspend fun prewarmFeedEpisode(detail: WorkDetail, episodeIndex: Int): Boolean {
+    suspend fun prewarmFeedEpisode(
+        detail: WorkDetail,
+        episodeIndex: Int,
+        prewarmBody: Boolean = false,
+    ): Boolean {
         val episode = detail.episodes.getOrNull(episodeIndex) ?: return false
         if (detail.card.id.isBlank() || episode.id.isBlank() || detail.episodes.isEmpty()) return false
         if (foregroundResolveWaiters.get() > 0) return false
@@ -1080,7 +1143,10 @@ class CorePlaybackEngine(
                 ?.takeIf { SystemClock.elapsedRealtime() - it.first in 0L..(4 * 60 * 1000L) }
                 ?.second
         }
-        if (!cached.isNullOrEmpty()) return true
+        if (!cached.isNullOrEmpty()) {
+            if (prewarmBody) prewarmHomeFeedBody(detail, episodeIndex, cached)
+            return true
+        }
         return try {
             val options = JSONObject().put("quality", "1080p")
                 .put("capabilities", DecoderCapabilities.jsonCapabilities())
@@ -1095,6 +1161,7 @@ class CorePlaybackEngine(
                 }
                 PlaybackDiagnostics.record("FEED_PREWARM_DONE; workId=" + detail.card.id +
                     "; episodeId=" + episode.id + "; variants=" + parsed.size)
+                if (prewarmBody) prewarmHomeFeedBody(detail, episodeIndex, parsed)
                 true
             }
         } catch (cancelled: CancellationException) {
@@ -1102,6 +1169,69 @@ class CorePlaybackEngine(
         } catch (error: Throwable) {
             PlaybackDiagnostics.recordThrowable("FEED_PREWARM_FAILED workId=" + detail.card.id, error)
             false
+        }
+    }
+
+
+    private suspend fun prewarmHomeFeedBody(
+        detail: WorkDetail,
+        episodeIndex: Int,
+        choices: List<PlaybackVariant>,
+    ) {
+        val config = labConfig.normalized()
+        if (hostMode != PlaybackHostMode.HOME_FEED || !config.homeFeedPrewarmEnabled ||
+            config.homeFeedTransitionModeId != "instant_ram" || config.homeFeedBodyDepth <= 0) return
+        val episode = detail.episodes.getOrNull(episodeIndex) ?: return
+        val maxBytes = config.homeFeedBodyCapMiB.toLong() * 1024L * 1024L
+        val clear = choices.firstOrNull(::isSafeClearHttpsVariant)
+        if (clear != null) {
+            val clearScope = "${detail.card.id}#${episodeIndex}|${clear.title}"
+            val bytes = mediaDiskCache.prefetchRamPrefix(
+                clear.url, clearScope, maxBytes, protected = false, headers = clear.headers,
+            )
+            if (bytes > 0L) PlaybackDiagnostics.record("HOME_FEED_BODY_WARM_CLEAR bytes=" + bytes)
+            return
+        }
+
+        val protected = choices.firstOrNull { it.protected } ?: return
+        // Protected proxy is shared with foreground playback. Borrow it only during safe idle.
+        if (player.isPlaying || activeJob?.isActive == true || activePlaybackProxy || !proxyMutex.tryLock()) return
+        try {
+            if (hostMode != PlaybackHostMode.HOME_FEED || player.isPlaying ||
+                activeJob?.isActive == true || activePlaybackProxy) return
+            val raw = withContext(Dispatchers.IO) { core.startMediaProxy(protected.url) }
+            val root = JSONObject(raw)
+            val payload = root.optJSONObject("data") ?: root
+            if ((root.has("success") && !root.optBoolean("success", true)) ||
+                (root.has("ok") && !root.optBoolean("ok", true))) return
+            val proxyUrl = firstString(payload, "url", "proxy_url", "proxyUrl", "local_url", "localUrl", "stream_url", "streamUrl")
+                .ifBlank { firstString(root, "url", "proxy_url", "proxyUrl", "local_url", "localUrl", "stream_url", "streamUrl") }
+            val proxyHost = runCatching { Uri.parse(proxyUrl).host?.lowercase() }.getOrNull()
+            if (!proxyUrl.startsWith("http://", ignoreCase = true) ||
+                proxyHost !in setOf("127.0.0.1", "localhost", "::1", "[::1]")) return
+            val headerObject = payload.optJSONObject("headers") ?: root.optJSONObject("headers") ?: JSONObject()
+            val headers = LinkedHashMap<String, String>()
+            val names = headerObject.keys()
+            while (names.hasNext()) {
+                val name = names.next()
+                if (!headerObject.isNull(name)) {
+                    headerObject.optString(name).takeIf { it.isNotBlank() && it != "null" }?.let { headers[name] = it }
+                }
+            }
+            activePlaybackProxy = true
+            val scopeKey = "${detail.card.id}#${episodeIndex}|${protected.title}"
+            val bytes = mediaDiskCache.prefetchRamPrefix(
+                proxyUrl, scopeKey, maxBytes, protected = true, headers = headers,
+            )
+            if (bytes > 0L) PlaybackDiagnostics.record("HOME_FEED_BODY_WARM_CENC bytes=" + bytes)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            PlaybackDiagnostics.recordThrowable("HOME_FEED_BODY_WARM_CENC_FAILED", error)
+        } finally {
+            withContext(Dispatchers.IO) { runCatching { core.stopMediaProxy() } }
+            activePlaybackProxy = false
+            proxyMutex.unlock()
         }
     }
 
@@ -1289,6 +1419,7 @@ class CorePlaybackEngine(
     private suspend fun stopProxySafely() {
         proxyMutex.withLock {
             withContext(Dispatchers.IO) { runCatching { core.stopMediaProxy() } }
+            activePlaybackProxy = false
         }
     }
 
@@ -1317,12 +1448,14 @@ class CorePlaybackEngine(
         val prepared = proxyMutex.withLock {
             withContext(Dispatchers.IO) {
                 runCatching { core.stopMediaProxy() }
+                activePlaybackProxy = false
                 if (!variant.protected) {
                     PreparedSource(variant.url, variant.headers)
                 } else {
                     PlaybackDiagnostics.record("Stage=proxy_start; index=" + index)
                     diagnosticStage = "proxy_start"
                     val rawProxy = core.startMediaProxy(variant.url)
+                    activePlaybackProxy = true
                     PlaybackDiagnostics.record("Stage=proxy_response_raw; raw=" + PlaybackDiagnostics.formatJsonForLog(rawProxy))
                     diagnosticStage = "proxy_response_parse"
                     val proxy = JSONObject(rawProxy)
@@ -1361,6 +1494,20 @@ class CorePlaybackEngine(
             .setTransferListener(LivePlaybackMetrics)
         val upstreamFactory = DefaultDataSource.Factory(appContext, httpFactory)
         val episodeScopeKey = "${activeDetail?.card?.id.orEmpty()}#$activeEpisodeIndex|${variant.title}"
+        if (!variant.protected && isSafeClearHttpsVariant(variant) && prepared.headers.isEmpty() &&
+            labConfig.homeColdStartCacheModeId == "metadata_and_clear_starter") {
+            val episodeId = activeDetail?.episodes?.getOrNull(activeEpisodeIndex)?.id.orEmpty()
+            val starter = coldStartStarterLoader?.invoke(activeDetail?.card?.id.orEmpty(), episodeId, activeEpisodeIndex)
+            if (starter != null && starter.first == variant.title) {
+                val seeded = mediaDiskCache.seedPlainHttpsPrefixFromFile(
+                    prepared.url,
+                    episodeScopeKey,
+                    starter.second,
+                    labConfig.homeColdStartStarterLimitMiB.toLong() * 1024L * 1024L,
+                )
+                if (seeded > 0L) PlaybackDiagnostics.record("HOME_COLD_START_STARTER_SEEDED bytes=" + seeded)
+            }
+        }
         val dataFactory = mediaDiskCache.wrap(
             upstreamFactory, prepared.url, variant.protected, prepared.headers, episodeScopeKey
         )
