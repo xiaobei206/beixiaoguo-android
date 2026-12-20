@@ -80,6 +80,15 @@ class PlaybackPolicyTest {
         assertEquals(720, v720.shortSide)
     }
 
+    @Test fun decoderFallbackPrefersSameResolutionAvcBeforeLowerResolution() {
+        val hevc1080 = PlaybackVariant("https://a/hevc.mp4", "1080p HEVC", 1920, 1080, false, emptyMap(), codec = "hvc1")
+        val avc1080 = PlaybackVariant("https://a/avc.mp4", "1080p AVC", 1920, 1080, false, emptyMap(), codec = "avc1")
+        val avc720 = PlaybackVariant("https://a/720.mp4", "720p AVC", 1280, 720, false, emptyMap(), codec = "avc1")
+        val candidates = listOf(hevc1080, avc1080, avc720)
+        assertEquals(1, PlaybackVariantSelector.decoderFallbackIndex(0, candidates, 0))
+        assertEquals(2, PlaybackVariantSelector.decoderFallbackIndex(1, candidates, 1))
+    }
+
     @Test fun variantOrderingPreservesCoreSelectedStream() {
         val high = PlaybackVariant("https://a/1080.mp4", "1080p", 1080, 1920, false, emptyMap())
         val safe = PlaybackVariant("https://a/720.mp4", "720p", 720, 1280, false, emptyMap())

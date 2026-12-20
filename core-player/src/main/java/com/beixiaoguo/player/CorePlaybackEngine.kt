@@ -4,6 +4,7 @@ import android.content.Context
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaFormat
+import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
 import android.util.Log
@@ -16,6 +17,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.DataSpec
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import com.beixiaoguo.core.BeixiaoguoClient
@@ -30,6 +32,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -194,7 +198,8 @@ data class PlaybackVariant(
     val height: Int,
     val protected: Boolean,
     val headers: Map<String, String>,
-    val alternateUrls: List<String> = emptyList()
+    val alternateUrls: List<String> = emptyList(),
+    val codec: String = ""
 ) {
     val shortSide: Int get() = listOf(width, height).filter { it > 0 }.minOrNull()
         ?: resolutionRegex.find(title)?.groupValues?.getOrNull(1)?.toIntOrNull()
@@ -208,6 +213,33 @@ data class PlaybackVariant(
 internal object PlaybackVariantSelector {
     private fun policyPenalty(variant: PlaybackVariant): Int =
         if (variant.protected || PlaybackRecoveryPolicy.isAllowedMediaUrl(variant.url)) 0 else 1
+
+    fun decoderFallbackIndex(currentIndex: Int, variants: List<PlaybackVariant>, attempts: Int): Int? {
+        if (currentIndex !in variants.indices || attempts < 0) return null
+        val current = variants[currentIndex]
+        val currentResolution = current.shortSide
+        fun avc(variant: PlaybackVariant): Boolean {
+            val codec = (variant.codec + " " + variant.title).lowercase()
+            return codec.contains("avc") || codec.contains("h264") || codec.contains("h.264") || codec.contains("avc1")
+        }
+        val candidates = variants.indices.filter { it != currentIndex }
+        if (attempts >= candidates.size) return null
+        return candidates.sortedWith(
+            compareBy<Int> { index ->
+                val candidate = variants[index]
+                when {
+                    currentResolution > 0 && candidate.shortSide == currentResolution && avc(candidate) -> 0
+                    currentResolution > 0 && candidate.shortSide == currentResolution -> 1
+                    avc(candidate) && (currentResolution <= 0 || candidate.shortSide in 1..currentResolution) -> 2
+                    currentResolution > 0 && candidate.shortSide in 1..currentResolution -> 3
+                    else -> 4
+                }
+            }.thenBy { index ->
+                val value = variants[index].shortSide
+                if (currentResolution > 0 && value > 0) kotlin.math.abs(value - currentResolution) else Int.MAX_VALUE
+            }.thenBy { it }
+        ).getOrNull(attempts)
+    }
 
     fun orderVariants(parsed: List<PlaybackVariant>, selectedUrl: String): List<PlaybackVariant> {
         val deduplicated = parsed.distinctBy { it.url }
@@ -249,7 +281,10 @@ data class PlaybackSnapshot(
     val firstFrameMs: Long = 0L,
     val availableVariants: List<String> = emptyList(),
     val autoPlayNext: Boolean = true,
-    val failureLayer: PlaybackFailureLayer? = null
+    val failureLayer: PlaybackFailureLayer? = null,
+    val transitionStatus: String = "经典切集",
+    val lastSwitchLatencyMs: Long? = null,
+    val lastTransitionWasAuto: Boolean = false
 )
 
 private class PlaybackStageException(val stageName: String, cause: Throwable) :
@@ -262,6 +297,8 @@ class CorePlaybackEngine(
     private val resolveNextSeason: suspend (WorkDetail) -> WorkDetail? = { null },
 ) {
     private val appContext = context.applicationContext
+    private val qualityPreferences = appContext.getSharedPreferences("beixiaoguo-playback-preferences", Context.MODE_PRIVATE)
+    @Volatile private var preferredVariantTitle: String = qualityPreferences.getString("preferred_variant_title", "").orEmpty()
     val player: ExoPlayer = ExoPlayer.Builder(appContext).build()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val coreControlScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -294,6 +331,10 @@ class CorePlaybackEngine(
     private var activeVariantsFromPrewarm = false
     private var prewarmResolveRetryUsed = false
     private var activeVariantIndex = 0
+    private var queuedEpisodeIndex: Int? = null
+    private var queuedVariants: List<PlaybackVariant> = emptyList()
+    private var queuedVariantIndex = 0
+    private var pendingSwitchStartedAtElapsedMs = 0L
     private var decoderFallbacks = 0
     private var networkRetries = 0
     private var requestStartedAt = 0L
@@ -318,6 +359,8 @@ class CorePlaybackEngine(
                 update { it.copy(status = next, positionMs = player.currentPosition.coerceAtLeast(0L), durationMs = player.duration.takeIf { d -> d > 0 } ?: it.durationMs) }
                 PlaybackDiagnostics.record("Player state=" + next)
                 if (playbackState == Player.STATE_ENDED) {
+                    // If a clear-media queue item is present, ExoPlayer owns the next transition.
+                    if (queuedEpisodeIndex != null && player.currentMediaItemIndex < player.mediaItemCount - 1) return
                     // Guard against duplicate ENDED callbacks cascading through episodes/seasons.
                     val token = generation.get()
                     if (endedHandledGeneration == token) return
@@ -336,7 +379,7 @@ class CorePlaybackEngine(
                         if (token != generation.get() || activeEpisodeIndex != endedIndex ||
                             !autoPlayNextEnabled || player.playbackState != Player.STATE_ENDED) return@launch
                         if (nextIndex != null) {
-                            play(detail, nextIndex)
+                            play(detail, nextIndex, transitionWasAuto = true)
                             return@launch
                         }
                         val nextSeason = try {
@@ -355,10 +398,52 @@ class CorePlaybackEngine(
                         onAutoSeasonChanged?.invoke(nextSeason)
                         PlaybackDiagnostics.record("PLAYBACK_AUTO_NEXT_SEASON workId=" + nextSeason.card.id +
                             "; episodeIndex=" + firstPlayable)
-                        play(nextSeason, firstPlayable)
+                        play(nextSeason, firstPlayable, transitionWasAuto = true)
                     }
                 }
             }
+            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                val queuedIndex = mediaItem?.mediaId?.takeIf { it.startsWith("bxg-queued:") }
+                    ?.substringAfter("bxg-queued:")?.toIntOrNull() ?: return
+                if (queuedEpisodeIndex != queuedIndex) return
+                val detail = activeDetail ?: return
+                val episode = detail.episodes.getOrNull(queuedIndex) ?: return
+                activeEpisodeIndex = queuedIndex
+                variants = queuedVariants
+                activeVariantIndex = queuedVariantIndex.coerceIn(0, (variants.size - 1).coerceAtLeast(0))
+                queuedEpisodeIndex = null
+                queuedVariants = emptyList()
+                queuedVariantIndex = 0
+                if (player.currentMediaItemIndex > 0) {
+                    runCatching { player.removeMediaItems(0, player.currentMediaItemIndex) }
+                }
+                mediaDiskCache.setActiveEpisode(detail.card.id, queuedIndex, labConfig.backCacheEpisodes)
+                val now = SystemClock.elapsedRealtime()
+                requestStartedAt = now
+                pendingSwitchStartedAtElapsedMs = now
+                LivePlaybackMetrics.beginEpisode(episode.id)
+                update {
+                    it.copy(
+                        status = "buffering",
+                        message = "队列预排接力中…",
+                        workId = detail.card.id,
+                        workTitle = detail.card.title,
+                        episodeId = episode.id,
+                        episodeTitle = episode.title,
+                        episodeIndex = queuedIndex,
+                        positionMs = 0L,
+                        durationMs = episode.durationMs,
+                        variantTitle = variants.getOrNull(activeVariantIndex)?.title.orEmpty(),
+                        availableVariants = variants.map { variant -> variant.title },
+                        transitionStatus = transitionStatus(labConfig, variants.getOrNull(activeVariantIndex)?.protected == true),
+                        lastTransitionWasAuto = true,
+                        failureLayer = null,
+                    )
+                }
+                PlaybackDiagnostics.record("PLAYBACK_QUEUE_TRANSITION episodeIndex=" + queuedIndex + "; reason=" + reason)
+                schedulePrewarm()
+            }
+
             override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) {
                 update { it.copy(videoWidth = videoSize.width, videoHeight = videoSize.height) }
                 LivePlaybackMetrics.beginEpisode(mutableState.value.episodeId, videoSize.width, videoSize.height)
@@ -369,9 +454,19 @@ class CorePlaybackEngine(
         player.addAnalyticsListener(object : AnalyticsListener {
             override fun onRenderedFirstFrame(eventTime: AnalyticsListener.EventTime, output: Any, renderTimeMs: Long) {
                 val elapsed = (SystemClock.elapsedRealtime() - requestStartedAt).coerceAtLeast(0L)
+                val switchLatency = pendingSwitchStartedAtElapsedMs.takeIf { it > 0L }
+                    ?.let { (SystemClock.elapsedRealtime() - it).coerceAtLeast(0L) }
+                if (switchLatency != null) pendingSwitchStartedAtElapsedMs = 0L
                 pendingStartPositionMs = 0L
-                update { it.copy(status = "playing", firstFrameMs = elapsed, message = "") }
-                PlaybackDiagnostics.record("First frame ms=" + elapsed)
+                update {
+                    it.copy(
+                        status = "playing",
+                        firstFrameMs = elapsed,
+                        message = "",
+                        lastSwitchLatencyMs = switchLatency ?: it.lastSwitchLatencyMs,
+                    )
+                }
+                PlaybackDiagnostics.record("First frame ms=" + elapsed + "; switchLatencyMs=" + (switchLatency?.toString() ?: "n/a"))
             }
             override fun onVideoDecoderInitialized(
                 eventTime: AnalyticsListener.EventTime,
@@ -418,7 +513,12 @@ class CorePlaybackEngine(
         }
     }
 
-    fun play(detail: WorkDetail, episodeIndex: Int = 0, startPositionMs: Long = 0L) {
+    fun play(
+        detail: WorkDetail,
+        episodeIndex: Int = 0,
+        startPositionMs: Long = 0L,
+        transitionWasAuto: Boolean = false,
+    ) {
         pausePrewarm()
         val previousJob = activeJob
         val needsCoreCancellation = previousJob?.isActive == true && resolvePlaybackInFlight.get() > 0
@@ -428,8 +528,16 @@ class CorePlaybackEngine(
         activeJob = null
         val cancellation = if (needsCoreCancellation) scheduleCoreCancellation(cancelCoreHttp = true) else cancellationJob
 
+        val priorDetail = activeDetail
+        val nextIndex = episodeIndex.coerceIn(0, (detail.episodes.size - 1).coerceAtLeast(0))
+        val isEpisodeSwitch = priorDetail != null &&
+            (priorDetail.card.id != detail.card.id || activeEpisodeIndex != nextIndex)
+        pendingSwitchStartedAtElapsedMs = if (isEpisodeSwitch) SystemClock.elapsedRealtime() else 0L
+        queuedEpisodeIndex = null
+        queuedVariants = emptyList()
+        queuedVariantIndex = 0
         activeDetail = detail
-        activeEpisodeIndex = episodeIndex.coerceIn(0, (detail.episodes.size - 1).coerceAtLeast(0))
+        activeEpisodeIndex = nextIndex
         mediaDiskCache.setActiveEpisode(detail.card.id, activeEpisodeIndex, labConfig.backCacheEpisodes)
         variants = emptyList()
         activeVariantsFromPrewarm = false
@@ -453,7 +561,8 @@ class CorePlaybackEngine(
             episodeId = episode?.id.orEmpty(), episodeTitle = episode?.title.orEmpty(),
             episodeIndex = activeEpisodeIndex, positionMs = 0L, durationMs = episode?.durationMs ?: 0L,
             isPlaying = false, variantTitle = "", decoderName = "", firstFrameMs = 0L,
-            videoWidth = 0, videoHeight = 0, availableVariants = emptyList(), failureLayer = null) }
+            videoWidth = 0, videoHeight = 0, availableVariants = emptyList(), failureLayer = null,
+            transitionStatus = transitionStatus(labConfig, false), lastTransitionWasAuto = transitionWasAuto) }
         if (episode == null) {
             fail("detail_empty_episodes", IllegalStateException("No episode in series detail"), PlaybackFailureLayer.UNKNOWN)
             return
@@ -501,10 +610,11 @@ class CorePlaybackEngine(
                 if (parsed.isEmpty()) throw IllegalStateException("Core returned no playable variants")
                 // parseVariants already preserves selected_stream priority. Never re-sort here.
                 variants = parsed
+                activeVariantIndex = preferredVariantIndex(parsed)
                 update { it.copy(availableVariants = variants.map { item -> item.title }) }
                 stage = "activate_variant"
-                PlaybackDiagnostics.record("Stage=activate_variant_start; index=0")
-                activateVariantLocked(token, 0)
+                PlaybackDiagnostics.record("Stage=activate_variant_start; index=" + activeVariantIndex)
+                activateVariantLocked(token, activeVariantIndex)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Throwable) {
@@ -672,6 +782,7 @@ class CorePlaybackEngine(
         labConfig = config.normalized()
         mediaDiskCache.configure(labConfig)
         mediaDiskCache.setActiveEpisode(activeDetail?.card?.id.orEmpty(), activeEpisodeIndex, labConfig.backCacheEpisodes)
+        update { it.copy(transitionStatus = transitionStatus(labConfig, variants.getOrNull(activeVariantIndex)?.protected == true)) }
         if (!labConfig.prewarmEnabled) {
             pausePrewarm()
             update { it.copy(prewarmStatus = "自动预热已关闭", prewarmEpisodes = emptyList()) }
@@ -704,6 +815,140 @@ class CorePlaybackEngine(
         mediaDiskCache.clearRam()
     }
 
+    fun setPreferredVariantTitle(title: String) {
+        preferredVariantTitle = title.trim()
+        qualityPreferences.edit().putString("preferred_variant_title", preferredVariantTitle).apply()
+    }
+
+    private fun preferredVariantIndex(items: List<PlaybackVariant>): Int {
+        val preferred = preferredVariantTitle.trim()
+        return if (preferred.isBlank()) 0 else items.indexOfFirst { it.title.equals(preferred, ignoreCase = true) }
+            .takeIf { it >= 0 } ?: 0
+    }
+
+    private fun transitionStatus(config: PlaybackLabConfig, protected: Boolean): String =
+        when (config.transitionModeId) {
+            EpisodeTransitionMode.QUEUE.id -> if (protected) {
+                "CENC 单代理安全回退：资源预热后经典切集"
+            } else {
+                "队列预排待就绪"
+            }
+            EpisodeTransitionMode.DUAL_RELAY.id -> if (protected) {
+                "方案 B 双核未启用：CENC 单代理安全回退"
+            } else {
+                "方案 B 双核未启用：按单核队列预排回退"
+            }
+            else -> "经典切集"
+        }
+
+    private fun isSafeClearHttpsVariant(variant: PlaybackVariant): Boolean {
+        if (variant.protected || !variant.url.startsWith("https://", ignoreCase = true)) return false
+        val privateHeaders = setOf("authorization", "cookie", "proxy-authorization", "x-bxg-capability", "x-api-key")
+        return variant.headers.keys.none { it.lowercase() in privateHeaders }
+    }
+
+    private fun createQueuedMediaSource(
+        detail: WorkDetail,
+        episodeIndex: Int,
+        variant: PlaybackVariant,
+    ): androidx.media3.exoplayer.source.MediaSource {
+        val httpFactory = DefaultHttpDataSource.Factory()
+            .setConnectTimeoutMs(8_000)
+            .setReadTimeoutMs(12_000)
+            .setAllowCrossProtocolRedirects(false)
+            .setDefaultRequestProperties(variant.headers)
+            .setTransferListener(LivePlaybackMetrics)
+        val upstreamFactory = DefaultDataSource.Factory(appContext, httpFactory)
+        val scopeKey = "${detail.card.id}#${episodeIndex}|${variant.title}"
+        val dataFactory = mediaDiskCache.wrap(upstreamFactory, variant.url, false, variant.headers, scopeKey)
+        val item = MediaItem.Builder().setMediaId("bxg-queued:" + episodeIndex).setUri(variant.url).build()
+        return DefaultMediaSourceFactory(dataFactory).createMediaSource(item)
+    }
+
+    private suspend fun prefetchClearMediaBody(
+        variant: PlaybackVariant,
+        detail: WorkDetail,
+        episodeIndex: Int,
+        config: PlaybackLabConfig,
+    ): Long {
+        if (!isSafeClearHttpsVariant(variant)) return 0L
+        return withContext(Dispatchers.IO) {
+            val httpFactory = DefaultHttpDataSource.Factory()
+                .setConnectTimeoutMs(5_000)
+                .setReadTimeoutMs(5_000)
+                .setAllowCrossProtocolRedirects(false)
+                .setDefaultRequestProperties(variant.headers)
+            val upstreamFactory = DefaultDataSource.Factory(appContext, httpFactory)
+            val scopeKey = "${detail.card.id}#${episodeIndex}|${variant.title}"
+            val factory = mediaDiskCache.wrap(upstreamFactory, variant.url, false, variant.headers, scopeKey)
+            val source = factory.createDataSource()
+            try {
+                val length = source.open(DataSpec.Builder().setUri(Uri.parse(variant.url)).build())
+                val maxBytes = if (config.prefetchLimitMiB > 0) {
+                    config.prefetchLimitMiB.toLong() * 1024L * 1024L
+                } else {
+                    (length.takeIf { it > 0L } ?: (1024L * 1024L * 1024L))
+                        .coerceAtMost(1024L * 1024L * 1024L)
+                }
+                var total = 0L
+                val buffer = ByteArray(64 * 1024)
+                while (total < maxBytes) {
+                    currentCoroutineContext().ensureActive()
+                    val count = source.read(buffer, 0, minOf(buffer.size.toLong(), maxBytes - total).toInt())
+                    if (count == androidx.media3.common.C.RESULT_END_OF_INPUT) break
+                    if (count > 0) total += count.toLong()
+                }
+                total
+            } finally {
+                runCatching { source.close() }
+            }
+        }
+    }
+
+    private suspend fun maybeQueuePreparedEpisode(
+        detail: WorkDetail,
+        episodeIndex: Int,
+        parsed: List<PlaybackVariant>,
+        token: Long,
+        config: PlaybackLabConfig,
+    ) {
+        if (config.transitionModeId == EpisodeTransitionMode.CLASSIC.id) return
+        if (episodeIndex != activeEpisodeIndex + 1 || queuedEpisodeIndex != null) return
+        val variant = parsed.firstOrNull { it.title.equals(preferredVariantTitle, ignoreCase = true) && isSafeClearHttpsVariant(it) }
+            ?: parsed.firstOrNull(::isSafeClearHttpsVariant)
+        if (variant == null) {
+            if (parsed.any { it.protected }) {
+                update { it.copy(transitionStatus = transitionStatus(config, true)) }
+            } else {
+                update { it.copy(transitionStatus = "没有安全的 HTTPS 直连档位，使用经典切集") }
+            }
+            return
+        }
+
+        val leadMs = config.queueLeadSeconds.coerceIn(0, 120) * 1_000L
+        while (true) {
+            if (token != generation.get() || !player.isPlaying || activeDetail?.card?.id != detail.card.id ||
+                activeEpisodeIndex + 1 != episodeIndex || foregroundResolveWaiters.get() > 0) return
+            val duration = player.duration.takeIf { it > 0L && it != androidx.media3.common.C.TIME_UNSET }
+            if (duration == null || duration - player.currentPosition <= leadMs) break
+            delay(250L)
+        }
+        if (player.mediaItemCount != 1 || token != generation.get() || !player.isPlaying) return
+        val source = createQueuedMediaSource(detail, episodeIndex, variant)
+        val selectedIndex = parsed.indexOf(variant).takeIf { it >= 0 } ?: 0
+        queuedEpisodeIndex = episodeIndex
+        queuedVariants = parsed
+        queuedVariantIndex = selectedIndex
+        player.addMediaSource(source)
+        val modeText = if (config.transitionModeId == EpisodeTransitionMode.DUAL_RELAY.id) {
+            "方案 B 双核未启用：已用单核队列预排第 ${episodeIndex + 1} 集"
+        } else {
+            "队列预排已就绪：第 ${episodeIndex + 1} 集"
+        }
+        update { it.copy(transitionStatus = modeText, prewarmStatus = modeText) }
+        PlaybackDiagnostics.record("PLAYBACK_QUEUE_READY episodeIndex=" + episodeIndex + "; mode=" + config.transitionModeId)
+    }
+
     fun playbackMetricsSnapshot(): LivePlaybackMetrics.Snapshot = LivePlaybackMetrics.snapshot()
 
     private fun pausePrewarm() {
@@ -721,9 +966,13 @@ class CorePlaybackEngine(
         prewarmJob = scope.launch {
             update { it.copy(prewarmStatus = "等待预热延时", prewarmEpisodes = emptyList()) }
             delay(config.delaySeconds.coerceIn(0, 60) * 1_000L)
-            val lastIndex = minOf(detail.episodes.lastIndex, baseEpisodeIndex + config.resourceDepth.coerceIn(1, 10))
+            val totalDepth = config.resourceDepth.coerceIn(1, 10) + if (config.mediaPrefetchEnabled) config.mediaPrefetchDepth.coerceIn(0, 50) else 0
+            val lastIndex = minOf(detail.episodes.lastIndex, baseEpisodeIndex + totalDepth)
             if (lastIndex <= baseEpisodeIndex) {
-                update { it.copy(prewarmStatus = "后续没有可预热剧集", prewarmEpisodes = emptyList()) }
+                val status = if (config.transitionModeId != EpisodeTransitionMode.CLASSIC.id && config.queueCrossSeason) {
+                    "本季已到末集：跨季仍由现有逻辑接管"
+                } else "后续没有可预热剧集"
+                update { it.copy(prewarmStatus = status, prewarmEpisodes = emptyList(), transitionStatus = status) }
                 return@launch
             }
             val prepared = mutableListOf<Int>()
@@ -735,32 +984,57 @@ class CorePlaybackEngine(
                 val cached = synchronized(prewarmedVariants) {
                     prewarmedVariants[key]?.takeIf { SystemClock.elapsedRealtime() - it.first in 0L..(4 * 60 * 1000L) }
                 }
-                if (cached != null) {
-                    prepared += index
-                    continue
-                }
-                update { it.copy(prewarmStatus = "正在准备第 " + (index + 1) + " 集的播放资源", prewarmEpisodes = prepared.toList()) }
-                try {
-                    val options = JSONObject().put("quality", "1080p")
-                        .put("capabilities", DecoderCapabilities.jsonCapabilities())
-                    val raw = resolvePlaybackJson(episode.id, options.toString(), foreground = false)
-                    if (token != generation.get()) break
-                    val parsed = parseVariants(raw)
-                    if (parsed.isEmpty()) {
-                        PlaybackDiagnostics.record("PREWARM_EMPTY episodeIndex=" + index)
+                var available: List<PlaybackVariant>? = cached?.second?.takeIf { it.isNotEmpty() }
+                if (available == null) {
+                    update { it.copy(prewarmStatus = "正在准备第 " + (index + 1) + " 集的播放资源", prewarmEpisodes = prepared.toList()) }
+                    try {
+                        val options = JSONObject().put("quality", "1080p")
+                            .put("capabilities", DecoderCapabilities.jsonCapabilities())
+                        val raw = resolvePlaybackJson(episode.id, options.toString(), foreground = false)
+                        if (token != generation.get()) break
+                        val parsed = parseVariants(raw)
+                        if (parsed.isEmpty()) {
+                            PlaybackDiagnostics.record("PREWARM_EMPTY episodeIndex=" + index)
+                            continue
+                        }
+                        synchronized(prewarmedVariants) {
+                            prewarmedVariants[key] = SystemClock.elapsedRealtime() to parsed
+                        }
+                        available = parsed
+                        PlaybackDiagnostics.record("PREWARM_DONE episodeIndex=" + index + "; variants=" + parsed.size)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Throwable) {
+                        PlaybackDiagnostics.recordThrowable("PREWARM_FAILED episodeIndex=" + index, error)
+                        update { it.copy(prewarmStatus = "资源预热失败：" + (error.message ?: error.javaClass.simpleName), prewarmEpisodes = prepared.toList()) }
                         continue
                     }
-                    synchronized(prewarmedVariants) {
-                        prewarmedVariants[key] = SystemClock.elapsedRealtime() to parsed
+                }
+                val resolvedVariants = available ?: continue
+                if (index !in prepared) prepared += index
+                update { it.copy(prewarmStatus = "已准备 " + prepared.size + " 集播放资源", prewarmEpisodes = prepared.toList()) }
+
+                if (config.mediaPrefetchEnabled && config.mediaPrefetchDepth > 0 &&
+                    index <= baseEpisodeIndex + config.mediaPrefetchDepth) {
+                    val clearVariant = resolvedVariants.firstOrNull(::isSafeClearHttpsVariant)
+                    if (clearVariant != null && token == generation.get()) {
+                        update { it.copy(prewarmStatus = "正在预取第 " + (index + 1) + " 集媒体正文", prewarmEpisodes = prepared.toList()) }
+                        runCatching { prefetchClearMediaBody(clearVariant, detail, index, config) }
+                            .onSuccess { count ->
+                                mediaDiskCache.notePrefetchedBytes(count)
+                                update {
+                                    it.copy(prewarmStatus = "正文预取完成：第 " + (index + 1) + " 集 · " + count + " B",
+                                        prewarmEpisodes = prepared.toList())
+                                }
+                            }
+                            .onFailure { error ->
+                                if (error is CancellationException) throw error
+                                PlaybackDiagnostics.recordThrowable("MEDIA_BODY_PREFETCH_FAILED episodeIndex=" + index, error)
+                            }
                     }
-                    prepared += index
-                    update { it.copy(prewarmStatus = "已准备 " + prepared.size + " 集播放资源", prewarmEpisodes = prepared.toList()) }
-                    PlaybackDiagnostics.record("PREWARM_DONE episodeIndex=" + index + "; variants=" + parsed.size)
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (error: Throwable) {
-                    PlaybackDiagnostics.recordThrowable("PREWARM_FAILED episodeIndex=" + index, error)
-                    update { it.copy(prewarmStatus = "资源预热失败：" + (error.message ?: error.javaClass.simpleName), prewarmEpisodes = prepared.toList()) }
+                }
+                if (token == generation.get()) {
+                    maybeQueuePreparedEpisode(detail, index, resolvedVariants, token, config)
                 }
             }
             if (token == generation.get()) {
@@ -817,6 +1091,9 @@ class CorePlaybackEngine(
 
     fun selectVariant(index: Int) {
         if (index !in variants.indices) return
+        setPreferredVariantTitle(variants[index].title)
+        queuedEpisodeIndex = null
+        queuedVariants = emptyList()
         decoderFallbacks = 0
         networkRetries = 0
         val token = generation.incrementAndGet()
@@ -976,12 +1253,12 @@ class CorePlaybackEngine(
         val fresh = parseVariants(raw)
         if (fresh.isEmpty()) throw IllegalStateException("Core returned no playable variants after prewarm retry")
         variants = fresh
-        activeVariantIndex = 0
+        activeVariantIndex = preferredVariantIndex(fresh)
         decoderFallbacks = 0
         networkRetries = 0
         activeVariantsFromPrewarm = false
         PlaybackDiagnostics.record("PREWARM_CACHE_FRESH_RESOLVE_OK; episodeId=" + episodeId + "; variants=" + fresh.size)
-        activateVariantLocked(token, 0)
+        activateVariantLocked(token, activeVariantIndex)
     }
 
     private suspend fun stopProxySafely() {
@@ -1001,7 +1278,15 @@ class CorePlaybackEngine(
             ?: pendingStartPositionMs
         if (resumePosition > 0L) pendingStartPositionMs = resumePosition
 
-        update { it.copy(status = "loading", message = "尝试播放 " + variant.title, variantTitle = variant.title, failureLayer = null) }
+        update {
+            it.copy(
+                status = "loading",
+                message = "尝试播放 " + variant.title,
+                variantTitle = variant.title,
+                transitionStatus = transitionStatus(labConfig, variant.protected),
+                failureLayer = null,
+            )
+        }
         PlaybackDiagnostics.record("Stage=activate_variant; index=" + index + "; protected=" + variant.protected + "; url=" + variant.url)
         diagnosticStage = "stop_previous_proxy"
         val prepared = proxyMutex.withLock {
@@ -1050,7 +1335,7 @@ class CorePlaybackEngine(
             .setAllowCrossProtocolRedirects(false).setDefaultRequestProperties(prepared.headers)
             .setTransferListener(LivePlaybackMetrics)
         val upstreamFactory = DefaultDataSource.Factory(appContext, httpFactory)
-        val episodeScopeKey = "${activeDetail?.card?.id.orEmpty()}#$activeEpisodeIndex"
+        val episodeScopeKey = "${activeDetail?.card?.id.orEmpty()}#$activeEpisodeIndex|${variant.title}"
         val dataFactory = mediaDiskCache.wrap(
             upstreamFactory, prepared.url, variant.protected, prepared.headers, episodeScopeKey
         )
@@ -1133,12 +1418,13 @@ class CorePlaybackEngine(
             val height = item.optInt("height", item.optInt("video_height", 0))
             val title = firstString(item, "definition", "quality", "name", "gear")
                 .ifBlank { if (height > 0) height.toString() + "p" else "默认档位" }
+            val codec = firstString(item, "codec", "codecs", "video_codec", "videoCodec", "video_codec_name")
             val backup = firstString(item, "backup_url", "backupUrl", "backup_play_url")
                 .takeIf { (protected && (it.startsWith("https://", true) || it.startsWith("http://", true))) || PlaybackRecoveryPolicy.isAllowedMediaUrl(it) }
                 ?.takeIf { it != url }
                 ?.let(::listOf)
                 .orEmpty()
-            PlaybackVariant(url, title, width, height, protected, headers, backup)
+            PlaybackVariant(url, title, width, height, protected, headers, backup, codec)
         }.distinctBy { it.url }
         val selectedUrl = selected?.let(::extractStreamUrl).orEmpty()
         return PlaybackVariantSelector.orderVariants(parsed, selectedUrl)
@@ -1240,7 +1526,9 @@ class CorePlaybackEngine(
             }
         }
         if (layer == PlaybackFailureLayer.DECODER) {
-            val next = PlaybackRecoveryPolicy.nextDecoderFallback(activeVariantIndex, variants.size, decoderFallbacks)
+            queuedEpisodeIndex = null
+            queuedVariants = emptyList()
+            val next = PlaybackVariantSelector.decoderFallbackIndex(activeVariantIndex, variants, decoderFallbacks)
             if (next != null) {
                 decoderFallbacks++
                 activeJob?.cancel()
