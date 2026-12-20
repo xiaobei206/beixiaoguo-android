@@ -11,6 +11,8 @@ import android.os.SystemClock
 import androidx.media3.common.C
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.TransferListener
 import androidx.media3.datasource.cache.Cache
 import androidx.media3.datasource.cache.CacheDataSink
@@ -20,7 +22,14 @@ import androidx.media3.datasource.cache.CacheKeyFactory
 import androidx.media3.datasource.cache.CacheSpan
 import androidx.media3.datasource.cache.SimpleCache
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.security.MessageDigest
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import java.util.TreeSet
 import java.util.concurrent.atomic.AtomicLong
 
@@ -127,6 +136,114 @@ internal class PlaybackMediaCache(context: Context) : ComponentCallbacks2 {
         if(forceApply||effective!=ramCache.snapshot().effectiveBudgetBytes)ramCache.configure(effective)
     }
     fun isProtectedResourceFullyCached(scopeKey:String)=ramCache.isFullyCached("cenc-loopback:$scopeKey",scopeKey)
+    fun hasProtectedStartBytes(scopeKey:String)=ramCache.hasCoveredByte("cenc-loopback:$scopeKey",scopeKey,0L)
+
+    fun availableRamBudgetBytes(): Long {
+        refreshRamBudget()
+        val snapshot = ramCache.snapshot()
+        return (snapshot.effectiveBudgetBytes - snapshot.allocatedBytes).coerceAtLeast(0L)
+    }
+
+    /** Prefetch a bounded prefix into off-heap RAM only. Protected streams must be Core loopback. */
+    suspend fun prefetchRamPrefix(
+        sourceUrl: String,
+        scopeKey: String,
+        maxBytes: Long,
+        protected: Boolean,
+        headers: Map<String, String>,
+    ): Long = withContext(Dispatchers.IO) {
+        refreshRamBudget()
+        if (!config.ramCacheEnabled || scopeKey.isBlank()) return@withContext 0L
+        val before = ramCache.snapshot()
+        val free = (before.effectiveBudgetBytes - before.allocatedBytes).coerceAtLeast(0L)
+        if (free < RamByteCache.DEFAULT_CHUNK_BYTES.toLong()) return@withContext 0L
+        if (protected && !isLoopbackHttp(sourceUrl)) return@withContext 0L
+        if (!protected && (!sourceUrl.startsWith("https://", ignoreCase = true) ||
+                headers.keys.any { it.lowercase() in credentialHeaderNames })) return@withContext 0L
+
+        val requestLimit = if (maxBytes > 0L) minOf(maxBytes, free) else free
+        if (requestLimit <= 0L) return@withContext 0L
+        val upstreamFactory = DefaultDataSource.Factory(
+            appContext,
+            DefaultHttpDataSource.Factory()
+                .setConnectTimeoutMs(4_000)
+                .setReadTimeoutMs(5_000)
+                .setAllowCrossProtocolRedirects(false)
+                .setDefaultRequestProperties(headers),
+        )
+        val source = wrap(upstreamFactory, sourceUrl, protected, headers, scopeKey, ramOnly = true).createDataSource()
+        try {
+            val request = DataSpec.Builder().setUri(Uri.parse(sourceUrl)).apply {
+                if (maxBytes > 0L) setLength(requestLimit)
+            }.build()
+            val declaredLength = source.open(request)
+            val cap = if (maxBytes > 0L) requestLimit else {
+                if (declaredLength > 0L && declaredLength != C.LENGTH_UNSET.toLong()) minOf(declaredLength, free)
+                else free
+            }
+            if (cap <= 0L) return@withContext 0L
+            val buffer = ByteArray(64 * 1024)
+            var total = 0L
+            while (total < cap) {
+                currentCoroutineContext().ensureActive()
+                val read = source.read(buffer, 0, minOf(buffer.size.toLong(), cap - total).toInt())
+                if (read == C.RESULT_END_OF_INPUT) break
+                if (read > 0) total += read.toLong()
+            }
+            if (total > 0L) notePrefetchedBytes(total)
+            total
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Throwable) {
+            0L
+        } finally {
+            runCatching { source.close() }
+        }
+    }
+
+    /** Export only a contiguous prefix already resident in RAM; no DataSource or network is opened. */
+    fun writeCachedPlainHttpsPrefix(sourceUrl: String, scopeKey: String, maxBytes: Long, destination: File): Long {
+        if (!sourceUrl.startsWith("https://", ignoreCase = true) || scopeKey.isBlank() || maxBytes <= 0L) return 0L
+        destination.parentFile?.mkdirs()
+        val resourceKey = canonicalCacheKey(sourceUrl)
+        var position = 0L
+        FileOutputStream(destination).use { output ->
+            val buffer = ByteArray(64 * 1024)
+            while (position < maxBytes) {
+                val count = minOf(buffer.size.toLong(), maxBytes - position).toInt()
+                val read = ramCache.read(resourceKey, scopeKey, position, buffer, 0, count)
+                if (read <= 0) break
+                output.write(buffer, 0, read)
+                position += read.toLong()
+            }
+            output.fd.sync()
+        }
+        if (position <= 0L) destination.delete()
+        return position
+    }
+
+    /** Import a verified HTTPS starter file back into the bounded direct-buffer cache. */
+    fun seedPlainHttpsPrefixFromFile(sourceUrl: String, scopeKey: String, sourceFile: File, maxBytes: Long): Long {
+        if (!sourceUrl.startsWith("https://", ignoreCase = true) || scopeKey.isBlank() ||
+            !sourceFile.isFile || maxBytes <= 0L || !config.ramCacheEnabled) return 0L
+        refreshRamBudget()
+        val limit = minOf(sourceFile.length(), maxBytes, availableRamBudgetBytes())
+        if (limit <= 0L) return 0L
+        val resourceKey = canonicalCacheKey(sourceUrl)
+        var position = 0L
+        FileInputStream(sourceFile).use { input ->
+            val buffer = ByteArray(64 * 1024)
+            while (position < limit) {
+                val wanted = minOf(buffer.size.toLong(), limit - position).toInt()
+                val read = input.read(buffer, 0, wanted)
+                if (read < 0) break
+                if (read == 0) continue
+                ramCache.put(resourceKey, scopeKey, position, buffer, 0, read)
+                position += read.toLong()
+            }
+        }
+        return position
+    }
 
 
     fun noteNetworkTrouble() {
