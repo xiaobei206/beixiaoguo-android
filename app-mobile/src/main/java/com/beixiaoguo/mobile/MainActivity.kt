@@ -108,6 +108,7 @@ import com.beixiaoguo.mobile.ui.RankScreen
 import com.beixiaoguo.mobile.ui.SearchScreen
 import com.beixiaoguo.mobile.ui.SeriesScreen
 import com.beixiaoguo.player.CorePlaybackEngine
+import com.beixiaoguo.player.HomeFeedPrewarmTarget
 import com.beixiaoguo.player.PlaybackHostMode
 import com.beixiaoguo.player.PlaybackLabStore
 import com.beixiaoguo.player.SleepTimer
@@ -770,9 +771,9 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
     val feedVisible = !playerPresented && !playerVisibility.currentState && router.tab == AppTab.FEED && router.top == null
     val selectedFeedCard = feed.getOrNull(pagerState.settledPage)
     val homeFeedMetaDepth = playbackLabState.activeConfig.homeFeedMetaDepth
-    val currentFeedCardPlaying = selectedFeedCard != null &&
-        playback.workId == selectedFeedCard.id && (playback.firstFrameMs > 0L || playback.isPlaying)
-    val homeFeedBufferCount = playbackLabState.activeConfig.homeFeedBufferCount
+    val currentFeedCardReady = selectedFeedCard != null &&
+        playback.workId == selectedFeedCard.id &&
+        (playback.firstFrameMs > 0L || playback.status == "failed")
 
     LaunchedEffect(activeFeedChannel, feedRefreshEpoch) {
         val explicitFreshBatch = replaceFeedOnNextRefresh
@@ -833,8 +834,8 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
         feed.size,
         homeFeedMetaDepth,
         playbackLabState.activeConfig.homeFeedPrewarmEnabled,
-        playbackLabState.activeConfig.homeFeedBodyDepth,
         playbackLabState.activeConfig.homeFeedBackCacheWorks,
+        currentFeedCardReady,
     ) {
         val currentIndex = pagerState.settledPage.coerceAtLeast(0)
         val lookahead = homeFeedMetaDepth.coerceIn(0, 30)
@@ -858,18 +859,33 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
             job.cancel()
             feedPrefetchJobs.remove(key)
         }
-        if (!feedVisible || !playbackLabState.activeConfig.homeFeedPrewarmEnabled || lookahead <= 0) {
+        if (!feedVisible || !playbackLabState.activeConfig.homeFeedPrewarmEnabled ||
+            lookahead <= 0 || !currentFeedCardReady
+        ) {
             return@LaunchedEffect
         }
 
-        feed.drop(currentIndex + 1).take(lookahead).forEachIndexed { relativeIndex, card ->
+        feed.drop(currentIndex + 1).take(lookahead).forEach { card ->
             val cachedDetail = preloadedFeedDetails[card.hardKey]
-            if (cachedDetail != null && cachedDetail.diagnosticSummary != HOME_COLD_START_HINT) return@forEachIndexed
-            if (feedPrefetchJobs.containsKey(card.hardKey)) return@forEachIndexed
+            val hasFullDetail = cachedDetail != null &&
+                cachedDetail.episodes.isNotEmpty() &&
+                cachedDetail.diagnosticSummary != HOME_COLD_START_HINT
+            val alreadyWarmed = hasFullDetail && run {
+                val targetIdx = HomeFeedRefreshPolicy.targetEpisodeIndex(
+                    cachedDetail!!,
+                    library.progress(card)?.episodeIndex,
+                )
+                val epId = cachedDetail.episodes.getOrNull(targetIdx)?.id.orEmpty()
+                targetIdx < 0 || engine.hasPrewarmedVariants(card.id, epId)
+            }
+            if (alreadyWarmed || feedPrefetchJobs.containsKey(card.hardKey)) return@forEach
             val job = scope.launch {
                 try {
                     feedPrefetchSemaphore.withPermit {
-                        val detail = preloadedFeedDetails[card.hardKey] ?: repository.detail(card)
+                        val existing = preloadedFeedDetails[card.hardKey]
+                        val detail = if (existing != null && existing.episodes.isNotEmpty() &&
+                            existing.diagnosticSummary != HOME_COLD_START_HINT
+                        ) existing else repository.detail(card)
                         if (detail.episodes.isEmpty()) {
                             PlaybackDiagnostics.record("HOME_FEED_PREWARM_SKIP_EMPTY_DETAIL workId=" + card.id)
                             return@withPermit
@@ -886,11 +902,10 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
                         )
                         preloadedFeedDetails = (preloadedFeedDetails + (card.hardKey to detail))
                             .entries.toList().takeLast(capacity).associate { it.toPair() }
-                        engine.prewarmFeedEpisode(
-                            detail,
-                            targetEpisode,
-                            prewarmBody = relativeIndex < playbackLabState.activeConfig.homeFeedBodyDepth,
-                        )
+                        val episodeId = detail.episodes.getOrNull(targetEpisode)?.id.orEmpty()
+                        if (!engine.hasPrewarmedVariants(card.id, episodeId)) {
+                            engine.prewarmFeedEpisode(detail, targetEpisode)
+                        }
                     }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
@@ -903,6 +918,37 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
             }
             feedPrefetchJobs[card.hardKey] = job
         }
+    }
+
+    LaunchedEffect(
+        feedVisible,
+        pagerState.settledPage,
+        feed,
+        preloadedFeedDetails,
+        playbackLabState.activeConfig.homeFeedPrewarmEnabled,
+        playbackLabState.activeConfig.homeFeedBodyDepth,
+        playbackLabState.activeConfig.homeFeedTransitionModeId,
+        playbackLabState.activeConfig.ramCacheEnabled,
+        currentFeedCardReady,
+    ) {
+        val bodyDepth = playbackLabState.activeConfig.homeFeedBodyDepth.coerceIn(0, 20)
+        if (!feedVisible || !playbackLabState.activeConfig.homeFeedPrewarmEnabled ||
+            !playbackLabState.activeConfig.ramCacheEnabled || !currentFeedCardReady || bodyDepth <= 0
+        ) {
+            engine.setHomeFeedPrewarmTargets(emptyList())
+            return@LaunchedEffect
+        }
+        val currentIndex = pagerState.settledPage.coerceAtLeast(0)
+        val targets = feed.drop(currentIndex + 1).take(bodyDepth).mapNotNull { card ->
+            val detail = preloadedFeedDetails[card.hardKey]?.takeIf { it.episodes.isNotEmpty() }
+                ?: return@mapNotNull null
+            val targetEpisode = HomeFeedRefreshPolicy.targetEpisodeIndex(
+                detail,
+                library.progress(card)?.episodeIndex,
+            )
+            if (targetEpisode < 0) null else HomeFeedPrewarmTarget(detail, targetEpisode)
+        }
+        engine.setHomeFeedPrewarmTargets(targets)
     }
 
     // Start the next card only after the swipe settles. This keeps the outgoing video's
@@ -942,6 +988,14 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
                     "; episodeIndex=" + targetEpisode + "; hasCover=" + card.coverUrl.isNotBlank() +
                     "; preloaded=" + preloadedFeedDetails.containsKey(card.hardKey))
                 engine.setHostMode(PlaybackHostMode.HOME_FEED)
+                val currentIndex = pagerState.settledPage.coerceAtLeast(0)
+                val backWorks = playbackLabState.activeConfig.homeFeedBackCacheWorks
+                val lookahead = homeFeedMetaDepth.coerceIn(0, 30)
+                val windowStart = if (backWorks == 0) 0 else (currentIndex - backWorks).coerceAtLeast(0)
+                val windowEnd = (currentIndex + lookahead + 1).coerceAtMost(feed.size)
+                val keepWorkIds = if (feed.isEmpty()) emptySet() else
+                    feed.subList(windowStart.coerceAtMost(feed.size), windowEnd).map { it.id }.toSet()
+                engine.setFeedWindow(keepWorkIds, unlimitedBack = backWorks == 0)
                 engine.play(detail, targetEpisode, safePosition)
                 hydrateColdStartDetail(card, detail)
             } catch (cancelled: CancellationException) {
@@ -982,10 +1036,19 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
     }
 
     // Paginated danmaku loader for the currently playing episode.
-    LaunchedEffect(playback.workId, playback.episodeId) {
+    LaunchedEffect(playback.workId, playback.episodeId, playerPresented) {
         danmakuComments = emptyList()
         val detail = activeDetail ?: return@LaunchedEffect
         val episode = detail.episodes.firstOrNull { it.id == playback.episodeId } ?: return@LaunchedEffect
+        if (!playerPresented) {
+            val settled = engine.state.first { st ->
+                st.workId != detail.card.id || st.episodeId != episode.id ||
+                    st.firstFrameMs > 0L || st.status == "failed"
+            }
+            if (settled.workId != detail.card.id || settled.episodeId != episode.id ||
+                settled.firstFrameMs <= 0L) return@LaunchedEffect
+            delay(800L)
+        }
         var cursor = ""
         var pagesLoaded = 0
         while (pagesLoaded < 50) {

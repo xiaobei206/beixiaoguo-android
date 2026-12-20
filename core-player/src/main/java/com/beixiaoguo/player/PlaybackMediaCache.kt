@@ -27,6 +27,8 @@ import java.io.FileOutputStream
 import java.security.MessageDigest
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.InternalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -89,6 +91,7 @@ internal class PlaybackMediaCache(context: Context) : ComponentCallbacks2 {
     private val ramCache = RamByteCache()
     @Volatile private var activeScopeWorkId = ""
     @Volatile private var activeScopeIndex = -1
+    @Volatile private var feedWindowWorkIds: Set<String> = emptySet()
     private val evictor = AdaptiveCacheEvictor(config.diskLimitMiB.toLong() * MIB)
     private val cacheDelegate = lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         directory.mkdirs()
@@ -138,8 +141,15 @@ internal class PlaybackMediaCache(context: Context) : ComponentCallbacks2 {
     fun setActiveEpisode(workId:String,episodeIndex:Int,backCacheEpisodes:Int,forwardCacheEpisodes:Int=effectiveForwardCacheEpisodes()){
         activeScopeWorkId=workId;activeScopeIndex=episodeIndex;ramCache.setActiveEpisode(workId,episodeIndex,backCacheEpisodes,forwardCacheEpisodes)
     }
-    fun setFeedWindow(keepWorkIds:Set<String>,unlimitedBack:Boolean){refreshRamBudget();ramCache.setFeedWindow(keepWorkIds,unlimitedBack)}
-    fun clearFeedWindow()=ramCache.clearFeedWindow()
+    fun setFeedWindow(keepWorkIds:Set<String>,unlimitedBack:Boolean){
+        val valid=keepWorkIds.filterTo(LinkedHashSet()){it.isNotBlank()}
+        feedWindowWorkIds=if(unlimitedBack)(feedWindowWorkIds+valid)else valid
+        refreshRamBudget();ramCache.setFeedWindow(keepWorkIds,unlimitedBack)
+    }
+    fun clearFeedWindow(){
+        feedWindowWorkIds=emptySet()
+        ramCache.clearFeedWindow()
+    }
     private fun effectiveForwardCacheEpisodes()=(config.resourceDepth+if(config.mediaPrefetchEnabled)config.mediaPrefetchDepth else 0).coerceIn(0,70)
     private fun refreshRamBudget(forceApply:Boolean=false){
         val info=ActivityManager.MemoryInfo();activityManager.getMemoryInfo(info)
@@ -149,6 +159,7 @@ internal class PlaybackMediaCache(context: Context) : ComponentCallbacks2 {
     }
     fun isProtectedResourceFullyCached(scopeKey:String)=ramCache.isFullyCached("cenc-loopback:$scopeKey",scopeKey)
     fun hasProtectedStartBytes(scopeKey:String)=ramCache.hasCoveredByte("cenc-loopback:$scopeKey",scopeKey,0L)
+    fun hasClearStartBytes(sourceUrl:String,scopeKey:String)=ramCache.hasCoveredByte(canonicalCacheKey(sourceUrl),scopeKey,0L)
 
     fun availableRamBudgetBytes(): Long {
         refreshRamBudget()
@@ -157,6 +168,7 @@ internal class PlaybackMediaCache(context: Context) : ComponentCallbacks2 {
     }
 
     /** Prefetch a bounded prefix into off-heap RAM only. Protected streams must be Core loopback. */
+    @OptIn(InternalCoroutinesApi::class)
     suspend fun prefetchRamPrefix(
         sourceUrl: String,
         scopeKey: String,
@@ -178,12 +190,18 @@ internal class PlaybackMediaCache(context: Context) : ComponentCallbacks2 {
         val upstreamFactory = DefaultDataSource.Factory(
             appContext,
             DefaultHttpDataSource.Factory()
-                .setConnectTimeoutMs(4_000)
-                .setReadTimeoutMs(5_000)
+                .setConnectTimeoutMs(3_000)
+                .setReadTimeoutMs(4_000)
                 .setAllowCrossProtocolRedirects(false)
                 .setDefaultRequestProperties(headers),
         )
         val source = wrap(upstreamFactory, sourceUrl, protected, headers, scopeKey, ramOnly = true).createDataSource()
+        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion(
+            onCancelling = true,
+            invokeImmediately = true,
+        ) { cause ->
+            if (cause != null) runCatching { source.close() }
+        }
         try {
             val request = DataSpec.Builder().setUri(Uri.parse(sourceUrl)).apply {
                 if (maxBytes > 0L) setLength(requestLimit)
@@ -209,8 +227,10 @@ internal class PlaybackMediaCache(context: Context) : ComponentCallbacks2 {
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Throwable) {
+            currentCoroutineContext().ensureActive()
             0L
         } finally {
+            cancelHandle?.dispose()
             runCatching { source.close() }
         }
     }
@@ -407,6 +427,7 @@ internal class PlaybackMediaCache(context: Context) : ComponentCallbacks2 {
             memoryCachedBytes = memory.cachedBytes,
             memoryCachedEpisodes = memory.cachedEpisodes,
             memoryHitBytes = memory.hitBytes,
+            homeFeedWarmedWorks = ramCache.countWorksWithStartBytes(feedWindowWorkIds),
             deviceTotalMemoryBytes = deviceTotalMemoryBytes,
             deviceAvailableMemoryBytes = deviceAvailableMemoryBytes,
             diskCacheInitialized = initialized,

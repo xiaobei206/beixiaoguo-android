@@ -76,6 +76,7 @@ import com.beixiaoguo.domain.LocalLibraryStore
 import com.beixiaoguo.domain.WorkCard
 import com.beixiaoguo.player.CorePlaybackEngine
 import com.beixiaoguo.player.PlaybackSnapshot
+import kotlinx.coroutines.delay
 
 @Composable
 fun FeedScreen(
@@ -208,18 +209,11 @@ fun FeedScreen(
                         modifier = Modifier.fillMaxSize(),
                     )
                 }
-                if (!currentPlayingThisCard) {
+                if (!currentPlayingThisCard || (isCurrent && playback.firstFrameMs == 0L)) {
                     AsyncImage(
                         model = card.coverUrl,
                         contentDescription = null,
                         modifier = Modifier.fillMaxSize(),
-                        contentScale = ContentScale.Crop,
-                    )
-                } else if (isCurrent && !playback.isPlaying && playback.firstFrameMs == 0L) {
-                    AsyncImage(
-                        model = card.coverUrl,
-                        contentDescription = null,
-                        modifier = Modifier.fillMaxSize().alpha(0.5f),
                         contentScale = ContentScale.Crop,
                     )
                 }
@@ -244,9 +238,20 @@ fun FeedScreen(
                     )
                 }
 
+                val isBufferingThisCard = isCurrent && currentPlayingThisCard &&
+                    (playback.status == "loading" || playback.status == "buffering")
+                var showBufferingSpinner by remember(card.hardKey, playback.episodeId) { mutableStateOf(false) }
+                LaunchedEffect(isBufferingThisCard) {
+                    if (isBufferingThisCard) {
+                        delay(350L)
+                        showBufferingSpinner = true
+                    } else {
+                        showBufferingSpinner = false
+                    }
+                }
                 if (isCurrent && !seekPreview.seeking) {
                     when {
-                        currentPlayingThisCard && (playback.status == "loading" || playback.status == "buffering") ->
+                        showBufferingSpinner ->
                             CircularProgressIndicator(
                                 color = Color.White.copy(alpha = 0.85f),
                                 modifier = Modifier.align(Alignment.Center).size(36.dp),

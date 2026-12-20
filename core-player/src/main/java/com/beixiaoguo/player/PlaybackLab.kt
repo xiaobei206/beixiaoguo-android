@@ -44,8 +44,8 @@ enum class PlaybackLabPreset(
 ) {
     DEFAULT(
         "default", "默认方案",
-        "兼容优先。轻量资源预热，不主动写入 RAM 或闪存媒体缓存。",
-        9, 1, 3, 128, false, DiskCacheMode.ON_DEMAND.id, 1024, false, 128
+        "兼容优先。开启轻量受控 RAM 字节缓存与资源预热，支持首页刷剧秒滑。",
+        9, 1, 3, 256, true, DiskCacheMode.ON_DEMAND.id, 1024, false, 128
     ),
     OPTIMIZED(
         "optimized", "流畅优化",
@@ -60,7 +60,7 @@ enum class PlaybackLabPreset(
     CUSTOM(
         "custom", "自定义",
         "手动调整 RAM、资源预热与闪存缓存参数。",
-        9, 1, 3, 128, false, DiskCacheMode.ON_DEMAND.id, 1024, false, 128
+        9, 1, 3, 256, true, DiskCacheMode.ON_DEMAND.id, 1024, false, 128
     );
 
     companion object {
@@ -75,8 +75,8 @@ data class PlaybackLabConfig(
     val delaySeconds: Int = 9,
     val resourceDepth: Int = 1,
     val homeFeedBufferCount: Int = 3,
-    val ramLimitMiB: Int = 128,
-    val ramCacheEnabled: Boolean = false,
+    val ramLimitMiB: Int = 256,
+    val ramCacheEnabled: Boolean = true,
     val diskModeId: String = DiskCacheMode.ON_DEMAND.id,
     val diskLimitMiB: Int = 1024,
     val mediaPrefetchEnabled: Boolean = false,
@@ -93,7 +93,7 @@ data class PlaybackLabConfig(
     val homeFeedPrewarmEnabled: Boolean = true,
     val homeFeedTransitionModeId: String = "instant_ram",
     val homeFeedMetaDepth: Int = 3,
-    val homeFeedBodyDepth: Int = 1,
+    val homeFeedBodyDepth: Int = 2,
     val homeFeedBodyCapMiB: Int = 4,
     val homeFeedBackCacheWorks: Int = 1,
     val homeColdStartCacheModeId: String = "metadata_only",
@@ -193,10 +193,10 @@ data class PlaybackLabConfig(
                     else -> 3
                 },
                 homeFeedBodyDepth = when (selected) {
-                    PlaybackLabPreset.DEFAULT -> 1
+                    PlaybackLabPreset.DEFAULT -> 2
                     PlaybackLabPreset.OPTIMIZED -> 3
                     PlaybackLabPreset.FLAGSHIP -> 8
-                    else -> 1
+                    else -> 2
                 },
                 homeFeedBodyCapMiB = when (selected) {
                     PlaybackLabPreset.DEFAULT -> 4
@@ -261,6 +261,7 @@ data class PlaybackLabStats(
     val memoryCachedBytes: Long = 0L,
     val memoryCachedEpisodes: Int = 0,
     val memoryHitBytes: Long = 0L,
+    val homeFeedWarmedWorks: Int = 0,
     val deviceTotalMemoryBytes: Long = 0L,
     val deviceAvailableMemoryBytes: Long = 0L,
     val diskCacheInitialized: Boolean = false,

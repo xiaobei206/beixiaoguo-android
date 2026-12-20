@@ -203,6 +203,7 @@ internal fun PlaybackLabDialog(
 
                     PlaybackLabPreset.oneTap.forEach { preset ->
                         val selected = draft.profileId == preset.id && !dirty
+                        val presetCfg = PlaybackLabConfig.forPreset(preset)
                         Surface(
                             modifier = Modifier.fillMaxWidth().clickable {
                                 store.applyPreset(preset, editingWifi)
@@ -247,7 +248,7 @@ internal fun PlaybackLabDialog(
                                     }
                                     Text(preset.summary, style = MaterialTheme.typography.bodySmall, color = LabMuted)
                                     Text(
-                                        "延时 ${preset.delaySeconds} 秒  ·  资源预热 ${preset.resourceDepth} 集  ·  首页缓冲 ${preset.homeFeedBufferCount} 部",
+                                        "延时 ${preset.delaySeconds} 秒  ·  资源预热 ${preset.resourceDepth} 集  ·  首页元数据 ${presetCfg.homeFeedMetaDepth} 部 / 正文 ${presetCfg.homeFeedBodyDepth} 部",
                                         style = MaterialTheme.typography.labelMedium,
                                         color = if (selected) LabGold else LabText,
                                     )
@@ -554,6 +555,7 @@ internal fun PlaybackLabDialog(
                             style = MaterialTheme.typography.bodySmall,
                             color = LabMuted,
                         )
+                        Text("首页正文已预热：${stats.homeFeedWarmedWorks} 部", style = MaterialTheme.typography.bodySmall, color = LabGold)
                         Text("闪存命中：${labBytes(stats.diskHitBytes)} · 网络读取：${labBytes(stats.networkBytes)}", style = MaterialTheme.typography.bodySmall, color = LabMuted)
                         if (stats.diskError.isNotBlank()) {
                             Text("闪存异常，已回退直读：${stats.diskError}", style = MaterialTheme.typography.bodySmall, color = Color(0xFFE5A190))
@@ -688,6 +690,25 @@ private fun HomeFeedSettingsDialog(
                 }
                 HorizontalDivider(color = LabDivider)
                 Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                    if (!config.ramCacheEnabled) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = Color(0xFF2B1F14),
+                            border = BorderStroke(1.dp, LabGold),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text("当前未开启 RAM 视频字节缓存，首页正文预热与 RAM 秒滑不会生效。", color = LabGold, style = MaterialTheme.typography.bodySmall)
+                                OutlinedButton(
+                                    onClick = {
+                                        onChange(config.copy(profileId = PlaybackLabPreset.CUSTOM.id, ramCacheEnabled = true, ramLimitMiB = config.ramLimitMiB.coerceAtLeast(256)))
+                                    },
+                                    border = BorderStroke(1.dp, LabGold),
+                                    colors = ButtonDefaults.outlinedButtonColors(contentColor = LabGold),
+                                ) { Text("一键开启 RAM 缓存（256 MiB）") }
+                            }
+                        }
+                    }
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                             Text("首页预热", color = LabText, style = MaterialTheme.typography.titleMedium)
@@ -760,6 +781,7 @@ private fun HomeFeedSettingsDialog(
                     Text("RAM 目标：${labBytes(stats.memoryTargetBytes)} · 实际生效预算：${labBytes(stats.memoryEffectiveBudgetBytes)}", color = LabText)
                     Text("设备物理内存：总 ${labBytes(stats.deviceTotalMemoryBytes)} · 可用 ${labBytes(stats.deviceAvailableMemoryBytes)}", color = LabText, style = MaterialTheme.typography.bodySmall)
                     Text("RAM 已分配：${labBytes(stats.memoryAllocatedBytes)} · 有效数据：${labBytes(stats.memoryCachedBytes)} · 命中：${labBytes(stats.memoryHitBytes)}", color = LabMuted, style = MaterialTheme.typography.bodySmall)
+                    Text("首页正文已预热：${stats.homeFeedWarmedWorks} 部", color = LabGold, style = MaterialTheme.typography.bodySmall)
                     OutlinedButton(onClick = onClearCache, modifier = Modifier.fillMaxWidth(), border = BorderStroke(1.dp, Color(0xFF51452D)), colors = ButtonDefaults.outlinedButtonColors(contentColor = LabGold)) { Text("清除首页冷启动缓存") }
                 }
                 HorizontalDivider(color = LabDivider)

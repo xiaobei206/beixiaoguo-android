@@ -21,4 +21,13 @@ class RamByteCacheTest{
   c.setFeedWindow(setOf("b","c"),false);assertEquals(1,c.snapshot().cachedEpisodes);c.put("r","c#0|x",0,b,0,3)
   c.setFeedWindow(setOf("c","d"),true);c.put("r","d#0|x",0,b,0,3);c.setFeedWindow(emptySet(),false);assertEquals(0L,c.snapshot().cachedBytes)
  }
+ @Test fun parsesContentRangeTotalLengthAndCountsWarmedFeedWorks(){
+  assertEquals(10461065L,parseTotalLengthFromContentRange(mapOf("content-range" to listOf("bytes 0-4194303/10461065"))))
+  assertNull(parseTotalLengthFromContentRange(mapOf("Content-Range" to listOf("bytes 0-100/*"))))
+  val c=RamByteCache(16);c.configure(256)
+  c.put("r","w1#0|1080p",0,byteArrayOf(1,2,3),0,3)
+  c.put("r","w2#0|1080p",16,byteArrayOf(4,5,6),0,3)
+  c.put("r","w3#0|1080p",0,byteArrayOf(7,8,9),0,3)
+  assertEquals(2,c.countWorksWithStartBytes(setOf("w1","w2","w3")))
+ }
 }

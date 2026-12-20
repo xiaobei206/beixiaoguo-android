@@ -8,6 +8,18 @@
 
 ---
 
+## 2026-12-20 — Home-feed RAM body prewarm and first-frame smoothness
+
+- Mobile candidate: 0.1.45 / versionCode 46; TV candidate: 0.1.41 / versionCode 42. These version bumps represent the intended playback/prefetch revision, not a CI retry.
+- Default Playback Lab enables a bounded 256 MiB RAM byte cache with two upcoming home-feed body targets and a 4 MiB prefix cap per target; the RAM cache itself stays off disk for CENC media.
+- Protected-feed body warming is serialized through the shared proxy mutex. It may borrow the Core proxy only when the current protected episode's complete resource is already resident in RAM (or the foreground resource is clear HTTPS). Cancellation closes the in-flight RAM-prefetch DataSource and performs proxy cleanup under NonCancellable so a cancelled native start cannot leave a proxy session orphaned.
+- Content-Range totals are retained by the RAM data source, so a bounded 206 prefix warm preserves the full media length for later reads. Prewarmed variants remain reusable for four minutes to improve reverse swipes.
+- Startup lookahead waits until the selected feed card has a real first frame or has failed. Danmaku fetches are delayed until 800 ms after the feed first frame, and the loading spinner is debounced by 350 ms while the cover remains opaque until first frame.
+- The diagnostics now retain HOME_FEED_* and HOME_COLD_START_* milestones, including the CENC/clear body-warm byte count and elapsed time, plus the full-RAM proxy-release milestone. Core provenance is embedded in formal release assets.
+- Unit tests cover Content-Range total-length parsing, warmed-work accounting and default RAM/body-depth settings. Exact-source Android CI and signed Release checks must pass for the candidate SHA; physical-device acceptance remains pending until a fresh detailed log shows CENC warm bytes and `proxy_deferred; cachedStartBytes=true`.
+
+---
+
 ## 2026-12-20 — Mask-safe launcher icon release
 
 - Mobile v0.1.44 / versionCode 45; TV v0.1.40 / versionCode 41.

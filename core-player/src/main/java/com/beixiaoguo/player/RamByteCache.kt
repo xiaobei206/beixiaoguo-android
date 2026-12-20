@@ -98,6 +98,16 @@ internal class RamByteCache(private val chunkBytes:Int=DEFAULT_CHUNK_BYTES) {
     }
     @Synchronized fun snapshot()=Snapshot(budget,allocated,cached,chunks.keys.asSequence().map{it.scopeKey}.distinct().count(),hits)
     @Synchronized internal fun usesDirectBuffers()=chunks.values.all{it.buffer.isDirect}
+    @Synchronized fun countWorksWithStartBytes(workIds:Set<String>):Int{
+        if(budget<=0L||workIds.isEmpty())return 0
+        return chunks.entries.asSequence()
+            .filter{(key,chunk)->
+                key.chunkIndex==0L&&
+                    key.scopeKey.substringBefore('#') in workIds&&
+                    chunk.coverage.any{0>=it.start&&0<it.endExclusive}
+            }
+            .map{it.key.scopeKey.substringBefore('#')}.distinct().count()
+    }
     private fun overlap(ranges:List<Range>,start:Int,end:Int)=ranges.sumOf{(min(end,it.endExclusive)-max(start,it.start)).coerceAtLeast(0)}
     private fun merge(ranges:MutableList<Range>,start:Int,end:Int){
         var left=start;var right=end;var inserted=false;val result=ArrayList<Range>(ranges.size+1)
@@ -119,11 +129,21 @@ internal class RamByteCache(private val chunkBytes:Int=DEFAULT_CHUNK_BYTES) {
     }
     private fun clearLocked(resetHits:Boolean){chunks.clear();lengths.clear();allocated=0;cached=0;if(resetHits)hits=0}
 }
+
+internal fun parseTotalLengthFromContentRange(headers:Map<String,List<String>>):Long?{
+    val raw=headers.entries.firstOrNull{it.key.equals("Content-Range",ignoreCase=true)}
+        ?.value?.firstOrNull()?.trim()?:return null
+    val slash=raw.lastIndexOf('/')
+    if(slash<0||slash>=raw.lastIndex)return null
+    return raw.substring(slash+1).trim().toLongOrNull()?.takeIf{it>0L}
+}
+
 internal class RamCachingDataSource(
     private val upstreamFactory:DataSource.Factory,private val cache:RamByteCache,private val resourceKey:String,private val scopeKey:String,
 ):DataSource{
     private val listeners=CopyOnWriteArrayList<TransferListener>()
-    private var spec:DataSpec?=null;private var position=0L;private var remaining=C.LENGTH_UNSET.toLong();private var upstream:DataSource?=null;private var opened=false
+    private val upstreamLock=Any()
+    private var spec:DataSpec?=null;private var position=0L;private var remaining=C.LENGTH_UNSET.toLong();@Volatile private var upstream:DataSource?=null;private var opened=false
     override fun addTransferListener(listener:TransferListener){listeners.addIfAbsent(listener);upstream?.addTransferListener(listener)}
     override fun open(dataSpec:DataSpec):Long{
         closeUpstream();spec=dataSpec;position=dataSpec.position;opened=true
@@ -131,7 +151,14 @@ internal class RamCachingDataSource(
         cache.resourceLength(resourceKey,scopeKey)?.let{remaining=(it-position).coerceAtLeast(0L);return remaining}
         if(cache.hasCoveredByte(resourceKey,scopeKey,position)){remaining=C.LENGTH_UNSET.toLong();return remaining}
         val source=upstreamFactory.createDataSource();listeners.forEach(source::addTransferListener)
-        return try{val len=source.open(dataSpec);upstream=source;remaining=len;if(len!=C.LENGTH_UNSET.toLong())cache.setResourceLength(resourceKey,scopeKey,position+len);len}
+        return try{
+            val len=source.open(dataSpec)
+            synchronized(upstreamLock){upstream=source}
+            remaining=len
+            parseTotalLengthFromContentRange(source.responseHeaders)?.let{cache.setResourceLength(resourceKey,scopeKey,it)}
+                ?:if(len!=C.LENGTH_UNSET.toLong())cache.setResourceLength(resourceKey,scopeKey,position+len)else Unit
+            len
+        }
         catch(t:IOException){runCatching{source.close()};opened=false;spec=null;throw t}
     }
     override fun read(buffer:ByteArray,offset:Int,length:Int):Int{
@@ -157,10 +184,18 @@ internal class RamCachingDataSource(
     private fun ensureUpstream():DataSource{
         upstream?.let{return it};val original=spec?:throw IllegalStateException("DataSource is not open")
         val delta=(position-original.position).coerceAtLeast(0L);val adjusted=if(delta>0L)original.subrange(delta)else original
-        val source=upstreamFactory.createDataSource();listeners.forEach(source::addTransferListener);val len=source.open(adjusted);upstream=source
-        if(remaining==C.LENGTH_UNSET.toLong()&&len!=C.LENGTH_UNSET.toLong()){remaining=len;cache.setResourceLength(resourceKey,scopeKey,position+len)}
+        val source=upstreamFactory.createDataSource();listeners.forEach(source::addTransferListener)
+        val len=source.open(adjusted)
+        synchronized(upstreamLock){upstream=source}
+        parseTotalLengthFromContentRange(source.responseHeaders)?.let{total->
+            cache.setResourceLength(resourceKey,scopeKey,total)
+            if(remaining==C.LENGTH_UNSET.toLong())remaining=(total-position).coerceAtLeast(0L)
+        }?:if(original.length==C.LENGTH_UNSET.toLong()&&len!=C.LENGTH_UNSET.toLong()){
+            if(remaining==C.LENGTH_UNSET.toLong())remaining=len
+            cache.setResourceLength(resourceKey,scopeKey,position+len)
+        }else Unit
         return source
     }
-    private fun closeUpstream(){val s=upstream;upstream=null;s?.close()}
+    private fun closeUpstream(){val s=synchronized(upstreamLock){val cur=upstream;upstream=null;cur};s?.close()}
     private fun advance(n:Int){position+=n;if(remaining!=C.LENGTH_UNSET.toLong())remaining=(remaining-n).coerceAtLeast(0L)}
 }

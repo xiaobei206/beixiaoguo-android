@@ -49,9 +49,19 @@ printf '%s  %s\n' "$NOTICE_SHA256" "$ROOT/.build/core-notices/$NOTICE_NAME" | sh
   exit 1
 }
 
+PROVENANCE="$ROOT/.build/core-build-provenance.txt"
+{
+  echo "purpose=OFFICIAL_ANDROID_RELEASE"
+  echo "core_version=$CORE_VERSION"
+  echo "core_source_sha=release-$CORE_VERSION"
+  echo "core_android_aar_sha256=$AAR_SHA256"
+  echo "core_third_party_notice_sha256=$NOTICE_SHA256"
+} > "$PROVENANCE"
+
 for app in app-mobile app-tv; do
   cp "$ROOT/.build/core-notices/$NOTICE_NAME" \
      "$ROOT/$app/src/main/assets/licenses/CORE_THIRD_PARTY_LICENSES_AND_NOTICES.md"
+  cp "$PROVENANCE" "$ROOT/$app/src/main/assets/CORE_BUILD_PROVENANCE.txt"
 done
 
 echo "Core $CORE_VERSION AAR and notices verified against the release SHA256SUMS.txt."

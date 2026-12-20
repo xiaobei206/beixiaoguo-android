@@ -75,13 +75,6 @@ class UpdateInstallReceiver : BroadcastReceiver() {
                 ).show()
             }
         }
-        context.sendBroadcast(
-            Intent(AppUpdater.ACTION_INSTALL_STATE_CHANGED)
-                .setPackage(context.packageName)
-                .putExtra(AppUpdater.EXTRA_INSTALL_SESSION_ID, sessionId)
-                .putExtra(AppUpdater.EXTRA_INSTALL_STATUS, status)
-                .putExtra(AppUpdater.EXTRA_INSTALL_MESSAGE, detailMessage)
-        )
     }
 
     companion object {

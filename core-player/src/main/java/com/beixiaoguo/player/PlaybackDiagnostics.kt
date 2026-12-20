@@ -440,6 +440,7 @@ object PlaybackDiagnostics {
             message.startsWith("Player state=") || message.startsWith("Video size=") ||
             message.startsWith("Decoder initialized") || message.startsWith("CATALOG_") ||
             message.startsWith("FEED_") || message.startsWith("PREWARM_") ||
+            message.startsWith("HOME_FEED_") || message.startsWith("HOME_COLD_START_") ||
             message.startsWith("ANONYMOUS_") || message.startsWith("SELF_CHECK_") ||
             message.startsWith("=== SESSION_START ===") || message.startsWith("CORE_BUILD_PROVENANCE")
         if (milestone) {
