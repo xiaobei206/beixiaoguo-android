@@ -522,9 +522,7 @@ class CorePlaybackEngine(
         startPositionMs: Long = 0L,
         transitionWasAuto: Boolean = false,
     ) {
-        pausePrewarm()
-        transitionQueueJob?.cancel()
-        transitionQueueJob = null
+        pausePrewarm(cancelQueue = true)
         val previousJob = activeJob
         val needsCoreCancellation = previousJob?.isActive == true && resolvePlaybackInFlight.get() > 0
         val token = generation.incrementAndGet()
@@ -674,7 +672,7 @@ class CorePlaybackEngine(
 
     /** Pause playback and invalidate a resolver job when leaving the feed. */
     fun pauseAndCancelLoading() {
-        pausePrewarm()
+        pausePrewarm(cancelQueue = true)
         player.pause()
         if (activeJob?.isActive == true) {
             generation.incrementAndGet()
@@ -689,8 +687,7 @@ class CorePlaybackEngine(
 
     /** Stop the current feed card without cancelling unrelated catalog HTTP requests. */
     fun stopForFeedSwitch() {
-        pausePrewarm()
-        cancelTransitionQueue()
+        pausePrewarm(cancelQueue = true)
         val shouldCancelCore = activeJob?.isActive == true && resolvePlaybackInFlight.get() > 0
         generation.incrementAndGet()
         activeJobGeneration.incrementAndGet()
@@ -711,8 +708,7 @@ class CorePlaybackEngine(
 
     /** Cancel the active resolver, but only abort shared Core HTTP while resolvePlayback is in flight. */
     fun cancelCurrent() {
-        pausePrewarm()
-        cancelTransitionQueue()
+        pausePrewarm(cancelQueue = true)
         val shouldCancelCore = activeJob?.isActive == true && resolvePlaybackInFlight.get() > 0
         generation.incrementAndGet()
         activeJobGeneration.incrementAndGet()
@@ -974,10 +970,10 @@ class CorePlaybackEngine(
         transitionQueueJob = null
     }
 
-    private fun pausePrewarm() {
+    private fun pausePrewarm(cancelQueue: Boolean = false) {
         prewarmJob?.cancel()
         prewarmJob = null
-        cancelTransitionQueue()
+        if (cancelQueue) cancelTransitionQueue()
     }
 
     private fun schedulePrewarm() {
@@ -1233,8 +1229,7 @@ class CorePlaybackEngine(
         activeJobGeneration.incrementAndGet()
         activeJob?.cancel()
         sleepJob?.cancel()
-        pausePrewarm()
-        cancelTransitionQueue()
+        pausePrewarm(cancelQueue = true)
         runCatching { player.stop() }
         player.release()
         scope.cancel()

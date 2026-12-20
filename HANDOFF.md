@@ -1,3 +1,13 @@
+## 2026-12-20 — Mobile v0.1.29 / TV v0.1.25 release candidate
+
+- **Versions:** mobile `0.1.29` / `versionCode 30`; TV `0.1.25` / `versionCode 26`.
+- **Release/version rule:** every source-code change advances each affected deliverable to its next version, even when the prior change only reached CI/debug artifacts and no formal Release exists. Do not preserve a version because an audit report asks to keep it; use the next version for the next source state. Apply this to all maintained projects and their separate app/TV/SDK version tracks.
+- **Core pin alignment:** Debug CI now builds the same official Core v1.0.1 source SHA (`463e4e5fb2c41b5df91c77cb6618d85177f4add4`) as the formal release workflow instead of the older PR #20 candidate SHA.
+- **This revision:** four short-drama feed channels only, restored unsupported channels normalize to `推荐`, CENC RAM keys are stable across random loopback ports, transition queue cancellation is limited to teardown paths (not ordinary pause/prewarm callbacks), and release workflow supports manual dispatch, keystore type auto-detection, existing-asset refresh, and temporary-keystore cleanup.
+- **Validation:** CI for prior source commit `d787956583ff7a8d94105f4a9b93ac6637041c13` passed. The version-bumped/Core-pin-aligned revision must pass its own CI before publishing v0.1.29.
+
+---
+
 ## 2026-12-20 — Mobile v0.1.28 / TV v0.1.24 playback and UX candidate
 
 - **Versions:** mobile `0.1.28` / `versionCode 29`; TV `0.1.24` / `versionCode 25`. This is a `main` debug candidate, not a formal release tag. The formal Android Release workflow pins Core v1.0.1 via `scripts/fetch-core-aar.sh` and verifies the release's `SHA256SUMS.txt`; debug CI remains on its separate immutable Core candidate SHA.

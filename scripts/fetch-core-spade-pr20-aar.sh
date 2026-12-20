@@ -3,8 +3,8 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CORE_REPO="https://github.com/xiaobei206/beixiaoguo-core-rust.git"
-CORE_REF="main"
-CORE_SHA="388c06b4d6b3b84fc134f65cffb80860170061c9"
+CORE_REF="v1.0.1"
+CORE_SHA="463e4e5fb2c41b5df91c77cb6618d85177f4add4"
 NDK_VERSION="27.2.12479018"
 AAR_NAME="beixiaoguo-core-android.aar"
 
@@ -46,7 +46,7 @@ export ANDROID_HOME="$SDK_ROOT"
 export ANDROID_SDK_ROOT="$SDK_ROOT"
 export ANDROID_NDK_VERSION="$NDK_VERSION"
 
-echo "Building the Android AAR for Debug Build 20 from Core main candidate source $CORE_SHA..."
+echo "Building the Android AAR for Debug Build 22 from official Core v1.0.1 source $CORE_SHA..."
 bash "$CORE_SOURCE_DIR/bindings/android/build-aar.sh"
 
 AAR_SOURCE="$CORE_SOURCE_DIR/bindings/android/beixiaoguo-core/build/outputs/aar/beixiaoguo-core-release.aar"
@@ -98,8 +98,8 @@ AAR_SHA256="$(sha256sum "$AAR_DEST" | awk '{print $1}')"
   echo "purpose=ANDROID_DEBUG_TEST_BUILD_ONLY"
   echo "core_repository=$CORE_REPO"
   echo "core_source_ref=$CORE_REF"
-  echo "android_debug_test_build=20"
-  echo "core_validation_basis=main-after-pr20-clear-metadata-regression"
+  echo "android_debug_test_build=22"
+  echo "core_validation_basis=official-release-v1.0.1"
   echo "core_source_sha=$CORE_SHA"
   echo "core_android_aar_sha256=$AAR_SHA256"
   echo "core_third_party_notice_sha256=$NOTICE_SHA256"
@@ -107,7 +107,7 @@ AAR_SHA256="$(sha256sum "$AAR_DEST" | awk '{print $1}')"
   echo "android_abis=arm64-v8a,x86_64"
   echo "core_aar_build_command=bindings/android/build-aar.sh"
   echo "release_workflow_unchanged=true"
-  echo "official_android_release_core_pin=v1.0.0"
+  echo "official_android_release_core_pin=v1.0.1"
   echo
   echo "[rustc]"
   rustc --version --verbose
@@ -129,7 +129,7 @@ for APP in app-mobile app-tv; do
   cp "$PROVENANCE" "$ROOT/$APP/src/main/assets/CORE_BUILD_PROVENANCE.txt"
 done
 
-echo "Core PR #20 candidate AAR built and verified."
+echo "Core v1.0.1 AAR built and verified for Android Debug Build 22."
 echo "Core source SHA: $CORE_SHA"
 echo "AAR SHA-256: $AAR_SHA256"
 echo "NOTICE SHA-256: $NOTICE_SHA256"
