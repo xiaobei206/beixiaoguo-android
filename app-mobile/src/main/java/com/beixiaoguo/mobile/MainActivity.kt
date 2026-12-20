@@ -75,7 +75,18 @@ import com.beixiaoguo.domain.WorkCard
 import com.beixiaoguo.domain.WorkDetail
 import org.json.JSONArray
 import org.json.JSONObject
-import com.beixiaoguo.mobile.AppUpdater
+import com.beixiaoguo.mobile.update.AppUpdater
+import com.beixiaoguo.mobile.update.UpdateInfo
+import com.beixiaoguo.mobile.update.UpdateUiState
+import com.beixiaoguo.mobile.update.UpdateDialog
+import com.beixiaoguo.mobile.update.UpdateInstallReceiver
+import android.content.BroadcastReceiver
+import android.content.IntentFilter
+import android.content.pm.PackageInstaller
+import android.provider.Settings
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import androidx.compose.runtime.rememberUpdatedState
 import com.beixiaoguo.mobile.ui.AboutDialog
 import com.beixiaoguo.mobile.ui.AppRoute
 import com.beixiaoguo.mobile.ui.AppRouter
@@ -130,6 +141,10 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+}
+
+private object UpdateCheckGate {
+    @Volatile var started: Boolean = false
 }
 
 @Composable
@@ -233,8 +248,10 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
     var showPlayerSearch by rememberSaveable { mutableStateOf(false) }
     var showUpdateResult by rememberSaveable { mutableStateOf(false) }
     var updateBusy by remember { mutableStateOf(false) }
-    var updateMessage by remember { mutableStateOf("") }
-    var updateUrl by remember { mutableStateOf("https://github.com/xiaobei206/beixiaoguo-android/releases/latest") }
+    var updateUiState by remember { mutableStateOf<UpdateUiState?>(null) }
+    var updateCheckJob by remember { mutableStateOf<Job?>(null) }
+    var updateInstallJob by remember { mutableStateOf<Job?>(null) }
+    val currentUpdateUiState by rememberUpdatedState(updateUiState)
     var showResetResult by rememberSaveable { mutableStateOf(false) }
     var showResetConfirm by rememberSaveable { mutableStateOf(false) }
     var resetMessage by remember { mutableStateOf("") }
@@ -407,29 +424,168 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
         }
     }
 
-    fun checkForUpdates() {
-        updateBusy = true
-        updateMessage = "正在检查 GitHub Release…"
-        updateUrl = "https://github.com/xiaobei206/beixiaoguo-android/releases/latest"
-        showUpdateResult = true
-        scope.launch {
+
+    fun checkForUpdates(manual: Boolean = true) {
+        if (updateCheckJob?.isActive == true) {
+            if (manual) Toast.makeText(context, "正在检查更新…", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (manual) {
+            updateBusy = true
+            showUpdateResult = true
+        }
+        updateCheckJob = scope.launch {
             try {
-                val release = AppUpdater.checkLatest(context)
-                updateUrl = release.pageUrl
-                val unsigned = release.assets.any { it.contains("unsigned", ignoreCase = true) }
-                updateMessage = buildString {
-                    append(if (release.isNewer) "发现新版本：" else "当前安装版本未低于最新 Release。")
-                    append(release.versionName)
-                    if (release.publishedAt.isNotBlank()) append("\n发布时间：").append(release.publishedAt)
-                    append("\n标签：").append(release.tagName)
-                    if (release.notes.isNotBlank()) append("\n\n更新说明：\n").append(release.notes)
-                    if (unsigned) append("\n\n注意：Release 包是 unsigned APK，不能保证覆盖安装；覆盖安装需要相同签名证书。")
+                val info = AppUpdater.check(context)
+                if (info != null) {
+                    updateUiState = UpdateUiState.Available(info)
+                    PlaybackDiagnostics.record("UPDATE_AVAILABLE version=" + info.versionName + "; versionCode=" + info.versionCode)
+                } else if (manual) {
+                    Toast.makeText(context, "当前已经是最新版本", Toast.LENGTH_SHORT).show()
                 }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (error: Throwable) {
-                updateMessage = "检查更新失败：" + (error.message ?: error.javaClass.simpleName)
+                PlaybackDiagnostics.recordThrowable("UPDATE_CHECK_FAILED", error)
+                if (manual) Toast.makeText(context, "检查更新失败：" + (error.message ?: error.javaClass.simpleName), Toast.LENGTH_LONG).show()
             } finally {
                 updateBusy = false
+                showUpdateResult = false
             }
+        }
+    }
+
+    fun startUpdate(info: UpdateInfo) {
+        if (!AppUpdater.canInstallPackages(context)) {
+            updateUiState = UpdateUiState.AwaitingPermission(info)
+            runCatching {
+                context.startActivity(
+                    Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + context.packageName))
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+            }.onFailure {
+                updateUiState = UpdateUiState.Failed(info, "无法打开未知来源安装授权：" + (it.message ?: it.javaClass.simpleName))
+            }
+            return
+        }
+        if (updateInstallJob?.isActive == true) return
+        updateUiState = UpdateUiState.Downloading(info, 0)
+        updateInstallJob = scope.launch {
+            try {
+                val apk = AppUpdater.download(context, info) { progress ->
+                    Handler(Looper.getMainLooper()).post {
+                        if (currentUpdateUiState is UpdateUiState.Downloading) {
+                            updateUiState = UpdateUiState.Downloading(info, progress)
+                        }
+                    }
+                }
+                updateUiState = UpdateUiState.Installing(info)
+                val sessionId = withContext(Dispatchers.IO) { AppUpdater.install(context, apk) }
+                updateUiState = UpdateUiState.Installing(info, sessionId)
+                PlaybackDiagnostics.record("UPDATE_INSTALL session_submitted sessionId=" + sessionId + "; version=" + info.versionName)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                PlaybackDiagnostics.recordThrowable("UPDATE_INSTALL_FAILED version=" + info.versionName, error)
+                updateUiState = UpdateUiState.Failed(info, error.message ?: error.javaClass.simpleName)
+            }
+        }
+    }
+
+    fun openSystemInstaller(info: UpdateInfo) {
+        val current = updateUiState
+        val oldSession = when (current) {
+            is UpdateUiState.Installing -> current.sessionId
+            is UpdateUiState.AwaitingConfirmation -> current.sessionId
+            is UpdateUiState.Failed -> current.sessionId
+            else -> null
+        }
+        scope.launch {
+            try {
+                if (oldSession != null) AppUpdater.abandonInstallSession(context, oldSession)
+                val apk = AppUpdater.findVerifiedCachedApk(context, info)
+                    ?: error("找不到已校验的 APK；请重试下载后再安装")
+                val uri = FileProvider.getUriForFile(context, context.packageName + ".updateprovider", apk)
+                context.startActivity(
+                    Intent(Intent.ACTION_VIEW).setDataAndType(uri, "application/vnd.android.package-archive")
+                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+            } catch (error: Throwable) {
+                updateUiState = UpdateUiState.Failed(info, error.message ?: error.javaClass.simpleName, oldSession)
+            }
+        }
+    }
+
+    fun openBrowserDownload(info: UpdateInfo) {
+        runCatching {
+            context.startActivity(
+                Intent(Intent.ACTION_VIEW, Uri.parse(AppUpdater.browserDownloadUrl(info)))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        }.onFailure {
+            updateUiState = UpdateUiState.Failed(info, "无法打开浏览器下载：" + (it.message ?: it.javaClass.simpleName))
+        }
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val filter = IntentFilter(AppUpdater.ACTION_INSTALL_STATE_CHANGED)
+        val broadcastReceiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context, intent: Intent) {
+                val status = intent.getIntExtra(AppUpdater.EXTRA_INSTALL_STATUS, PackageInstaller.STATUS_FAILURE)
+                val sessionId = intent.getIntExtra(AppUpdater.EXTRA_INSTALL_SESSION_ID, -1)
+                val message = intent.getStringExtra(AppUpdater.EXTRA_INSTALL_MESSAGE).orEmpty()
+                val info = when (val current = currentUpdateUiState) {
+                    is UpdateUiState.Available -> current.info
+                    is UpdateUiState.Downloading -> current.info
+                    is UpdateUiState.AwaitingPermission -> current.info
+                    is UpdateUiState.Installing -> current.info
+                    is UpdateUiState.AwaitingConfirmation -> current.info
+                    is UpdateUiState.Failed -> current.info
+                    null -> null
+                } ?: return
+                when (status) {
+                    PackageInstaller.STATUS_PENDING_USER_ACTION -> updateUiState = UpdateUiState.AwaitingConfirmation(info, sessionId)
+                    PackageInstaller.STATUS_SUCCESS -> {
+                        updateUiState = null
+                        Toast.makeText(context, "贝小果更新已提交完成", Toast.LENGTH_LONG).show()
+                    }
+                    else -> updateUiState = UpdateUiState.Failed(info, AppUpdater.installFailureMessage(status, message), sessionId)
+                }
+            }
+        }
+        ContextCompat.registerReceiver(context, broadcastReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                when (val current = currentUpdateUiState) {
+                    is UpdateUiState.AwaitingPermission -> if (AppUpdater.canInstallPackages(context)) startUpdate(current.info)
+                    is UpdateUiState.Installing -> {
+                        val id = current.sessionId
+                        if (id != null) {
+                            val installed = AppUpdater.readInstallStatus(context, id)
+                            if (installed != null) {
+                                when (installed.status) {
+                                    PackageInstaller.STATUS_PENDING_USER_ACTION -> updateUiState = UpdateUiState.AwaitingConfirmation(current.info, id)
+                                    PackageInstaller.STATUS_SUCCESS -> updateUiState = null
+                                    else -> updateUiState = UpdateUiState.Failed(current.info, AppUpdater.installFailureMessage(installed.status, installed.message), id)
+                                }
+                            }
+                        }
+                    }
+                    is UpdateUiState.AwaitingConfirmation -> {
+                        val installed = AppUpdater.readInstallStatus(context, current.sessionId)
+                        if (installed != null && installed.status != PackageInstaller.STATUS_PENDING_USER_ACTION) {
+                            if (installed.status == PackageInstaller.STATUS_SUCCESS) updateUiState = null
+                            else updateUiState = UpdateUiState.Failed(current.info, AppUpdater.installFailureMessage(installed.status, installed.message), current.sessionId)
+                        }
+                    }
+                    else -> Unit
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            runCatching { context.unregisterReceiver(broadcastReceiver) }
         }
     }
 
@@ -559,6 +715,14 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
             stopReceiver()
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        if (!UpdateCheckGate.started) {
+            UpdateCheckGate.started = true
+            delay(1_000L)
+            checkForUpdates(manual = false)
         }
     }
 
@@ -877,7 +1041,7 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
                             onPlayDirect = ::launchFormalPlayerForCard,
                             onRefreshLibrary = { libraryRevision++ },
                             onOpenPlaybackLab = { showPlaybackLab = true },
-                            onCheckUpdates = ::checkForUpdates,
+                            onCheckUpdates = { checkForUpdates(manual = true) },
                             onRequestResetAnonymousDevice = { showResetConfirm = true },
                             onOpenDiagnosticsCenter = { showDiagnosticsCenter = true },
                             onOpenAbout = { showAbout = true },
@@ -936,6 +1100,7 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
                             PlayerToolAction.IN_PLAYER_SEARCH -> showPlayerSearch = true
                             PlayerToolAction.DIAGNOSTICS_CENTER -> showDiagnosticsCenter = true
                             PlayerToolAction.RESET_ANONYMOUS_DEVICE -> showResetConfirm = true
+                            PlayerToolAction.CHECK_UPDATES -> checkForUpdates(manual = true)
                         }
                     },
                     onClose = {
@@ -1005,22 +1170,60 @@ private fun MobileAppRoot(lifecycleOwner: LifecycleOwner) {
         )
     }
 
-    if (showUpdateResult) {
+
+    if (showUpdateResult && updateBusy) {
         AlertDialog(
-            onDismissRequest = { if (!updateBusy) showUpdateResult = false },
+            onDismissRequest = {},
             title = { Text("立即更新") },
-            text = {
-                Column(Modifier.heightIn(max = 460.dp).verticalScroll(rememberScrollState())) {
-                    Text(if (updateBusy) "正在检查…" else updateMessage)
+            text = { Text("正在检查可用的稳定版本…") },
+            confirmButton = { TextButton(onClick = {}, enabled = false) { Text("请稍候") } },
+            dismissButton = { TextButton(onClick = { }) { Text("检查中") } },
+        )
+    }
+    updateUiState?.let { state ->
+        UpdateDialog(
+            state = state,
+            onUpdate = ::startUpdate,
+            onRetry = { info ->
+                val old = when (val current = updateUiState) {
+                    is UpdateUiState.Failed -> current.sessionId
+                    is UpdateUiState.AwaitingConfirmation -> current.sessionId
+                    is UpdateUiState.Installing -> current.sessionId
+                    else -> null
+                }
+                if (old != null) AppUpdater.abandonInstallSession(context, old)
+                startUpdate(info)
+            },
+            onCancel = {
+                updateInstallJob?.cancel()
+                val old = when (val current = updateUiState) {
+                    is UpdateUiState.Installing -> current.sessionId
+                    is UpdateUiState.AwaitingConfirmation -> current.sessionId
+                    is UpdateUiState.Failed -> current.sessionId
+                    else -> null
+                }
+                if (old != null) AppUpdater.abandonInstallSession(context, old)
+                updateUiState = null
+            },
+            onContinueInstall = { sessionId ->
+                val info = when (val current = updateUiState) {
+                    is UpdateUiState.AwaitingConfirmation -> current.info
+                    else -> null
+                }
+                val confirmation = AppUpdater.loadInstallConfirmation(context, sessionId)
+                if (confirmation == null || info == null) {
+                    if (info != null) updateUiState = UpdateUiState.Failed(info, "系统安装确认已过期，请改用系统安装器兜底", sessionId)
+                } else {
+                    runCatching {
+                        confirmation.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        context.startActivity(confirmation)
+                    }.onFailure {
+                        updateUiState = UpdateUiState.AwaitingConfirmation(info, sessionId, it.message ?: it.javaClass.simpleName)
+                    }
                 }
             },
-            confirmButton = {
-                TextButton(onClick = {
-                    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(updateUrl))) }
-                    if (!updateBusy) showUpdateResult = false
-                }) { Text("打开 GitHub Release") }
-            },
-            dismissButton = { TextButton(onClick = { if (!updateBusy) showUpdateResult = false }) { Text("关闭") } }
+            onOpenSystemInstaller = ::openSystemInstaller,
+            onOpenBrowserDownload = ::openBrowserDownload,
         )
     }
 

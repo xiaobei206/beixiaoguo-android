@@ -146,14 +146,26 @@ jobs:
             echo "exists=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Generate checksums
+      - name: Generate checksums and update metadata
+        shell: bash
         run: |
           set -euo pipefail
           cd release-assets
           mobile_apk="beixiaoguo-android-mobile-v${{ steps.version.outputs.version }}.apk"
           tv_apk="beixiaoguo-android-TV-v${{ steps.version.outputs.tv_version }}.apk"
+          mobile_sha="$(sha256sum "$mobile_apk" | cut -d ' ' -f1)"
+          tv_sha="$(sha256sum "$tv_apk" | cut -d ' ' -f1)"
           sha256sum "$mobile_apk" > "SHA256SUMS-beixiaoguo-android-mobile-v${{ steps.version.outputs.version }}.txt"
           sha256sum "$tv_apk" > "SHA256SUMS-beixiaoguo-android-TV-v${{ steps.version.outputs.tv_version }}.txt"
+          jq -n \
+            --arg version "${{ steps.version.outputs.version }}" \
+            --argjson versionCode "${{ steps.version.outputs.version_code }}" \
+            --arg tvVersion "${{ steps.version.outputs.tv_version }}" \
+            --argjson tvVersionCode "${{ steps.version.outputs.tv_version_code }}" \
+            --arg mobileName "$mobile_apk" --arg mobileSha "$mobile_sha" \
+            --arg tvName "$tv_apk" --arg tvSha "$tv_sha" \
+            '{schemaVersion:1,versionName:$version,versionCode:$versionCode,tvVersionName:$tvVersion,tvVersionCode:$tvVersionCode,assets:[{name:$mobileName,target:"mobile",sha256:$mobileSha},{name:$tvName,target:"tv",sha256:$tvSha}]}' \
+            > "beixiaoguo-android-v${{ steps.version.outputs.version }}-update.json"
 
       - name: Publish GitHub Release
         if: steps.release_check.outputs.exists == 'false'
@@ -167,6 +179,7 @@ jobs:
             release-assets/SHA256SUMS-beixiaoguo-android-mobile-v${{ steps.version.outputs.version }}.txt
             release-assets/beixiaoguo-android-TV-v${{ steps.version.outputs.tv_version }}.apk
             release-assets/SHA256SUMS-beixiaoguo-android-TV-v${{ steps.version.outputs.tv_version }}.txt
+            release-assets/beixiaoguo-android-v${{ steps.version.outputs.version }}-update.json
 
       - name: Refresh assets for existing release
         if: steps.release_check.outputs.exists == 'true' && ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || (github.event_name == 'push' && contains(github.event.head_commit.message, 'refresh-release-v')))
@@ -184,6 +197,7 @@ jobs:
             release-assets/SHA256SUMS-beixiaoguo-android-mobile-v${{ steps.version.outputs.version }}.txt \
             release-assets/beixiaoguo-android-TV-v${{ steps.version.outputs.tv_version }}.apk \
             release-assets/SHA256SUMS-beixiaoguo-android-TV-v${{ steps.version.outputs.tv_version }}.txt \
+            release-assets/beixiaoguo-android-v${{ steps.version.outputs.version }}-update.json \
             --repo "$GITHUB_REPOSITORY" --clobber
 
       - name: Remove temporary release signing keystore

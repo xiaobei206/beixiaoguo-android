@@ -883,7 +883,7 @@ private fun SpeedPickerBody(currentSpeed: Float, onSpeedChange: (Float) -> Unit,
 
 enum class PlayerToolAction {
     SLEEP_TIMER_OFF, SLEEP_TIMER_END_OF_EPISODE, SLEEP_TIMER_15, SLEEP_TIMER_30, SLEEP_TIMER_60, SLEEP_TIMER_90,
-    PLAYBACK_LAB, CAST_HANDOFF, IN_PLAYER_SEARCH, DIAGNOSTICS_CENTER, RESET_ANONYMOUS_DEVICE
+    PLAYBACK_LAB, CAST_HANDOFF, IN_PLAYER_SEARCH, DIAGNOSTICS_CENTER, RESET_ANONYMOUS_DEVICE, CHECK_UPDATES
 }
 
 private enum class MorePage { MAIN, SPEED, QUALITY, SLEEP }
@@ -964,6 +964,10 @@ private fun PlayerMoreMenu(
                         text = { Text("播放实验室") },
                         leadingIcon = { Icon(Icons.Filled.Tune, contentDescription = null) },
                         onClick = { close(); onOpenTool(PlayerToolAction.PLAYBACK_LAB) },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("检查更新") },
+                        onClick = { close(); onOpenTool(PlayerToolAction.CHECK_UPDATES) },
                     )
                 }
                 MorePage.SPEED -> {

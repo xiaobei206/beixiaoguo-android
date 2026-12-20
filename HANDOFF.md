@@ -1,3 +1,15 @@
+## 2026-12-20 — In-app updater and signed-install fallback
+
+- Mobile 0.1.38 / versionCode 39; TV 0.1.34 / versionCode 35.
+- Added stable numeric Release selection and per-release update JSON validation; incomplete Releases without metadata are skipped.
+- The updater downloads the mobile APK from h.henhei.win first, falls back to the official Release asset, reuses only SHA-256-verified cache entries, enforces the 200 MiB ceiling, and installs via PackageInstaller with explicit user action on Android 12+.
+- Added unknown-source permission continuation on resume, persisted install state/confirmation intents, status broadcasts, and verified-APK/system-installer/browser fallbacks.
+- Release workflow now emits and uploads `beixiaoguo-android-v<version>-update.json` containing both app version codes and each APK SHA-256.
+- Manual update checks show feedback; a one-time startup check stays silent unless an update exists. Player More also exposes “检查更新”.
+- Do not mark the updater verified until current SHA CI passes and the signed release pipeline uploads metadata.
+
+---
+
 ## 2026-12-20 — RAM cache regressions and Playback Lab schema v9
 
 - Mobile 0.1.37 / versionCode 38; TV 0.1.33 / versionCode 34.

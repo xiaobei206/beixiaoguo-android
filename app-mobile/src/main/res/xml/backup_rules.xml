@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <exclude domain="sharedpref" path="update_install_status.xml" />
+    <exclude domain="sharedpref" path="phone_handoff_receiver.xml" />
+    <exclude domain="sharedpref" path="phone_diagnostic_receiver.xml" />
+    <exclude domain="file" path="diagnostic-inbox/" />
+    <exclude domain="file" path="diagnostics/" />
+</full-backup-content>
