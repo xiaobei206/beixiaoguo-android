@@ -3,6 +3,7 @@ package com.beixiaoguo.mobile.cast
 import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -172,6 +173,7 @@ class TvDiscovery(context: Context) {
         const val PHONE_SERVICE_TYPE = "_kaixinguo-handoff._tcp."
         private val SERVICE_TYPES = listOf(SERVICE_TYPE, PHONE_SERVICE_TYPE)
         private const val TAG = "BxgTvDiscovery"
+        private const val RESOLVE_TIMEOUT_MS = 4_000L
 
         private fun normalizeType(value: String): String =
             value.trimEnd('.').lowercase()
@@ -180,6 +182,8 @@ class TvDiscovery(context: Context) {
     private val appContext = context.applicationContext
     private val manager = appContext.getSystemService(Context.NSD_SERVICE) as NsdManager
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var multicastLock: WifiManager.MulticastLock? = null
+    private val resolveTimeouts = ConcurrentHashMap<String, Runnable>()
     private val selfDeviceId = appContext.getSharedPreferences("phone_handoff_receiver", Context.MODE_PRIVATE)
         .getString("device_id", "").orEmpty().trim()
     private val devices = ConcurrentHashMap<String, TvDevice>()
@@ -203,6 +207,7 @@ class TvDiscovery(context: Context) {
         failedServiceTypes.clear()
         onChanged = changed
         onError = failed
+        acquireMulticastLock()
 
         SERVICE_TYPES.forEach { serviceType ->
             val typeKey = normalizeType(serviceType)
@@ -264,6 +269,8 @@ class TvDiscovery(context: Context) {
     fun stop() {
         val listeners = discoveryListeners.values.toList()
         discoveryListeners.clear()
+        resolveTimeouts.values.forEach { mainHandler.removeCallbacks(it) }
+        resolveTimeouts.clear()
         synchronized(resolveLock) {
             generation++
             pendingResolve.clear()
@@ -273,6 +280,25 @@ class TvDiscovery(context: Context) {
             activeResolveName = null
         }
         listeners.forEach { listener -> runCatching { manager.stopServiceDiscovery(listener) } }
+        releaseMulticastLock()
+    }
+
+    private fun acquireMulticastLock() {
+        runCatching {
+            val wifi = appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
+            val lock = wifi.createMulticastLock("beixiaoguo-relay-discovery")
+            lock.setReferenceCounted(false)
+            if (!lock.isHeld) lock.acquire()
+            multicastLock = lock
+        }.onFailure { error ->
+            Log.d(TAG, "Multicast lock unavailable: " + error.javaClass.simpleName)
+        }
+    }
+
+    private fun releaseMulticastLock() {
+        val lock = multicastLock
+        multicastLock = null
+        if (lock != null) runCatching { if (lock.isHeld) lock.release() }
     }
 
     private fun enqueueResolve(serviceInfo: NsdServiceInfo, runGen: Long) {
@@ -293,6 +319,12 @@ class TvDiscovery(context: Context) {
 
     private fun resolveNext(serviceInfo: NsdServiceInfo, runGen: Long) {
         val sourceKey = serviceKey(serviceInfo)
+        val timeout = Runnable {
+            Log.d(TAG, "NSD resolve timed out")
+            finishAndPump(sourceKey, runGen)
+        }
+        resolveTimeouts.put(sourceKey, timeout)?.let { old -> mainHandler.removeCallbacks(old) }
+        mainHandler.postDelayed(timeout, RESOLVE_TIMEOUT_MS)
         try {
             @Suppress("DEPRECATION")
             manager.resolveService(serviceInfo, object : NsdManager.ResolveListener {
@@ -304,7 +336,7 @@ class TvDiscovery(context: Context) {
                 override fun onServiceResolved(info: NsdServiceInfo) {
                     val host = info.host?.hostAddress
                     val shouldPublish = synchronized(resolveLock) {
-                        generation == runGen && sourceKey in discoveredNames
+                        generation == runGen && sourceKey in discoveredNames && activeResolveName == sourceKey
                     }
                     if (host != null && shouldPublish) {
                         val phone = isPhoneService(info.serviceType)
@@ -339,10 +371,11 @@ class TvDiscovery(context: Context) {
     }
 
     private fun finishAndPump(finishedName: String, runGen: Long) {
+        resolveTimeouts.remove(finishedName)?.let { mainHandler.removeCallbacks(it) }
         val next = synchronized(resolveLock) {
-            if (generation != runGen) return
+            if (generation != runGen || activeResolveName != finishedName) return
             queuedNames.remove(finishedName)
-            if (activeResolveName == finishedName) activeResolveName = null
+            activeResolveName = null
             if (pendingResolve.isEmpty()) {
                 resolvingActive = false
                 null
