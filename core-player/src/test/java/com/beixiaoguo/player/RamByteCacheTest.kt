@@ -83,6 +83,25 @@ class RamByteCacheTest {
         assertEquals(0, cache.snapshot().cachedEpisodes)
     }
 
+    @Test
+    fun memoryPressureTrimsLruAndVariantSuffixDoesNotBreakEpisodeRetention() {
+        val cache = RamByteCache(chunkBytes = 4)
+        cache.configure(64)
+        val bytes = byteArrayOf(1, 2, 3, 4)
+        cache.setActiveEpisode("series", 0, 2)
+        cache.put("r", "series#0|720p", 0L, bytes, 0, bytes.size)
+        cache.setActiveEpisode("series", 1, 1)
+        assertEquals(1, cache.snapshot().cachedEpisodes)
+        cache.put("r", "series#1|720p", 0L, bytes, 0, bytes.size)
+        assertEquals(2, cache.snapshot().cachedEpisodes)
+
+        cache.trimToBudget(5L)
+        assertTrue(cache.snapshot().allocatedBytes <= 5L)
+        cache.trimToBudget(0L)
+        assertEquals(0L, cache.snapshot().allocatedBytes)
+        assertEquals(0L, cache.snapshot().cachedBytes)
+    }
+
     private fun readAll(source: DataSource, spec: DataSpec): ByteArray {
         val output = ByteArrayOutputStream()
         val buffer = ByteArray(32)

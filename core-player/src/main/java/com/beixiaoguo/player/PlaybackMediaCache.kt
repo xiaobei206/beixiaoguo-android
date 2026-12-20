@@ -2,7 +2,9 @@
 
 package com.beixiaoguo.player
 
+import android.content.ComponentCallbacks2
 import android.content.Context
+import android.content.res.Configuration
 import android.net.Uri
 import android.os.SystemClock
 import androidx.media3.common.C
@@ -32,7 +34,8 @@ import java.util.concurrent.atomic.AtomicLong
  * ON_DEMAND keeps disk I/O disabled until a resource error opens a short recovery window.
  * ACTIVE reads/writes the cache for eligible direct HTTPS media; OFF always uses the upstream.
  */
-internal class PlaybackMediaCache(context: Context) {
+internal class PlaybackMediaCache(context: Context) : ComponentCallbacks2 {
+    private val appContext = context.applicationContext
     companion object {
         private const val MIB = 1024L * 1024L
         private const val DISK_FRAGMENT_BYTES = 4L * MIB
@@ -57,6 +60,7 @@ internal class PlaybackMediaCache(context: Context) {
     @Volatile private var diskError = ""
     private val diskHitBytes = AtomicLong()
     private val networkBytes = AtomicLong()
+    private val prefetchedBytes = AtomicLong()
     private val ramCache = RamByteCache()
     @Volatile private var activeScopeWorkId = ""
     @Volatile private var activeScopeIndex = -1
@@ -64,6 +68,34 @@ internal class PlaybackMediaCache(context: Context) {
     private val cacheDelegate = lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         directory.mkdirs()
         SimpleCache(directory, evictor)
+    }
+
+    init {
+        appContext.registerComponentCallbacks(this)
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) = Unit
+
+    override fun onLowMemory() {
+        ramCache.trimToBudget(0L)
+    }
+
+    override fun onTrimMemory(level: Int) {
+        when (level) {
+            ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE ->
+                ramCache.trimToBudget(ramCache.snapshot().effectiveBudgetBytes / 2L)
+            ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW,
+            ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL,
+            ComponentCallbacks2.TRIM_MEMORY_BACKGROUND,
+            ComponentCallbacks2.TRIM_MEMORY_MODERATE,
+            ComponentCallbacks2.TRIM_MEMORY_COMPLETE -> ramCache.trimToBudget(0L)
+            // In particular, do not clear useful cache solely for TRIM_MEMORY_UI_HIDDEN.
+            else -> Unit
+        }
+    }
+
+    fun notePrefetchedBytes(bytes: Long) {
+        if (bytes > 0L) prefetchedBytes.addAndGet(bytes)
     }
 
     private val networkCounter = object : TransferListener {
@@ -122,6 +154,20 @@ internal class PlaybackMediaCache(context: Context) {
      * allows disk caching. The factory is lazy so SimpleCache initialization is done by Media3's
      * loading thread, not on the UI thread. Protected loopback requests never enter this path.
      */
+    private fun isLoopbackHttp(url: String): Boolean {
+        val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return false
+        if (!uri.scheme.equals("http", ignoreCase = true)) return false
+        return when (uri.host?.lowercase()) {
+            "127.0.0.1", "localhost", "::1", "[::1]" -> true
+            else -> false
+        }
+    }
+
+    /**
+     * CENC variants are resolved to a Core-owned loopback URL. They may use only this
+     * process-local RAM tee; the returned protected factory never reaches SimpleCache.
+     * Capability headers are held only by the in-memory upstream instance and are not logged.
+     */
     fun wrap(
         upstream: DataSource.Factory,
         sourceUrl: String,
@@ -134,7 +180,11 @@ internal class PlaybackMediaCache(context: Context) {
                 addTransferListener(networkCounter)
             }
         }
-        if (!eligible(sourceUrl, protected, headers)) return measuredUpstream
+        val directEligible = eligible(sourceUrl, protected, headers)
+        val protectedLoopbackRamEligible = protected && isLoopbackHttp(sourceUrl) &&
+            config.ramCacheEnabled && ramCache.snapshot().effectiveBudgetBytes > 0L
+        if (!directEligible && !protectedLoopbackRamEligible) return measuredUpstream
+
         val resourceKey = canonicalCacheKey(sourceUrl)
         val scopeKey = episodeScopeKey.takeIf { it.isNotBlank() } ?: "resource#$resourceKey"
         val ramAwareUpstream = object : DataSource.Factory {
@@ -143,6 +193,9 @@ internal class PlaybackMediaCache(context: Context) {
                     RamCachingDataSource(measuredUpstream, ramCache, resourceKey, scopeKey)
                 } else measuredUpstream.createDataSource()
         }
+
+        // Never permit protected loopback bytes, or its headers, into disk/SimpleCache.
+        if (protected) return ramAwareUpstream
 
         return object : DataSource.Factory {
             override fun createDataSource(): DataSource {
@@ -190,7 +243,7 @@ internal class PlaybackMediaCache(context: Context) {
             config.diskMode == DiskCacheMode.OFF -> "已关闭：不读写视频闪存"
             config.diskMode == DiskCacheMode.ACTIVE -> "主动缓存：仅非受保护 HTTPS 媒体"
             SystemClock.elapsedRealtime() < diskWriteUntilElapsedMs -> "按需介入：网络异常恢复窗口已开启"
-            else -> "按需待命：网络异常后才启用，受保护流始终旁路"
+            else -> "按需待命：网络异常后才启用；受保护 CENC 仅可能使用 RAM"
         }
         val memory = ramCache.snapshot()
         return PlaybackLabStats(
@@ -207,7 +260,7 @@ internal class PlaybackMediaCache(context: Context) {
             diskLimitBytes = config.diskLimitMiB.toLong() * MIB,
             diskHitBytes = diskHitBytes.get(),
             networkBytes = networkBytes.get(),
-            prefetchedBytes = 0L,
+            prefetchedBytes = prefetchedBytes.get(),
             diskStatus = status,
             diskError = diskError
         )
@@ -217,6 +270,7 @@ internal class PlaybackMediaCache(context: Context) {
         if (!cacheDelegate.isInitialized()) {
             diskHitBytes.set(0L)
             networkBytes.set(0L)
+            prefetchedBytes.set(0L)
             return
         }
         runCatching {
@@ -225,13 +279,16 @@ internal class PlaybackMediaCache(context: Context) {
         }.onFailure { diskError = it.message ?: it.javaClass.simpleName }
         diskHitBytes.set(0L)
         networkBytes.set(0L)
+        prefetchedBytes.set(0L)
     }
 
-    fun clearRam() = ramCache.clear()
+    fun clearRam() { ramCache.clear(); prefetchedBytes.set(0L) }
 
     fun release() {
+        runCatching { appContext.unregisterComponentCallbacks(this) }
         if (cacheDelegate.isInitialized()) runCatching { cacheDelegate.value.release() }
         ramCache.clear()
+        prefetchedBytes.set(0L)
     }
 
     private fun canonicalCacheKey(raw: String): String {
