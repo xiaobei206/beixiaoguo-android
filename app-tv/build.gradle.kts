@@ -39,8 +39,8 @@ android {
         applicationId = "com.beixiaoguo.tv"
         minSdk = 24
         targetSdk = 35
-        versionCode = 26
-        versionName = "0.1.25"
+        versionCode = 27
+        versionName = "0.1.26"
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
     }
     buildFeatures {

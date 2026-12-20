@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build:
-    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v') || (github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, 'publish-release'))
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v') || (github.ref == 'refs/heads/main' && (contains(github.event.head_commit.message, 'publish-release') || contains(github.event.head_commit.message, 'refresh-release-v')))
     runs-on: ubuntu-latest
     env:
       ANDROID_HOME: /usr/local/lib/android/sdk
@@ -20,6 +20,16 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Select tagged source for an asset-only release refresh
+        if: github.event_name == 'push' && contains(github.event.head_commit.message, 'refresh-release-v')
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="$(git log -1 --format=%B | grep -oE 'refresh-release-v[0-9]+\\.[0-9]+\\.[0-9]+' | head -n 1 | sed 's/^refresh-release-//')"
+          test -n "$tag" || { echo "Asset refresh commit must name a version tag." >&2; exit 1; }
+          git fetch --depth 1 origin "refs/tags/$tag:refs/tags/$tag"
+          git checkout --detach "$tag"
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -98,24 +108,31 @@ jobs:
           test -x "$apksigner"
           "$apksigner" verify --verbose "$mobile_apk"
           "$apksigner" verify --verbose "$tv_apk"
+          mobile_version="$(grep -m1 'versionName =' app-mobile/build.gradle.kts | cut -d '"' -f2)"
+          tv_version="$(grep -m1 'versionName =' app-tv/build.gradle.kts | cut -d '"' -f2)"
+          test -n "$mobile_version" && test -n "$tv_version"
           mkdir -p release-assets
-          cp "$mobile_apk" release-assets/app-mobile-release.apk
-          cp "$tv_apk" release-assets/app-tv-release.apk
+          cp "$mobile_apk" "release-assets/beixiaoguo-android-mobile-v${mobile_version}.apk"
+          cp "$tv_apk" "release-assets/beixiaoguo-android-TV-v${tv_version}.apk"
 
       - name: Read and verify release version
         id: version
         shell: bash
         run: |
           set -euo pipefail
-          VERSION="$(sed -n 's/.*versionName = "\([^"]*\)".*/\1/p' app-mobile/build.gradle.kts | head -n 1)"
-          CODE="$(sed -n 's/.*versionCode = \([0-9]*\).*/\1/p' app-mobile/build.gradle.kts | head -n 1)"
-          test -n "$VERSION" && test -n "$CODE"
+          VERSION="$(grep -m1 'versionName =' app-mobile/build.gradle.kts | cut -d '"' -f2)"
+          CODE="$(grep -m1 'versionCode =' app-mobile/build.gradle.kts | grep -oE '[0-9]+')"
+          TV_VERSION="$(grep -m1 'versionName =' app-tv/build.gradle.kts | cut -d '"' -f2)"
+          TV_CODE="$(grep -m1 'versionCode =' app-tv/build.gradle.kts | grep -oE '[0-9]+')"
+          test -n "$VERSION" && test -n "$CODE" && test -n "$TV_VERSION" && test -n "$TV_CODE"
           if [[ "$GITHUB_REF" == refs/tags/v* && "${GITHUB_REF#refs/tags/v}" != "$VERSION" ]]; then
             echo "::error::Tag $GITHUB_REF does not match mobile version $VERSION"
             exit 1
           fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "version_code=$CODE" >> "$GITHUB_OUTPUT"
+          echo "tv_version=$TV_VERSION" >> "$GITHUB_OUTPUT"
+          echo "tv_version_code=$TV_CODE" >> "$GITHUB_OUTPUT"
 
       - name: Check whether release already exists
         id: release_check
@@ -133,8 +150,10 @@ jobs:
         run: |
           set -euo pipefail
           cd release-assets
-          sha256sum app-mobile-release.apk > SHA256SUMS-mobile.txt
-          sha256sum app-tv-release.apk > SHA256SUMS-tv.txt
+          mobile_apk="beixiaoguo-android-mobile-v${{ steps.version.outputs.version }}.apk"
+          tv_apk="beixiaoguo-android-TV-v${{ steps.version.outputs.tv_version }}.apk"
+          sha256sum "$mobile_apk" > "SHA256SUMS-beixiaoguo-android-mobile-v${{ steps.version.outputs.version }}.txt"
+          sha256sum "$tv_apk" > "SHA256SUMS-beixiaoguo-android-TV-v${{ steps.version.outputs.tv_version }}.txt"
 
       - name: Publish GitHub Release
         if: steps.release_check.outputs.exists == 'false'
@@ -144,23 +163,27 @@ jobs:
           target_commitish: ${{ github.sha }}
           generate_release_notes: true
           files: |
-            release-assets/app-mobile-release.apk
-            release-assets/SHA256SUMS-mobile.txt
-            release-assets/app-tv-release.apk
-            release-assets/SHA256SUMS-tv.txt
+            release-assets/beixiaoguo-android-mobile-v${{ steps.version.outputs.version }}.apk
+            release-assets/SHA256SUMS-beixiaoguo-android-mobile-v${{ steps.version.outputs.version }}.txt
+            release-assets/beixiaoguo-android-TV-v${{ steps.version.outputs.tv_version }}.apk
+            release-assets/SHA256SUMS-beixiaoguo-android-TV-v${{ steps.version.outputs.tv_version }}.txt
 
-      - name: Refresh assets for existing release on manual dispatch
-        if: steps.release_check.outputs.exists == 'true' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+      - name: Refresh assets for existing release
+        if: steps.release_check.outputs.exists == 'true' && ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || (github.event_name == 'push' && contains(github.event.head_commit.message, 'refresh-release-v')))
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
-          gh release upload "v${{ steps.version.outputs.version }}" \
-            release-assets/app-mobile-release.apk \
-            release-assets/SHA256SUMS-mobile.txt \
-            release-assets/app-tv-release.apk \
-            release-assets/SHA256SUMS-tv.txt \
+          tag="v${{ steps.version.outputs.version }}"
+          for old_asset in app-mobile-release.apk app-tv-release.apk SHA256SUMS-mobile.txt SHA256SUMS-tv.txt; do
+            gh release delete-asset "$tag" "$old_asset" --repo "$GITHUB_REPOSITORY" --yes >/dev/null 2>&1 || true
+          done
+          gh release upload "$tag" \
+            release-assets/beixiaoguo-android-mobile-v${{ steps.version.outputs.version }}.apk \
+            release-assets/SHA256SUMS-beixiaoguo-android-mobile-v${{ steps.version.outputs.version }}.txt \
+            release-assets/beixiaoguo-android-TV-v${{ steps.version.outputs.tv_version }}.apk \
+            release-assets/SHA256SUMS-beixiaoguo-android-TV-v${{ steps.version.outputs.tv_version }}.txt \
             --repo "$GITHUB_REPOSITORY" --clobber
 
       - name: Remove temporary release signing keystore

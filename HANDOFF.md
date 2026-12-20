@@ -1,3 +1,13 @@
+## 2026-12-20 — Mobile v0.1.30 / TV v0.1.26 — versioned release asset names
+
+- **Versions:** mobile `0.1.30` / `versionCode 31`; TV `0.1.26` / `versionCode 27`.
+- **Release asset naming:** signed APKs use `beixiaoguo-android-mobile-v<mobile-version>.apk` and `beixiaoguo-android-TV-v<tv-version>.apk`; checksum assets carry the same project/target/version identity. CI debug APKs use the same names plus `-debug`. Never publish generic Gradle output names as final assets.
+- **Historical release asset refresh:** a main-branch commit message containing `refresh-release-vX.Y.Z` makes Release check out that exact existing tag, remove previous generic APK/checksum asset names, then upload the same tag source under descriptive filenames. It does not alter the historical tag or app version.
+- **Cross-project naming:** names include the project slug, implementation lineage if product labels overlap, platform/target, and that target’s own version. Avoid collisions with siblings based on OpenHongGuo.
+- **CI:** artifact name is `beixiaoguo-android-mobile-v0.1.30-TV-v0.1.26-ci`. Verify the version-bumped source CI before creating `v0.1.30`.
+- **Version policy:** every source/config/workflow modification advances each affected deliverable to its next version, even if the previous build only appeared in CI; Gemini reports’ “keep version” wording does not override this.
+
+---
 ## 2026-12-20 — Mobile v0.1.29 / TV v0.1.25 release candidate
 
 - **Versions:** mobile `0.1.29` / `versionCode 30`; TV `0.1.25` / `versionCode 26`.
