@@ -331,6 +331,8 @@ class CorePlaybackEngine(
     private var activeVariantsFromPrewarm = false
     private var prewarmResolveRetryUsed = false
     private var activeVariantIndex = 0
+    private var decoderFallbackOriginIndex = 0
+    private var transitionQueueJob: Job? = null
     private var queuedEpisodeIndex: Int? = null
     private var queuedVariants: List<PlaybackVariant> = emptyList()
     private var queuedVariantIndex = 0
@@ -403,6 +405,7 @@ class CorePlaybackEngine(
                 }
             }
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                transitionQueueJob = null
                 val queuedIndex = mediaItem?.mediaId?.takeIf { it.startsWith("bxg-queued:") }
                     ?.substringAfter("bxg-queued:")?.toIntOrNull() ?: return
                 if (queuedEpisodeIndex != queuedIndex) return
@@ -520,6 +523,8 @@ class CorePlaybackEngine(
         transitionWasAuto: Boolean = false,
     ) {
         pausePrewarm()
+        transitionQueueJob?.cancel()
+        transitionQueueJob = null
         val previousJob = activeJob
         val needsCoreCancellation = previousJob?.isActive == true && resolvePlaybackInFlight.get() > 0
         val token = generation.incrementAndGet()
@@ -611,6 +616,7 @@ class CorePlaybackEngine(
                 // parseVariants already preserves selected_stream priority. Never re-sort here.
                 variants = parsed
                 activeVariantIndex = preferredVariantIndex(parsed)
+                decoderFallbackOriginIndex = activeVariantIndex
                 update { it.copy(availableVariants = variants.map { item -> item.title }) }
                 stage = "activate_variant"
                 PlaybackDiagnostics.record("Stage=activate_variant_start; index=" + activeVariantIndex)
@@ -905,7 +911,7 @@ class CorePlaybackEngine(
         }
     }
 
-    private suspend fun maybeQueuePreparedEpisode(
+    private fun maybeQueuePreparedEpisode(
         detail: WorkDetail,
         episodeIndex: Int,
         parsed: List<PlaybackVariant>,
@@ -914,6 +920,7 @@ class CorePlaybackEngine(
     ) {
         if (config.transitionModeId == EpisodeTransitionMode.CLASSIC.id) return
         if (episodeIndex != activeEpisodeIndex + 1 || queuedEpisodeIndex != null) return
+        if (transitionQueueJob?.isActive == true) return
         val variant = parsed.firstOrNull { it.title.equals(preferredVariantTitle, ignoreCase = true) && isSafeClearHttpsVariant(it) }
             ?: parsed.firstOrNull(::isSafeClearHttpsVariant)
         if (variant == null) {
@@ -925,36 +932,39 @@ class CorePlaybackEngine(
             return
         }
 
-        val leadMs = config.queueLeadSeconds.coerceIn(0, 120) * 1_000L
-        while (true) {
+        transitionQueueJob = scope.launch {
+            val leadMs = config.queueLeadSeconds.coerceIn(0, 120) * 1_000L
+            if (leadMs > 0L) {
+                while (true) {
+                    if (token != generation.get() || !player.isPlaying || activeDetail?.card?.id != detail.card.id ||
+                        activeEpisodeIndex + 1 != episodeIndex || foregroundResolveWaiters.get() > 0) return@launch
+                    val duration = player.duration.takeIf { it > 0L && it != androidx.media3.common.C.TIME_UNSET }
+                    if (duration == null || duration - player.currentPosition <= leadMs) break
+                    delay(250L)
+                }
+            }
             if (token != generation.get() || !player.isPlaying || activeDetail?.card?.id != detail.card.id ||
-                activeEpisodeIndex + 1 != episodeIndex || foregroundResolveWaiters.get() > 0) return
-            val duration = player.duration.takeIf { it > 0L && it != androidx.media3.common.C.TIME_UNSET }
-            if (duration == null || duration - player.currentPosition <= leadMs) break
-            delay(250L)
+                activeEpisodeIndex + 1 != episodeIndex || foregroundResolveWaiters.get() > 0 ||
+                player.mediaItemCount != 1 || queuedEpisodeIndex != null) return@launch
+
+            val source = createQueuedMediaSource(detail, episodeIndex, variant)
+            if (token != generation.get() || !player.isPlaying || activeEpisodeIndex + 1 != episodeIndex ||
+                player.mediaItemCount != 1 || queuedEpisodeIndex != null) return@launch
+            val selectedIndex = parsed.indexOf(variant).takeIf { it >= 0 } ?: 0
+            queuedEpisodeIndex = episodeIndex
+            queuedVariants = parsed
+            queuedVariantIndex = selectedIndex
+            player.addMediaSource(source)
+            val modeText = if (config.transitionModeId == EpisodeTransitionMode.DUAL_RELAY.id) {
+                "方案 B 双核未启用：已用单核队列预排第 ${episodeIndex + 1} 集"
+            } else {
+                "队列预排已就绪：第 ${episodeIndex + 1} 集"
+            }
+            update { it.copy(transitionStatus = modeText, prewarmStatus = modeText) }
+            PlaybackDiagnostics.record("PLAYBACK_QUEUE_READY episodeIndex=" + episodeIndex + "; mode=" + config.transitionModeId)
         }
-        if (player.mediaItemCount != 1 || token != generation.get() || !player.isPlaying) return
-        val source = createQueuedMediaSource(detail, episodeIndex, variant)
-        val selectedIndex = parsed.indexOf(variant).takeIf { it >= 0 } ?: 0
-        queuedEpisodeIndex = episodeIndex
-        queuedVariants = parsed
-        queuedVariantIndex = selectedIndex
-        player.addMediaSource(source)
-        val modeText = if (config.transitionModeId == EpisodeTransitionMode.DUAL_RELAY.id) {
-            "方案 B 双核未启用：已用单核队列预排第 ${episodeIndex + 1} 集"
-        } else {
-            "队列预排已就绪：第 ${episodeIndex + 1} 集"
-        }
-        update { it.copy(transitionStatus = modeText, prewarmStatus = modeText) }
-        PlaybackDiagnostics.record("PLAYBACK_QUEUE_READY episodeIndex=" + episodeIndex + "; mode=" + config.transitionModeId)
     }
 
-    fun playbackMetricsSnapshot(): LivePlaybackMetrics.Snapshot = LivePlaybackMetrics.snapshot()
-
-    private fun pausePrewarm() {
-        prewarmJob?.cancel()
-        prewarmJob = null
-    }
 
     private fun schedulePrewarm() {
         pausePrewarm()
@@ -1092,6 +1102,9 @@ class CorePlaybackEngine(
     fun selectVariant(index: Int) {
         if (index !in variants.indices) return
         setPreferredVariantTitle(variants[index].title)
+        decoderFallbackOriginIndex = index
+        transitionQueueJob?.cancel()
+        transitionQueueJob = null
         queuedEpisodeIndex = null
         queuedVariants = emptyList()
         decoderFallbacks = 0
@@ -1254,6 +1267,7 @@ class CorePlaybackEngine(
         if (fresh.isEmpty()) throw IllegalStateException("Core returned no playable variants after prewarm retry")
         variants = fresh
         activeVariantIndex = preferredVariantIndex(fresh)
+        decoderFallbackOriginIndex = activeVariantIndex
         decoderFallbacks = 0
         networkRetries = 0
         activeVariantsFromPrewarm = false
@@ -1528,7 +1542,7 @@ class CorePlaybackEngine(
         if (layer == PlaybackFailureLayer.DECODER) {
             queuedEpisodeIndex = null
             queuedVariants = emptyList()
-            val next = PlaybackVariantSelector.decoderFallbackIndex(activeVariantIndex, variants, decoderFallbacks)
+            val next = PlaybackVariantSelector.decoderFallbackIndex(decoderFallbackOriginIndex, variants, decoderFallbacks)
             if (next != null) {
                 decoderFallbacks++
                 activeJob?.cancel()

@@ -86,7 +86,8 @@ class PlaybackPolicyTest {
         val avc720 = PlaybackVariant("https://a/720.mp4", "720p AVC", 1280, 720, false, emptyMap(), codec = "avc1")
         val candidates = listOf(hevc1080, avc1080, avc720)
         assertEquals(1, PlaybackVariantSelector.decoderFallbackIndex(0, candidates, 0))
-        assertEquals(2, PlaybackVariantSelector.decoderFallbackIndex(1, candidates, 1))
+        assertEquals(2, PlaybackVariantSelector.decoderFallbackIndex(0, candidates, 1))
+        assertNull(PlaybackVariantSelector.decoderFallbackIndex(0, candidates, 2))
     }
 
     @Test fun variantOrderingPreservesCoreSelectedStream() {

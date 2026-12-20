@@ -342,7 +342,7 @@ internal fun PlaybackLabDialog(
                         if (draft.transitionModeId != EpisodeTransitionMode.CLASSIC.id) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text("队列提前量", modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, color = LabText)
-                                Text("${draft.queueLeadSeconds} 秒", color = LabGold, fontWeight = FontWeight.SemiBold)
+                                Text(if (draft.queueLeadSeconds == 0) "资源就绪即入队" else "${draft.queueLeadSeconds} 秒", color = LabGold, fontWeight = FontWeight.SemiBold)
                             }
                             Slider(
                                 value = draft.queueLeadSeconds.toFloat(),
