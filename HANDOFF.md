@@ -1,3 +1,12 @@
+## 2026-12-20 — Mobile v0.1.32 / TV v0.1.28 — branded app icon
+
+- Mobile `0.1.32` / `versionCode 33`; TV `0.1.28` / `versionCode 29`.
+- Use the supplied light-background cybernetic fruit/play emblem as `mipmap-nodpi/ic_launcher.webp` in both apps. It is uniformly scaled and centered on a 256×256 light canvas, with no cropping and enough margin for launcher masks.
+- Both manifests set `android:icon` and `android:roundIcon` to `@mipmap/ic_launcher`, so the launcher, recent-apps task header, and Android Settings app-info icon share the new artwork. The in-app About dialog also uses this resource instead of the former gold star.
+- Publish after exact-source Android CI passes.
+
+---
+
 ## 2026-12-20 — Mobile v0.1.31 / TV v0.1.27 — versioned release asset names
 
 - **Versions:** mobile `0.1.31` / `versionCode 32`; TV `0.1.27` / `versionCode 28`.
