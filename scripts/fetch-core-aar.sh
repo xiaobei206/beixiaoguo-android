@@ -2,17 +2,34 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-CORE_VERSION="v1.0.0"
+CORE_VERSION="v1.0.1"
 AAR_NAME="beixiaoguo-core-android.aar"
-AAR_SHA256="15deee2ac5867ef2c8094ca83f94c5bc2348e3ddb99a6944055b8609eaad0cc5"
 NOTICE_NAME="THIRD_PARTY_LICENSES_AND_NOTICES.md"
-NOTICE_SHA256="74de725ec09a32a3de25a7d8b3ad64cee51651ab5dc789c8a77e7e6b25c55a25"
 BASE_URL="https://github.com/xiaobei206/beixiaoguo-core-rust/releases/download/$CORE_VERSION"
+CHECKSUMS_PATH="$ROOT/.build/core-notices/SHA256SUMS.txt"
 
 mkdir -p "$ROOT/core-ffi/libs"
 mkdir -p "$ROOT/.build/core-notices"
 mkdir -p "$ROOT/app-mobile/src/main/assets/licenses"
 mkdir -p "$ROOT/app-tv/src/main/assets/licenses"
+
+curl --fail --location --retry 3 --retry-delay 1 \
+  "$BASE_URL/SHA256SUMS.txt" \
+  --output "$CHECKSUMS_PATH"
+
+get_sha256() {
+  local asset="$1"
+  local digest
+  digest="$(awk -v asset="$asset" '$2 == asset { print $1 }' "$CHECKSUMS_PATH")"
+  if [[ ! "$digest" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "Missing or invalid SHA-256 for $asset in Core $CORE_VERSION SHA256SUMS.txt." >&2
+    exit 1
+  fi
+  printf '%s\n' "$digest"
+}
+
+AAR_SHA256="$(get_sha256 "$AAR_NAME")"
+NOTICE_SHA256="$(get_sha256 "$NOTICE_NAME")"
 
 curl --fail --location --retry 3 --retry-delay 1 \
   "$BASE_URL/$AAR_NAME" \
@@ -37,4 +54,4 @@ for app in app-mobile app-tv; do
      "$ROOT/$app/src/main/assets/licenses/CORE_THIRD_PARTY_LICENSES_AND_NOTICES.md"
 done
 
-echo "Core $CORE_VERSION AAR and notices verified."
+echo "Core $CORE_VERSION AAR and notices verified against the release SHA256SUMS.txt."
