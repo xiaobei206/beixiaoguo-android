@@ -49,7 +49,7 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Download and verify Rust Core v1.0.0
+      - name: Download and verify pinned Rust Core release
         run: bash scripts/fetch-core-aar.sh
 
       - name: Test
