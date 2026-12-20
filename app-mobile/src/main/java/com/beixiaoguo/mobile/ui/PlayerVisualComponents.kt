@@ -76,6 +76,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.beixiaoguo.domain.DanmakuComment
 import com.beixiaoguo.player.CorePlaybackEngine
+import com.beixiaoguo.player.LivePlaybackMetrics
 import com.beixiaoguo.player.DanmakuLanes
 import com.beixiaoguo.player.PlaybackSnapshot
 import kotlinx.coroutines.CoroutineScope
@@ -447,7 +448,7 @@ fun PlaybackStatsOverlay(
     playback: PlaybackSnapshot,
     modifier: Modifier = Modifier,
 ) {
-    var snapshot by remember(playback.episodeId) { mutableStateOf(engine.playbackMetricsSnapshot()) }
+    var snapshot by remember(playback.episodeId) { mutableStateOf(LivePlaybackMetrics.snapshot()) }
     var labStats by remember(playback.episodeId) { mutableStateOf(engine.playbackLabStats()) }
     var bufferSeconds by remember(playback.episodeId) { mutableFloatStateOf(0f) }
     val graphHistory = remember(playback.episodeId) {
@@ -459,7 +460,7 @@ fun PlaybackStatsOverlay(
         var sampleIndex = 0
         var smoothedGraphSpeedBps = 0.0
         while (true) {
-            val currentSnapshot = engine.playbackMetricsSnapshot()
+            val currentSnapshot = LivePlaybackMetrics.snapshot()
             snapshot = currentSnapshot
             labStats = engine.playbackLabStats()
             val current = engine.player.currentPosition
