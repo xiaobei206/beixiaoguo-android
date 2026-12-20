@@ -1,5 +1,12 @@
 # 贝小果 Android
 
+## 0.1.28 · 正式发布（Core Rust v1.0.1）
+
+- 手机 APK：versionName `0.1.28` / versionCode `29`。
+- 电视 APK：versionName `0.1.24` / versionCode `25`。
+- 正式构建固定使用 Core Rust `v1.0.1`；构建前从 Core Release 下载 AAR 与许可声明，并按照同一 Release 的 `SHA256SUMS.txt` 校验。
+- 本次发布包含当前 main 的手机/电视客户端源码；正式 Release 工作流执行单元测试、构建两个 APK、生成 SHA-256 校验文件后发布。
+
 ## 0.1.23 · 接力设备名称改为真实机型
 
 - 手机接力广播优先读取小米/Redmi 的系统市场名称，取不到时映射已知型号代码，最后回退到系统型号。
