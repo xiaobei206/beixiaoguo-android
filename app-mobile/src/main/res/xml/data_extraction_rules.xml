@@ -1,17 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
 <data-extraction-rules xmlns:android="http://schemas.android.com/apk/res/android">
     <cloud-backup>
-        <exclude android:domain="sharedpref" android:path="update_install_status.xml" />
-        <exclude android:domain="sharedpref" android:path="phone_handoff_receiver.xml" />
-        <exclude android:domain="sharedpref" android:path="phone_diagnostic_receiver.xml" />
-        <exclude android:domain="file" android:path="diagnostic-inbox/" />
-        <exclude android:domain="file" android:path="diagnostics/" />
+        <exclude domain="sharedpref" path="update_install_status.xml" />
+        <exclude domain="sharedpref" path="phone_handoff_receiver.xml" />
+        <exclude domain="sharedpref" path="phone_diagnostic_receiver.xml" />
+        <exclude domain="file" path="diagnostic-inbox/" />
+        <exclude domain="file" path="diagnostics/" />
     </cloud-backup>
     <device-transfer>
-        <exclude android:domain="sharedpref" android:path="update_install_status.xml" />
-        <exclude android:domain="sharedpref" android:path="phone_handoff_receiver.xml" />
-        <exclude android:domain="sharedpref" android:path="phone_diagnostic_receiver.xml" />
-        <exclude android:domain="file" android:path="diagnostic-inbox/" />
-        <exclude android:domain="file" android:path="diagnostics/" />
+        <exclude domain="sharedpref" path="update_install_status.xml" />
+        <exclude domain="sharedpref" path="phone_handoff_receiver.xml" />
+        <exclude domain="sharedpref" path="phone_diagnostic_receiver.xml" />
+        <exclude domain="file" path="diagnostic-inbox/" />
+        <exclude domain="file" path="diagnostics/" />
     </device-transfer>
 </data-extraction-rules>

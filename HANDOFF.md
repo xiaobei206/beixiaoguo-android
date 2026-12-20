@@ -1,6 +1,6 @@
 ## 2026-12-20 — In-app updater and signed-install fallback
 
-- Mobile 0.1.38 / versionCode 39; TV 0.1.34 / versionCode 35.
+- Mobile 0.1.39 / versionCode 40; TV 0.1.35 / versionCode 36.
 - Added stable numeric Release selection and per-release update JSON validation; incomplete Releases without metadata are skipped.
 - The updater downloads the mobile APK from h.henhei.win first, falls back to the official Release asset, reuses only SHA-256-verified cache entries, enforces the 200 MiB ceiling, and installs via PackageInstaller with explicit user action on Android 12+.
 - Added unknown-source permission continuation on resume, persisted install state/confirmation intents, status broadcasts, and verified-APK/system-installer/browser fallbacks.
@@ -45,7 +45,7 @@
 
 - Mobile 0.1.34 / versionCode 35; TV 0.1.30 / versionCode 31.
 - Fixed the compile contract: `PlaybackMediaCache.snapshot()` reports physical total and available memory, so `PlaybackLabStats` must declare both `deviceTotalMemoryBytes` and `deviceAvailableMemoryBytes`.
-- CI artifact: `beixiaoguo-android-mobile-v${nextM}-TV-v${nextT}-ci`.
+- CI artifact: `beixiaoguo-android-mobile-v0.1.39-TV-v0.1.35-ci`.
 - Every source/config fix advances affected version numbers. Do not publish until exact-SHA CI is green.
 
 ---
@@ -251,3 +251,9 @@ xiaobei206/beixiaoguo-core-rust 的 v1.0.0 中 crates/core-protocol/src/catalog.
 
 - **Verified Build 11 artifacts:** Actions artifact #16671440595, `beixiaoguo-android-build11-debug-test-build.zip`, 47,635,426 bytes, ZIP SHA-256 `1b0cc2b80a23f84646b9dd83a5ff8a5d4f11b7ae68c2ec8d97602d7f3cbe50e0`. Mobile APK 25,541,925 bytes, SHA-256 `f0b6c4b134af31cfc14f0957bb5a4fc69200e54870e3504eaf2662e5ba7806f8`; TV APK 26,292,192 bytes, SHA-256 `caf7a7dab246fa91045c03c0cf73faaac82edb25903647888a319decf1a1c660`. Embedded Core SHA remains `94346ae598d6dd9cae32d4a6b4c53cff14a5660c`; AAR SHA-256 `0c936ea910fa1b067ea5f6dc2873fd5969e03d12cff63cd6757b0405be44aa7d`.
 - **Acceptance boundary:** this CI proves build and deterministic tests only. Compact output size has not been measured on a new live session yet; install Build 11 and export another TXT to compare. Real encrypted-stream playback still needs separate device validation.
+
+
+## CI red-X correction — 0.1.39/0.1.35
+
+- Fixed Android backup data-extraction XML: `domain` and `path` are unnamespaced attributes in `data-extraction-rules.xml`; the Android resource linker rejected `android:domain` and `android:path`.
+- The fix changes source/config, so mobile and TV version codes and version names were incremented again. The release remains blocked until exact-SHA CI is green.
